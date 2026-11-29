@@ -2,12 +2,15 @@ import copy
 import json
 import unittest
 
-from harness.context import compact_checks, compact_feedback, compact_reviews, compose, review_view
+from harness.context import (compact_checks, compact_feedback, compact_held_reviews, compact_reviews, compose,
+                             review_digest, review_view)
 from harness.contracts import (DECIDE, PLAN, WORK, ScopeExtensionRequired, apply_revision,
                                envelope, output_constraints, validate, validate_decision,
-                               validate_plan, validate_review)
+                               validate_plan)
+from harness.input_projection import project_dispositions
 from harness.util import HarnessError, dump
-from test_runtime_changes import validate_work_contract
+from test_runtime_changes import (READ_ONLY, error_paths, finding as runtime_finding, update, validate_work_contract,
+                                  validated_review)
 
 
 def task(ident="implement", dependencies=None):
@@ -23,12 +26,11 @@ def work():
 
 
 def finding(ident="missing-case", evidence="Empty input raises IndexError"):
-    return {"id": ident, "severity": "blocking", "category": "defect",
-            "location": "src/value.py:12", "message": "Empty input fails", "evidence": [evidence]}
+    return runtime_finding(id=ident, location="src/value.py:12", message="Empty input fails", evidence=[evidence])
 
 
 def review(findings=None):
-    return {"verdict": "request_changes", "summary": "Inspect the recorded failures",
+    return {"summary": "Inspect the recorded failures",
             "findings": findings or [], "approved_memory_keys": []}
 
 
@@ -85,13 +87,16 @@ class OutputContractTests(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "blocker_kind"):
             validate_work_contract(result)
 
-    def test_review_approvals_are_optional_and_blocking_evidence_is_checked_first(self):
+    def test_review_approvals_are_optional_and_a_bound_is_reported_with_missing_blocking_evidence(self):
         result = {**review(), "summary": "x" * 4001}
         # Unknown approvals are an optional product: only the summary bound is reported.
-        with self.assertRaisesRegex(HarnessError, "response.summary"):
-            validate_review({**result, "approved_memory_keys": ["unknown"]})
-        with self.assertRaisesRegex(HarnessError, "阻断 finding 必须有证据"):
-            validate_review({**result, "findings": [{**finding(), "evidence": []}]})
+        for changes, named in (({"approved_memory_keys": ["unknown"]}, ["response.summary"]),
+                               ({"findings": [{**finding(), "evidence": []}]},
+                                ["response.summary", "response.findings[0].evidence"])):
+            with self.subTest(named):
+                with self.assertRaises(HarnessError) as caught:
+                    validated_review({**result, **changes})
+                self.assertCountEqual(error_paths(caught.exception), named)
 
 class IncrementalRevisionTests(unittest.TestCase):
     def test_incremental_update_preserves_runtime_owned_fields_and_inputs(self):
@@ -100,7 +105,7 @@ class IncrementalRevisionTests(unittest.TestCase):
         prerequisite = task("foundation")
         prerequisite["allowed_paths"] = original[0]["allowed_paths"][:1]
         operation = revision(new_tasks=[prerequisite], updates=[
-            {"id": "implement", "description": "Use the prerequisite", "add_depends_on": ["foundation"], "add_allowed_paths": [], "add_required_commands": []}])
+            update(original[0], deps=["foundation"])])
         before = copy.deepcopy((original, operation))
         revised = apply_revision(original, operation, set())
         self.assertEqual((original, operation), before)
@@ -112,19 +117,19 @@ class IncrementalRevisionTests(unittest.TestCase):
 
     def test_updates_cannot_supply_immutable_fields_or_touch_accepted_tasks(self):
         original = [task()]
-        update = {"id": "implement", "description": "Refined brief", "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}
-        for field in ("title", "allowed_paths", "acceptance", "skills", "depends_on"):
+        row = update(original[0], commands=[READ_ONLY])
+        for field in ("title", "description", "allowed_paths", "acceptance", "skills", "depends_on"):
             with self.subTest(field=field), self.assertRaises(HarnessError):
-                apply_revision(original, revision(updates=[{**update, field: original[0][field]}]), set())
+                apply_revision(original, revision(updates=[{**row, field: original[0][field]}]), set())
         with self.assertRaises(HarnessError):
-            apply_revision(original, revision(updates=[update]), {"implement"})
+            apply_revision(original, revision(updates=[row]), {"implement"})
 
     def test_unknown_duplicate_and_cyclic_updates_fail_before_mutation(self):
         original = [task("foundation"), task(dependencies=["foundation"])]
         before = copy.deepcopy(original)
-        update = {"id": "implement", "description": "Refined", "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}
-        variants = [[{**update, "id": "unknown"}], [update, update],
-                    [{**update, "id": "foundation", "add_depends_on": ["implement"], "add_allowed_paths": [], "add_required_commands": []}]]
+        row = update(original[1], commands=[READ_ONLY])
+        variants = [[{**row, "id": "unknown"}], [row, row],
+                    [{**row, "id": "foundation", "add_depends_on": ["implement"], "add_allowed_paths": [], "add_required_commands": []}]]
         for updates in variants:
             with self.subTest(updates=updates), self.assertRaises(HarnessError):
                 apply_revision(original, revision(updates=updates), set())
@@ -134,8 +139,7 @@ class IncrementalRevisionTests(unittest.TestCase):
         original = [task()]
         for operation in (revision(), revision(new_tasks=[task("implement")]),
                           revision(new_tasks=[{**task("extra"), "allowed_paths": ["*"]}]),
-                          revision(updates=[{"id": "implement", "description": original[0]["description"],
-                                             "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])):
+                          revision(updates=[update(original[0])])):
             with self.subTest(operation=operation), self.assertRaises(HarnessError):
                 apply_revision(original, operation, set())
 
@@ -152,7 +156,7 @@ class IncrementalRevisionTests(unittest.TestCase):
         action, proposed, gaps = check(new_tasks=[outside])
         self.assertEqual((action, [t["id"] for t in proposed], gaps), ("revise", ["implement", "extra"], {"extra": ["secrets/**"]}))
         for changes in ({"reason": "x" * 4001},
-                        {"updates": [{"id": "implement", "description": "Refined", "add_depends_on": ["implement"], "add_allowed_paths": [], "add_required_commands": []}]},
+                        {"updates": [update(original[0], deps=["implement"])]},
                         {"selected_task": "missing"},
                         {"new_tasks": [{**outside, "id": "final"}]}):
             with self.subTest(changes=list(changes)):
@@ -186,7 +190,7 @@ class ContextCompactionTests(unittest.TestCase):
         history = [{"attempt": 1, "review": review([first]), "artifact": "review-1.json"},
                    {"attempt": 2, "review": review([first]), "artifact": "review-2.json"},
                    {"attempt": 3, "review": review([changed]), "artifact": "review-3.json"},
-                   {"attempt": 4, "review": {**review(), "verdict": "approve"}, "artifact": "review-4.json"}]
+                   {"attempt": 4, "review": review(), "artifact": "review-4.json"}]
         original = copy.deepcopy(history)
         compacted = compact_reviews(history)
         self.assertEqual(compacted[-1], {**history[-1], "review": review_view(history[-1]["review"])})
@@ -199,17 +203,25 @@ class ContextCompactionTests(unittest.TestCase):
 
     def test_feedback_deduplicates_only_reviews_already_in_the_packet(self):
         result = review([finding()])
-        history = [{"review": result, "artifact": "review.json"}]
-        feedback = {"task_id": "implement", "review": result, "artifact": "review.json",
+        history = [{"review": result, "artifact": "review.json", "review_source": {"dispatch_id": "R1"}}]
+        feedback = {"task_id": "implement", "review": result, "artifact": "review.json", "review_dispatch_id": "R1",
                     "trigger": {"verification": [{"command": {"cwd": ".", "argv": ["check"]}, "exit_code": 1,
                                  "stdout": "x" * 8000, "stderr": "", "log": "check"}]}}
         original = copy.deepcopy(feedback)
-        compacted = compact_feedback(feedback, compact_reviews(history))
+
+        def shown(value):
+            # A packet omits a feedback review its prior_reviews holds, once its reviews are checked, then bounds the rest.
+            projected = project_dispositions({"prior_reviews": compact_reviews(history), "feedback": compact_feedback(value)}, {})
+            return compact_held_reviews(projected, {"R1": review_digest(result), "R2": review_digest(result)})["feedback"]
+        compacted = shown(feedback)
         self.assertNotIn("review", compacted)
         self.assertTrue(compacted["review_in_prior_reviews"])
         self.assertEqual(compacted["artifact"], "review.json")
         self.assertLessEqual(len(compacted["trigger"]["verification"][0]["stdout"]), 500)
-        self.assertEqual(compact_feedback(feedback)["review"], review_view(result))
+        # Feedback compaction copies a review unread; only a packet bounds it, after deduplication.
+        self.assertEqual(compact_feedback(feedback)["review"], result)
+        # The same content returned by another review dispatch is another review.
+        self.assertEqual(shown({**feedback, "review_dispatch_id": "R2"})["review"], review_view(result))
         self.assertEqual(feedback, original)
 
 

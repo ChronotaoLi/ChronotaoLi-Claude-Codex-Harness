@@ -15,8 +15,9 @@ from harness.planning import Planner
 from harness.recovery import snapshot_digest
 from harness.util import HarnessError, read_json
 from test_harness import crash_after_save, crash_point, decide_bound
-from test_decide import (KEY, DecideCase, Script, ask, block_first, blocked_by_task, describe, implement,
+from test_decide import (KEY, DecideCase, Script, ask, block_first, blocked_by_task, implement, refine,
                          revise, task)
+from test_runtime_changes import update
 from test_state_files import FakeOs
 
 
@@ -98,7 +99,7 @@ class LandingKillTests(DecideCase):
     def test_revise_landing_is_one_save(self):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
-                return revise(selected="a", instruction="continue a", updates=[describe("a")])
+                return revise(selected="a", instruction="continue a", updates=[refine("a")])
             return None
         script = Script(decide, block_first("a"))
         engine, disk = self.run_killed(script, {"tasks": [task("a")]})
@@ -143,7 +144,7 @@ class RevisionArchiveTests(DecideCase):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
                 return revise(selected="p", instruction="prepare first", new_tasks=[task("p", paths=["a.txt"])],
-                              updates=[describe("a", deps=["p"])])
+                              updates=[update(task("a"), deps=["p"])])
             return None
 
         def work(script, tid, n, kwargs, result):
@@ -178,7 +179,9 @@ class RevisionArchiveTests(DecideCase):
         self.assertTrue(git.clean(engine.worktree, binding=saved["worktree_binding"]))
         self.assertEqual(saved["current_task"], "p")
         self.assertEqual(saved["pending_directive"], {"directive": content["directive"], "snapshot_digest": clean,
-                                                      "revision": 1})
+                                                      "revision": 1, "source": {
+                                                          "dispatch_id": content["source"]["dispatch_id"],
+                                                          "action": "revise", "reason": content["reason"]}})
         self.assertNotEqual(clean, content["snapshot_digest"])
         archive = engine.directory / "recovery" / "revision-1"
         self.assertEqual((archive / "files" / "a.txt").read_text(), "partial a, unstaged too\n")
@@ -242,7 +245,7 @@ class RevisionArchiveTests(DecideCase):
 def retain_script():
     def decide(script, trigger, packet):
         if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
-            return revise(selected="a", instruction="continue a", updates=[describe("a")])
+            return revise(selected="a", instruction="continue a", updates=[refine("a")])
         return None
     return Script(decide, block_first("a"))
 
@@ -475,7 +478,7 @@ class AskCandidateChangeTests(DecideCase):
         self.assertEqual(len(script.calls), calls)
 
     def test_other_decisions_still_stop_on_a_changed_candidate(self):
-        script = self.changing_script(revise(selected="a", instruction="continue a", updates=[describe("a")]))
+        script = self.changing_script(revise(selected="a", instruction="continue a", updates=[refine("a")]))
         engine = self.engine(script)
         with self.assertRaisesRegex(HarnessError, "指挥期间或之后修改了代码/HEAD"):
             engine.start("revise", {"tasks": [task("a")]})

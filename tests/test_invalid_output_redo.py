@@ -8,15 +8,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git
+from harness import git, stops
 from harness.adapters import CLIBackend, DemoBackend, UndecodableOutput
 from harness.dispatch import Dispatcher
 from harness.memory import Memory
 from harness.util import HarnessError, read_json, write_json
 from test_engine_repairs import RecordingBackend
 from test_harness import RepoCase, ROOT, after_save, continues_without_stop, walk_exit
-from test_runtime_changes import ScriptedBackend, decided, finding, finding_key, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, finding_key, set_review, trigger_kind, update
 from test_runtime_changes import revised as revised_
+from test_review_conflicts import accept_conflict
 from test_worker_return_recovery import stub_provider_clis
 
 REVIEW_KEY = "reviewer:review:greet"
@@ -46,6 +47,20 @@ def entries(run, role, kind=None):
             and (kind is None or entry.get("kind") == kind) and entry.get("invoked")]
 
 
+def exit_number(state, command):
+    """The saved stop's exit that is exactly ``command``: exits are chosen by command, never by position."""
+    exits = stops.project_ledger(read_json(state))["exits"]
+    if command not in exits:
+        raise AssertionError(f"{command!r} is not a listed exit: {exits}")
+    return exits.index(command)
+
+
+def budget_facts(run):
+    """The saved task_attempts stop's key, limit and used work attempts."""
+    data = run["stop"]["data"]
+    return data["config_key"], data["limit"], data["used"]
+
+
 def capped(limit):
     """Fail loudly instead of looping if a redo is never bounded."""
     def guard(backend, kwargs, packet):
@@ -56,15 +71,15 @@ def capped(limit):
 
 def bounded_judgments(limit):
     """Fail loudly if one returned review is judged again and again without a new call."""
-    from harness import receipts
-    original, seen = receipts.judge_review, []
+    from harness.receipts import ResultReceipts
+    original, seen = ResultReceipts.review_judgment, []
 
     def judge(*args, **kwargs):
         seen.append(1)
         if len(seen) > limit:
             raise AssertionError("unbounded review judgments")
         return original(*args, **kwargs)
-    return patch.object(receipts, "judge_review", side_effect=judge)
+    return patch.object(ResultReceipts, "review_judgment", autospec=True, side_effect=judge)
 
 
 class ReviewRedoTests(RepoCase):
@@ -142,26 +157,31 @@ class ReviewRedoTests(RepoCase):
         self.assertEqual(len(reviews), 5)
         self.assertNotIn("retry_of", reviews[4])
 
-    def test_invalid_rejection_reworks_without_redo(self):
+    def test_invalid_rejection_is_redone_not_reworked(self):
+        """A readable rejection over its bounds is invalid output: its blocking finding reaches no worker, the
+        redo runs on the same candidate and no work attempt is spent. Its veto holds the redo's approval for the
+        operator (review_conflicts); accepted, the run completes."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and len(calls(backend, "reviewer", "review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()], summary="x" * 4001)
+                set_review(result, [finding()], summary="x" * 4001)
 
         backend = ScriptedBackend(change)
-        run = self.engine(backend).start("Implement greet", plan())
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", plan())
+        run = accept_conflict(self, backend, engine, [entries(engine.run, "reviewer", "review")[0]["id"]])
         self.assertEqual(run["status"], "completed")
         first, second = entries(run, "reviewer", "review")
-        self.assertEqual(first["status"], "invalid_rejected")
-        self.assertNotIn("retry_of", second)
-        self.assertEqual(run["attempts"], {"greet": 2})
-        record = run["review_history"]["greet"][0]
-        self.assertEqual(record["status"], "invalid_rejected")
-        rework = calls(backend, "worker")[1]["packet"]["required_findings"]
-        self.assertEqual([(row["review_dispatch_id"], row["finding_index"]) for row in rework], [(first["id"], 0)])
+        self.assertEqual((first["status"], second["retry_of"]), ("invalid", first["id"]))
+        self.assertEqual(second["snapshot_digest"], first["snapshot_digest"])
+        self.assertEqual(run["attempts"], {"greet": 1})
+        self.assertEqual(len(calls(backend, "worker")), 1)
+        self.assertEqual([record["review_source"]["dispatch_id"] for record in run["review_history"]["greet"]],
+                         [second["id"]])
 
     def test_structurally_invalid_reviews_are_redone_not_reworked(self):
         cases = {
-            "missing summary": lambda result, packet: (result.update(verdict="request_changes", findings=[finding()]),
+            "missing summary": lambda result, packet: (set_review(result, [finding()]),
                                                        result.pop("summary")),
             "omitted dispositions": lambda result, packet: result.pop("finding_dispositions"),
             "extra key": lambda result, packet: result["finding_dispositions"].update(
@@ -177,13 +197,20 @@ class ReviewRedoTests(RepoCase):
                         if number == 1:
                             damage(result, packet)
                     elif number == 1:
-                        result.update(verdict="request_changes", findings=[finding()])
+                        set_review(result, [finding()])
                     elif number == 2:
                         damage(result, packet)
 
                 backend = ScriptedBackend(change)
                 backend.before_result = capped(20)
-                run = self.engine(backend).start("Implement greet", plan())
+                engine = self.engine(backend)
+                if name == "missing summary":
+                    # Its blocking finding is a recognisable veto: the redo's approval waits for the operator.
+                    with self.assertRaises(HarnessError):
+                        engine.start("Implement greet", plan())
+                    run = accept_conflict(self, backend, engine, [entries(engine.run, "reviewer", "review")[0]["id"]])
+                else:
+                    run = engine.start("Implement greet", plan())
                 self.assertEqual(run["status"], "completed")
                 reviews = entries(run, "reviewer", "review")
                 invalid = [entry for entry in reviews if entry["status"] == "invalid"]
@@ -194,46 +221,70 @@ class ReviewRedoTests(RepoCase):
                 history_ids = {record["dispatch_id"] for record in run["review_history"]["greet"]}
                 self.assertNotIn(invalid[0]["id"], history_ids)
 
-    def test_unresolved_required_finding_in_invalid_approval_is_a_veto(self):
+    def test_unresolved_required_finding_in_invalid_output_is_redone_on_its_batch(self):
+        """An invalid output's open row neither reopens nor closes its finding: the redo is given the same batch
+        on the same candidate, and only its valid answer counts."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] != "review":
                 return
             number = len(calls(backend, "reviewer", "review"))
             if number == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif number == 2:
                 key = finding_key(packet, "edge-case")
                 result["finding_dispositions"][key] = {"status": "open", "evidence": []}
                 result["summary"] = "x" * 4001
 
         backend = ScriptedBackend(change)
-        run = self.engine(backend).start("Implement greet", plan())
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", plan())
+        # Its open row is a veto on its candidate: the redo's approval waits for the operator.
+        run = accept_conflict(self, backend, engine, [entries(engine.run, "reviewer", "review")[1]["id"]])
         self.assertEqual(run["status"], "completed")
-        second = entries(run, "reviewer", "review")[1]
-        self.assertEqual(second["status"], "invalid_rejected")
-        record = run["review_history"]["greet"][1]
-        self.assertEqual(record["status"], "invalid_rejected")
-        self.assertEqual(record["disposition_errors"][0]["key"], "f1")
-        self.assertEqual(run["attempts"], {"greet": 3})
+        first, second, third = entries(run, "reviewer", "review")
+        self.assertEqual((second["status"], third["retry_of"]), ("invalid", second["id"]))
+        self.assertEqual(third["snapshot_digest"], second["snapshot_digest"])
+        packets = [call["packet"] for call in calls(backend, "reviewer", "review")]
+        self.assertEqual(packets[2]["required_findings"], packets[1]["required_findings"])
+        self.assertEqual([record["review_source"]["dispatch_id"] for record in run["review_history"]["greet"]],
+                         [first["id"], third["id"]])
+        self.assertEqual(run["attempts"], {"greet": 2})
 
 
 class FinalReviewRedoTests(RepoCase):
-    def test_invalid_final_rejection_keeps_the_snapshot(self):
+    def test_invalid_final_rejection_is_redone_and_never_decided(self):
+        """Whole-run rejections over their bounds are invalid output: redone once on the snapshot, then
+        invalid_output/redo_exhausted; no rejection is recorded and no commander decides on them."""
+        state = {"bad": 2}
+
         def change(backend, kwargs, packet, result):
-            if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()], summary="x" * 4001)
+            if kwargs["kind"] == "final_review" and state["bad"]:
+                state["bad"] -= 1
+                set_review(result, [finding()], summary="x" * 4001)
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
-        record = engine.run["final_history"][-1]
-        self.assertEqual(record["status"], "invalid_rejected")
-        before = len(backend.calls)
+        self.assertEqual((stops.of(caught.exception)["kind"], stops.of(caught.exception)["reason"]),
+                         ("invalid_output", "redo_exhausted"))
+        record, = engine.run["final_history"]
+        self.assertEqual((record["status"], record["phase"]), ("running", "reviewing"))
+        self.assertNotIn("review", record)
+        self.assertIsNone(engine.run.get("feedback"))
+        first, second = entries(engine.run, "reviewer", "final_review")
+        self.assertEqual((first["status"], second["status"], second["retry_of"]), ("invalid", "invalid", first["id"]))
+        self.assertEqual(decides(backend, "final"), [])
+        # The resume is a new request on the same snapshot; its valid approval completes the attempt once the
+        # operator accepts it past the two unresolved vetoes.
         with self.assertRaises(HarnessError):
             self.engine(backend).resume(engine.run["id"])
-        self.assertEqual(len(calls(backend, "reviewer", "final_review")), 1)
-        self.assertEqual(len(backend.calls), before)
+        run = accept_conflict(self, backend, engine, [first["id"], second["id"]])
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual([item["status"] for item in run["final_history"]], ["approved"])
+        self.assertEqual(run["final_history"][0]["snapshot_digest"], record["snapshot_digest"])
+        self.assertEqual(decides(backend, "final"), [])
 
     def test_invalid_final_approval_is_redone_on_the_same_snapshot(self):
         for bad in (1, 2):
@@ -331,12 +382,15 @@ class CommanderDecisionTests(RepoCase):
                     self.engine(backend).resume(engine.run["id"])
                 self.assertEqual(len(backend.calls), before)
 
-    def test_invalid_revision_is_redone(self):
+    def test_update_rewriting_a_description_is_invalid_and_redone(self):
+        # The task definition is fixed by its plan: an update that carries a description is invalid output.
         def change(backend, kwargs, packet, result):
             self.block_once(backend, kwargs, result)
             if trigger_kind(kwargs, packet) == "task" and worker_task_blocker(packet):
-                description = "" if len(decides(backend)) == 1 else "Implement greet after clarification"
-                revised_(result, packet, "Clarified", updates=[{"id": "greet", "description": description, "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                row = update(packet["original_tasks"][0], commands=[READ_ONLY])
+                if len(decides(backend)) == 1:
+                    row["description"] = "Implement greet after clarification"
+                revised_(result, packet, "Clarified", updates=[row])
 
         backend = ScriptedBackend(change)
         run = self.engine(backend).start("Implement greet", plan())
@@ -344,7 +398,13 @@ class CommanderDecisionTests(RepoCase):
         replans = entries(run, "commander", "decide")
         self.assertEqual([entry["status"] for entry in replans], ["invalid", "completed"])
         self.assertEqual(replans[1]["retry_of"], replans[0]["id"])
+        # The redo followed the invalid decide directly; no worker ran on the rejected plan.
+        roles = [call["role"] for call in backend.calls]
+        first = roles.index("commander")
+        self.assertEqual(roles[first:first + 2], ["commander", "commander"])
         self.assertEqual(len(run["plan_history"]), 2)
+        self.assertEqual(run["tasks"][0]["description"], plan()["tasks"][0]["description"])
+        self.assertEqual(run["tasks"][0]["required_commands"], [READ_ONLY])
 
     def test_out_of_scope_revision_is_held_without_redo(self):
         def change(backend, kwargs, packet, result):
@@ -353,8 +413,7 @@ class CommanderDecisionTests(RepoCase):
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="prepare", allowed_paths=["hello.py", "support.txt"])
                 revised_(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare",
-                        updates=[{"id": "greet", "description": packet["original_tasks"][0]["description"],
-                                  "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(packet["original_tasks"][0], deps=["prepare"])])
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
@@ -388,8 +447,7 @@ class CommanderDecisionTests(RepoCase):
             self.block_once(backend, kwargs, result)
             if trigger_kind(kwargs, packet) == "task" and worker_task_blocker(packet):
                 if "previous_invalid" in packet:
-                    revised_(result, packet, "Clarified", updates=[{"id": "greet", "description": "Clarified greet",
-                                                                   "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                    revised_(result, packet, "Clarified", updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
                     return
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="prepare", allowed_paths=["support.txt"], skills=["no-such-skill"])
@@ -446,16 +504,23 @@ class WorkerInvalidOutputTests(RepoCase):
         limit = self.config.data["runtime"]["max_attempts"]
         self.assertEqual(engine.run["attempts"], {"greet": limit})
         self.assertEqual(len(calls(backend, "worker")), limit)
-        # Row task-attempts, first listed exit: a raised max_attempts buys one new worker attempt
+        state, run_id = engine.directory / "state.json", engine.run["id"]
+        self.assertEqual(budget_facts(read_json(state)), ("runtime.max_attempts", limit, limit))
+        # Row task-attempts, exit status: it reads the run without a model call or a ledger write.
+        before, called = state.read_bytes(), len(backend.calls)
+        walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend,
+                  choose=exit_number(state, f"status {run_id}"), expect_status="blocked")
+        self.assertEqual((state.read_bytes(), len(backend.calls)), (before, called))
+        # Exit resume: a raised max_attempts buys one new worker attempt
         # (still invalid here, so the same stop at the new limit).
         self.config.data["runtime"]["max_attempts"] = limit + 1
         after = walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend, expect_code=3,
-                          expect_status="blocked")
-        self.assertEqual((after["attempts"], after["stop"]["data"]["limit"]), ({"greet": limit + 1}, limit + 1))
+                          choose=exit_number(state, f"resume {run_id}"), expect_status="blocked")
+        self.assertEqual((after["attempts"], budget_facts(after)), ({"greet": limit + 1}, ("runtime.max_attempts", limit + 1, limit + 1)))
         self.assertEqual(len(calls(backend, "worker")), limit + 1)
-        # The second listed exit: abandon.
-        walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend, choose=1,
-                  expect_status="abandoned")
+        # Exit abandon.
+        walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend,
+                  choose=exit_number(state, f"abandon {run_id}"), expect_status="abandoned")
 
     def test_invalid_environment_and_operator_blockers_keep_their_route_without_exemption(self):
         for kind in ("environment", "operator"):
@@ -536,13 +601,11 @@ class WorkerInvalidOutputTests(RepoCase):
 
 
     def test_interrupted_invalid_task_blocker_publication_resumes(self):
-        revised = "Implement greet after the prerequisite is clarified"
-
         def change(backend, kwargs, packet, result):
-            if kwargs["role"] == "worker" and kwargs["task"]["description"] != revised:
+            if kwargs["role"] == "worker" and READ_ONLY not in kwargs["task"].get("required_commands", []):
                 result.update(status="blocked", blocker_kind="task", blockers=["b" * 4001])
             if trigger_kind(kwargs, packet) == "task" and worker_task_blocker(packet):
-                revised_(result, packet, "Clarified", updates=[{"id": "greet", "description": revised, "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                revised_(result, packet, "Clarified", updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
@@ -652,7 +715,7 @@ class UndecodableOutputTests(RepoCase):
                 if kwargs["kind"] == "review" and not calls(self, "reviewer", "review"):
                     self.calls.append({"role": "reviewer", "kind": "review", "packet": {}})
                     path = kwargs["job"] / "response.json"
-                    path.write_text('{"verdict": "approve", "verdict": "request_changes"}')
+                    path.write_text('{"summary": "approve", "summary": "request changes"}')
                     raise UndecodableOutput(path, path.read_bytes(), "duplicate key")
                 return super().invoke(**kwargs)
 
@@ -1056,13 +1119,12 @@ class ReviewFindingRegressionTests(RepoCase):
 
     def test_discarded_optional_products_never_enter_later_context(self):
         huge = "x" * 110000
-        revised = "Implement greet after the prerequisite is clarified"
         cases = {
             "review approval": lambda backend, kwargs, packet, result: (
                 kwargs["kind"] == "review" and len(calls(backend, "reviewer", "review")) == 1
-                and result.update(verdict="request_changes", findings=[finding()], approved_memory_keys=[huge])),
+                and set_review(result, [finding()], approved_memory_keys=[huge])),
             "worker proposal": lambda backend, kwargs, packet, result: (
-                kwargs["role"] == "worker" and kwargs["task"]["description"] != revised
+                kwargs["role"] == "worker" and READ_ONLY not in kwargs["task"].get("required_commands", [])
                 and result.update(status="blocked", blocker_kind="task", blockers=["Clarify prerequisite"],
                                   proposed_memories=[{"key": huge}])),
         }
@@ -1073,7 +1135,7 @@ class ReviewFindingRegressionTests(RepoCase):
                 def change(backend, kwargs, packet, result, damage=damage):
                     damage(backend, kwargs, packet, result)
                     if trigger_kind(kwargs, packet) == "task" and worker_task_blocker(packet):
-                        revised_(result, packet, "Clarified", updates=[{"id": "greet", "description": revised, "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                        revised_(result, packet, "Clarified", updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
 
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
@@ -1200,11 +1262,11 @@ class InterruptionTests(RepoCase):
         original = engine.services.receipts.finish_review_receipt
         state = {"calls": 0}
 
-        def interrupt_second(key, schema):
+        def interrupt_second(key):
             state["calls"] += 1
             if state["calls"] == 2:
                 raise KeyboardInterrupt
-            return original(key, schema)
+            return original(key)
         with patch.object(engine.services.receipts, "finish_review_receipt", side_effect=interrupt_second):
             with self.assertRaises(KeyboardInterrupt):
                 engine.start("Implement greet", plan())

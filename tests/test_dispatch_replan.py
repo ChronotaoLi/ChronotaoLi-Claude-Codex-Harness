@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, decided, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, decided, finding, revised, set_review, trigger_kind, update
 
 
 class DispatchReplanTests(RepoCase):
@@ -17,14 +17,14 @@ class DispatchReplanTests(RepoCase):
             if operator and kwargs["role"] == "worker":
                 result.update(status="blocked", blocker_kind="operator", blockers=["Continue within original acceptance?"])
             if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding(category="evidence")])
+                set_review(result, [finding()])
             if trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"] and not revise:
                 decided(result, "ask", reason="Acceptance cannot be satisfied by reporting the unresolved failure.")
             elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"] and not packet.get("accepted"):
                 prerequisite = copy.deepcopy(self.plan()["tasks"][0])
                 prerequisite.update(id="prerequisite", title="Resolve prerequisite")
                 revised(result, packet, "Resolve the missing prerequisite first", new_tasks=[prerequisite], selected="prerequisite",
-                        updates=[{"id": "greet", "description": "Implement after prerequisite", "add_depends_on": ["prerequisite"], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(self.plan()["tasks"][0], deps=["prerequisite"])])
         return ScriptedBackend(coordinate)
 
     def test_rejected_task_can_ask_without_another_worker_and_resume_cannot_reroll(self):
@@ -87,7 +87,7 @@ class DispatchReplanTests(RepoCase):
     def test_selection_without_action_is_invalid_not_an_implement_route(self):
         def omit_action(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding(category="evidence")])
+                set_review(result, [finding()])
             if kwargs["role"] == "commander":
                 result.pop("action")
         backend = ScriptedBackend(omit_action)

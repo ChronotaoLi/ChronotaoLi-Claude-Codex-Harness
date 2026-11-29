@@ -7,7 +7,7 @@ import unittest
 from harness.context import WORKER_CONTEXT_CHARS, compact_feedback, compose, worker_view
 from harness.util import HarnessError, dump, read_json, write_json
 from test_harness import RepoCase, ROOT
-from test_runtime_changes import ScriptedBackend, validate_work_contract, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, revised, trigger_kind, update, validate_work_contract
 
 
 def maximum_worker(blocker_kind="task"):
@@ -76,8 +76,7 @@ class BoundedWorkerLifecycleTests(RepoCase):
                 self.assert_full_evidence(packet["trigger"]["feedback"]["worker"], blocked)
                 inspected.append(dispatch_id)
                 revised(result, packet, "Resolve prerequisite explicitly",
-                        updates=[{"id": "greet", "description": "Implement greet after checking prerequisites",
-                                  "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
             elif kwargs["role"] == "worker":
                 # The published revision's feedback carries the decision's trigger.
                 self.assert_full_evidence(packet["feedback"]["trigger"]["feedback"]["worker"], blocked)
@@ -100,8 +99,9 @@ class BoundedWorkerLifecycleTests(RepoCase):
         self.assertEqual(list(prompt_sizes), [entry["id"] for entry in role_dispatches])
         _, commander, fresh_worker, *_ = prompt_sizes
         self.assertEqual(inspected, [commander, fresh_worker])
-        self.assertGreater(prompt_sizes[fresh_worker], max(
-            size for dispatch_id, size in prompt_sizes.items() if dispatch_id != fresh_worker))
+        # The two prompts carrying the maximum blocker are the largest; their order follows the role skills' lengths.
+        self.assertGreater(min(prompt_sizes[commander], prompt_sizes[fresh_worker]), max(
+            size for dispatch_id, size in prompt_sizes.items() if dispatch_id not in (commander, fresh_worker)))
 
     def test_maximum_environment_blocker_survives_resume_and_stays_out_of_review(self):
         blocked = maximum_worker("environment")

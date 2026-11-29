@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, decided, finding, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, revised, set_review, trigger_kind, update
 
 
 class CommanderAskDecisionTests(RepoCase):
@@ -26,14 +26,14 @@ class CommanderAskDecisionTests(RepoCase):
             if target == 'greet' and kwargs['role'] == 'worker' and sum(c['role'] == 'worker' for c in backend.calls) == 1:
                 result.update(status='blocked', blocker_kind='task', blockers=['Need a revised approach'])
             elif target == 'final' and kwargs['kind'] == 'final_review' and sum(c['kind'] == 'final_review' for c in backend.calls) == 1:
-                result.update(verdict='request_changes', findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) in ('task', 'final') and (
                     packet['trigger'].get('feedback') or packet['trigger']['kind'] == 'final'):
                 if repeat_ask or 'operator_answer' not in packet:
                     decided(result, 'ask', reason=reason)
                 elif target == 'greet':
                     revised(result, packet, 'Use the clarified approach',
-                            updates=[dict(id='greet', description='Implement using the clarified approach', add_depends_on=[], add_allowed_paths=[], add_required_commands=[])])
+                            updates=[update(packet['original_tasks'][0], commands=[READ_ONLY])])
                 else:
                     task = copy.deepcopy(packet['original_tasks'][0])
                     task.update(id='correct', depends_on=['greet'])

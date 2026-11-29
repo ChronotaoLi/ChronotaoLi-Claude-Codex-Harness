@@ -45,8 +45,8 @@ TOP_LEVEL_FILES = frozenset(("state.json", "events.jsonl", "handoff.json", "work
                              "workspace-inputs.json", "workspace-inputs-manifest.json"))
 ROOT_DIRECTORIES = frozenset(("plans", "dispatches", "verification", "recovery", "decisions", "environment",
                               "checkpoints", "path-indexes", "observations", "preflight", "continuations",
-                              "continuation-rejections", "execution-guidance", "proposal-rejections",
-                              "input-indexes", "finding-progress"))
+                              "continuation-rejections", "proposal-rejections",
+                              "input-indexes", "task-constraints", "review-conflicts"))
 # The generated MCP configuration and empty lock files; *.tmp and memory.sqlite3* by pattern.
 EXCLUDED_NAMES = frozenset(("mcp.json", "run.lock", "store.lock", "command-admission.lock", "remove.lock"))
 DEFAULT_TAIL = 64 * 1024

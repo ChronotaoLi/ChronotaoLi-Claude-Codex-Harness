@@ -237,6 +237,10 @@ class RejectionLifecycleTests(RepoCase):
         workers = [d for d in result['dispatches'] if d['role'] == 'worker' and d.get('invoked')]
         self.assertEqual(len({d['id'] for d in workers}), 3)
         self.assertEqual(workers[1]['continuation_rejection_id'], result['continuation_rejections'][0]['id'])
+        # The direct worker and the rejection's worker were chosen by no decide; the last one was.
+        self.assertEqual(['directive_source' in d for d in workers[:2]], [False, False])
+        decide = next(d for d in result['dispatches'] if d['role'] == 'commander')
+        self.assertEqual(workers[2]['directive_source']['dispatch_id'], decide['id'])
         self.assertEqual([d['task_id'] for d in result['dispatches'] if d['role'] == 'verification'], ['greet', 'final'])
         self.assertEqual([c['kind'] for c in backend.calls if c['role'] == 'reviewer'], ['review', 'final_review'])
         self.assertEqual(backend.calls[1]['packet']['active_continuation_rejection'], result['continuation_rejections'][0]['id'])
@@ -327,8 +331,7 @@ class RejectionLifecycleTests(RepoCase):
 
     def test_resume_mutual_exclusions_do_not_register_rejection_or_dispatch(self):
         engine, backend, path, _, _ = self.waiting()
-        options = ({'execution_guidance': path}, {'environment_update': path},
-                   {'operator_decision': [path]}, {'reverify': True},
+        options = ({'environment_update': path}, {'operator_decision': [path]}, {'reverify': True},
                    {'scope': ['extra/**']})
         before = (engine.directory / 'state.json').read_bytes()
         for extra in options:

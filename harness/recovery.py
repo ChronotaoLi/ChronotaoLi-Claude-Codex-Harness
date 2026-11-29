@@ -38,6 +38,15 @@ def acceptance_review_records(run, feedback=None, *, attempt=None, candidate_dig
             and (candidate_digest is None or record.get("snapshot_digest") == candidate_digest)
             and record.get("status") != "invalidated"]
 
+@stops.reads_evidence
+def _approved_copy(review):
+    """A ledger copy's verdict, read before any authentication: a copy it cannot judge is damaged evidence."""
+    try:
+        return review_approved(review)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise HarnessError("审阅历史副本的形状无法判定；保留证据") from error
+
+
 def worker_recovery_context(run, directory, task_id, *, feedback=None):
     """Separate a retained failure from the latest evidenced task stages.
 
@@ -126,11 +135,9 @@ def worker_recovery_context(run, directory, task_id, *, feedback=None):
         review = {key: record[key] for key in ("attempt", "artifact", "snapshot_digest", "dispatch_id")
                   if key in record}
         review["status"] = ("invalidated" if invalidated else record["status"] if "status" in record else
-                            "approved" if review_approved(record["review"]) else "rejected")
+                            "approved" if _approved_copy(record["review"]) else "rejected")
         if acceptance_invalidated:
             review["invalidation_source"] = "feedback.acceptance"
-        if "review" in record:
-            review["verdict"] = record["review"]["verdict"]
         result["latest"]["review"] = review
     return result
 

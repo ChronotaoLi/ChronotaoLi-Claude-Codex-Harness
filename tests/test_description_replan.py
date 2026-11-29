@@ -1,14 +1,21 @@
-"""Description refinement retains one owned candidate across durable boundaries."""
+"""A task's definition is fixed by the plan that created it; a revision only appends.
+
+Appending scope or commands to the current task and selecting it retains its owned candidate across durable
+boundaries; any other revision archives it; a published plan version that is malformed or rewrites an earlier
+version's task stops.
+"""
 import copy
 import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
 from harness import git
+from harness.contracts import review_approved, task_revision_error, validate_plan
 from harness.util import HarnessError, read_json, write_json
 import harness.worker_receipts as worker_receipts_module
 from test_harness import ROOT, RepoCase, walk_exit
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import (READ_ONLY, ScriptedBackend, current_tasks, finding, revised, set_review, trigger_kind,
+                                  update)
 
 
 STAGED = 'def greet(name):\n    return f"Hello, {name}!"\n# retained staged candidate\n'
@@ -48,22 +55,22 @@ class DescriptionBackend(ScriptedBackend):
             (kwargs["cwd"] / "notes.txt").write_text(NOTES)
             if not self.rejected:
                 result.update(status="blocked", blocker_kind="task", blockers=["Clarify the same task"],
-                              summary="Candidate needs description refinement")
+                              summary="Candidate needs a prerequisite check")
         elif kwargs["role"] == "worker":
             with (kwargs["cwd"] / "hello.py").open("a") as stream:
                 stream.write("# fresh worker edit after retained guard consumption\n")
         if self.rejected and kwargs["kind"] == "review" and sum(
                 call["kind"] == "review" for call in self.calls) == 1:
-            result.update(verdict="request_changes", findings=[finding()])
+            set_review(result, [finding()])
         if trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"] and len(packet.get("accepted", {})) == 0:
-            updates = [{"id": "greet", "description": "Refined execution detail for the same greeting acceptance",
-                        "add_depends_on": ["prepare"] if self.prerequisite else [], "add_allowed_paths": [], "add_required_commands": []}]
+            task = self.case.plan()["tasks"][0]
+            updates = [update(task, deps=["prepare"]) if self.prerequisite else update(task, commands=[READ_ONLY])]
             new_tasks = []
             if self.prerequisite:
                 prerequisite = copy.deepcopy(self.case.plan()["tasks"][0])
                 prerequisite.update(id="prepare", title="Prepare the greeting prerequisite")
                 new_tasks.append(prerequisite)
-            revised(result, packet, "Clarify execution detail", new_tasks=new_tasks, updates=updates,
+            revised(result, packet, "Add a prerequisite check", new_tasks=new_tasks, updates=updates,
                     selected="prepare" if self.prerequisite else "greet",
                     instruction="Refine this task without changing its acceptance")
 
@@ -144,7 +151,7 @@ class DescriptionReplanTests(RepoCase):
         self.assertEqual(len(result["plan_history"]), 2)
         self.assertEqual(self.plan_file(engine)["candidate"], "retain")
         reviews = result["review_history"]["greet"]
-        self.assertEqual([item["review"]["verdict"] for item in reviews], ["request_changes", "approve"])
+        self.assertEqual([review_approved(item["review"]) for item in reviews], [False, True])
         self.assertNotEqual(reviews[0]["artifact"], reviews[1]["artifact"])
         reviewers = [d for d in result["dispatches"] if d["role"] == "reviewer" and d["kind"] == "review"]
         self.assertEqual(len({d["id"] for d in reviewers}), 2)
@@ -163,6 +170,8 @@ class DescriptionReplanTests(RepoCase):
         content = self.plan_file(engine)
         self.assertEqual(content["candidate"], "retain")
         self.assertEqual(content["directive"]["selected_task"], "greet")
+        # The revision appended one command; the task's definition is the plan's own.
+        self.assertEqual(content["tasks"][0], {**self.plan()["tasks"][0], "required_commands": [READ_ONLY]})
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(sum(call["role"] == "commander" for call in backend.calls), 1)
@@ -180,7 +189,9 @@ class DescriptionReplanTests(RepoCase):
         self.assertEqual(set(saved["plan_history"][-1]), {"revision", "artifact", "artifact_digest"})
         self.assertEqual(saved["current_task"], "greet")
         self.assertEqual(saved["pending_directive"], {"directive": content["directive"],
-                                                      "snapshot_digest": content["snapshot_digest"], "revision": 1})
+                                                      "snapshot_digest": content["snapshot_digest"], "revision": 1,
+                                                      "source": {"dispatch_id": content["source"]["dispatch_id"],
+                                                                 "action": "revise", "reason": content["reason"]}})
         self.assertEqual(saved["tasks"], content["tasks"])
         result = self.engine(backend).resume(engine.run["id"], step=True)
         self.assertEqual(set(result["accepted"]), {"greet"})
@@ -357,3 +368,141 @@ class DescriptionReplanTests(RepoCase):
         content = self.plan_file(engine)
         self.assertEqual(content["candidate"], "archive")
         self.assertNotIn("pending_directive", result)
+
+    def test_appended_dependency_archives_candidate_even_when_its_task_stays_selected(self):
+        for fields, outcome in (({"commands": [READ_ONLY]}, "retain"), ({"deps": ["first"]}, "archive")):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                seen = []
+
+                def observe(backend, kwargs, packet):
+                    if kwargs["role"] == "worker" and kwargs["task"]["id"] == "greet":
+                        seen.append(((kwargs["cwd"] / "hello.py").read_text(), (kwargs["cwd"] / "notes.txt").exists()))
+
+                def change(backend, kwargs, packet, result, fields=fields):
+                    greets = [c for c in backend.calls if c["role"] == "worker" and c["task_id"] == "greet"]
+                    if kwargs["role"] == "worker" and kwargs["task"]["id"] == "greet":
+                        with (kwargs["cwd"] / "hello.py").open("a") as stream:
+                            stream.write(f"# greet worker {len(greets)}\n")
+                        if len(greets) == 1:
+                            (kwargs["cwd"] / "notes.txt").write_text(NOTES)
+                            result.update(status="blocked", blocker_kind="task", blockers=["Order greet after first"])
+                    elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"]:
+                        revised(result, packet, "Order greet after first", selected="greet",
+                                updates=[update(current_tasks(packet)[1], **fields)])
+                plan = self.plan()
+                first = {**copy.deepcopy(plan["tasks"][0]), "id": "first", "title": "Write the first greeting",
+                         "allowed_paths": ["hello.py"]}
+                plan["tasks"].insert(0, first)
+                backend = ScriptedBackend(change)
+                backend.before_result = observe
+                engine = self.engine(backend)
+                result = engine.start("Implement greeting", plan)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(self.plan_file(engine)["candidate"], outcome)
+                (before, _), (after, notes) = seen
+                if outcome == "retain":
+                    self.assertEqual((after, notes), (before + "# greet worker 1\n", True))
+                    self.assert_no_archive(engine)
+                else:
+                    # Same task selected, but a new dependency: the next worker starts from the accepted commit.
+                    self.assertEqual((after, notes), (before, False))
+                    archive = engine.directory / "recovery" / "revision-1" / "files"
+                    self.assertEqual((archive / "notes.txt").read_text(), NOTES)
+
+    def published_revisions(self, count, plan):
+        """A run interrupted right after its ``count``-th published revision, before that directive's worker starts.
+
+        Revision 1 adds ``prepare`` (a copy of greet) as greet's new dependency; revision 2 appends a command to it.
+        """
+        def change(backend, kwargs, packet, result):
+            if kwargs["role"] == "worker" and sum(c["role"] == "worker" for c in backend.calls) <= 2:
+                result.update(status="blocked", blocker_kind="task", blockers=["A prerequisite is missing"])
+            elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"]:
+                tasks = current_tasks(packet)
+                if len(tasks) == 1:
+                    prepare = {**copy.deepcopy(tasks[0]), "id": "prepare", "title": "Prepare the greeting"}
+                    revised(result, packet, "Add a prerequisite", new_tasks=[prepare], selected="prepare",
+                            updates=[update(tasks[0], deps=["prepare"])])
+                else:  # The second version appends to the task the first one added.
+                    revised(result, packet, "Check the prerequisite", selected="prepare",
+                            updates=[update(tasks[1], commands=[READ_ONLY])])
+        backend = ScriptedBackend(change)
+        engine = self.engine(backend)
+        planning = engine.services.planning
+        original, published = planning.apply_pending_revision, []
+
+        def publish():
+            original()
+            published.append(True)
+            if len(published) == count:
+                raise KeyboardInterrupt()
+        with patch.object(planning, "apply_pending_revision", side_effect=publish), \
+                self.assertRaises(KeyboardInterrupt):
+            engine.start("Implement greeting", plan)
+        self.assertEqual(len(engine.run["plan_history"]), count + 1)
+        return engine, backend
+
+    def assert_rewritten_version_stops_resume(self, engine, backend, revision, change):
+        """Rewrite one published version with ``change`` and rebind its digest (and, for the last, the ledger's mirror),
+        so that only the content is wrong: resume stops as evidence/runtime_integrity, with no model call and the
+        ledger's bytes unchanged. Returns every version's tasks."""
+        path = engine.directory / "plans" / f"revision-{revision}.json"
+        content = read_json(path)
+        change(content)
+        write_json(path, content)
+        saved = read_json(engine.directory / "state.json")
+        saved["plan_history"][revision]["artifact_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if revision == len(saved["plan_history"]) - 1:
+            saved["tasks"] = content["tasks"]
+        write_json(engine.directory / "state.json", saved)
+        raw, calls = (engine.directory / "state.json").read_bytes(), copy.deepcopy(backend.calls)
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(engine.run["id"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("evidence", "runtime_integrity"))
+        self.assertEqual(backend.calls, calls)
+        self.assertEqual((engine.directory / "state.json").read_bytes(), raw)
+        return [self.plan_file(engine, number)["tasks"] for number in range(len(saved["plan_history"]))]
+
+    def test_published_plan_rewriting_an_earlier_version_stops_resume_before_any_dispatch(self):
+        for tamper in ("later task description", "dropped empty commands"):
+            with self.subTest(tamper=tamper):
+                self.setUp()
+                plan = self.plan()
+                plan["tasks"][0]["required_commands"] = []
+                engine, backend = self.published_revisions(2, plan)
+                self.assertEqual(self.plan_file(engine, 2)["tasks"][1]["required_commands"], [READ_ONLY])
+                if tamper == "later task description":
+                    def change(content):
+                        content["tasks"][1]["description"] = "A description the plan that created prepare never had"
+                else:
+                    def change(content):
+                        del content["tasks"][0]["required_commands"]
+                versions = self.assert_rewritten_version_stops_resume(engine, backend, 2, change)
+                # Every version is a well-formed plan: the append rule between revisions 1 and 2 is what stops.
+                for tasks in versions:
+                    validate_plan({"tasks": tasks})
+                self.assertIsNotNone(task_revision_error(versions[1], versions[2]))
+
+    def test_malformed_published_plan_version_stops_resume_before_any_dispatch(self):
+        """Each published version is checked against the plan contract before adjacent versions are compared.
+
+        Each case is one the append rule alone lets through: the last version's new task has no later version, a
+        middle version's new task lacks a key the next version supplies, and ``0 == False`` hides a changed index.
+        """
+        cases = {"latest new task depends_on null": (1, 1, lambda tasks: tasks[1].update(depends_on=None)),
+                 "middle new task without allowed_paths": (2, 1, lambda tasks: tasks[1].pop("allowed_paths")),
+                 "acceptance_index 0 to false": (2, 2, lambda tasks: tasks[0]["evidence_requirements"][0].update(
+                     acceptance_index=False))}
+        for name, (count, revision, change) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                plan = self.plan()
+                plan["tasks"][0]["evidence_requirements"] = [
+                    {"id": "greeting", "acceptance_index": 0, "kind": "static", "path": "hello.py"}]
+                engine, backend = self.published_revisions(count, plan)
+                versions = self.assert_rewritten_version_stops_resume(
+                    engine, backend, revision, lambda content: change(content["tasks"]))
+                with self.assertRaises(HarnessError):
+                    validate_plan({"tasks": versions[revision]})

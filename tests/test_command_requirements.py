@@ -11,7 +11,7 @@ from harness.requirements import missing_commands
 from harness.util import HarnessError, read_json
 import harness.worker_receipts as worker_receipts_module
 from test_harness import ROOT, RepoCase, walk_exit
-from test_runtime_changes import ScriptedBackend, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, revised, trigger_kind, update
 
 
 class CommandRequirementsTests(RepoCase):
@@ -166,8 +166,7 @@ class CommandRequirementsTests(RepoCase):
                             original = copy.deepcopy(plan['tasks'][0])
                             revised(result, packet, 'x' * 4001 if long_reason and not repairing else 'Prepare prerequisite',
                                     new_tasks=[{**original, 'id': 'prep', 'required_commands': copy.deepcopy(commands)}],
-                                    updates=[{'id': original['id'], 'description': original['description'],
-                                              'add_depends_on': ['prep'], 'add_allowed_paths': [], 'add_required_commands': []}], selected='prep')
+                                    updates=[update(original, deps=['prep'])], selected='prep')
 
                     backend = ScriptedBackend(declare)
                     result = self.engine(backend).start('Implement greet', plan)
@@ -254,13 +253,10 @@ class CommandRequirementsTests(RepoCase):
         for changed in ([], [{'cwd': '.', 'argv': ['different']}], [second, self.command], [self.command],
                         [additional, self.command, second]):
             proposed = copy.deepcopy(old)
-            proposed[0]['description'] += ' Refined.'
             proposed[0]['required_commands'] = changed
-            with self.subTest(changed=changed), self.assertRaises(HarnessError):
+            with self.subTest(changed=changed), self.assertRaisesRegex(HarnessError, 'required_commands'):
                 validate_revision(old, proposed, [])
         proposed = copy.deepcopy(old)
-        proposed[0]['description'] += ' Refined.'
-        self.assertEqual(validate_revision(old, proposed, []), proposed)
         proposed[0]['required_commands'] = [self.command, second, additional]
         self.assertEqual(validate_revision(old, proposed, []), proposed)
 

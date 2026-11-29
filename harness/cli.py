@@ -14,12 +14,11 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from . import config as layers, dashboard, git, interrupts, observe, quota_wait, scope as boundary, stops
+from . import config as layers, dashboard, git, interrupts, observe, quota_wait, rework, scope as boundary, stops, task_constraints
 from .adapters import DemoBackend
 from .budgets import attempts_total, work_attempts
 from .cleanup import blocked, cleanup_run
 from .config import Config
-from .convergence import convergence_summary, review_rounds
 from .memory import Memory, MemoryRecordError, _cli_input_option, bind_source_files
 from .operations import (RUN_ID, OperationRecord, config_identity, digest_assets, first_line, harness_identity,
                          shared_paths, warn)
@@ -176,8 +175,7 @@ def status_summary(run, *, integrity_stop=None):
     result["budgets"]["work_attempts"] = status_work_attempts(run, integrity_stop=integrity_stop)
     # Every worker invocation, summed from the validated per-task counters.
     result["budgets"]["attempts_total"] = attempts_total(run)
-    result["convergence"] = convergence_summary(run, result["budgets"]["work_attempts"])
-    result["review_rounds"] = review_rounds(run)
+    result["rework"] = rework.status_view(run)
     from .diagnostics import budget_explanation, ledger_stage, remaining_model_calls
     result["ledger_stage"] = ledger_stage(run)
     result["budget_explanation"] = budget_explanation(run, result["budgets"]["work_attempts"])
@@ -212,6 +210,16 @@ def status_summary(run, *, integrity_stop=None):
     if isinstance(directive, dict) and directive.get("continuation_rejection_id"):
         result["continuation"] = {"state": "revision_pending", "task_id": run.get("current_task"),
                                   "rejection_id": directive["continuation_rejection_id"]}
+    # Each unaccepted task's last record as saved; status runs no load checks, so rows are only type-guarded.
+    rows = run.get("task_constraints", [])
+    latest = {row["task_id"]: row for row in (rows if isinstance(rows, list) else [])
+              if isinstance(row, dict) and isinstance(row.get("task_id"), str)}
+    # A null summary withdraws; a last row with any other mistyped field is damaged and omitted.
+    constraints = {tid: {key: row[key] for key in ("id", "sequence", "summary")} for tid, row in latest.items()
+                   if tid not in run.get("accepted", {}) and type(row.get("id")) is str
+                   and type(row.get("sequence")) is int and type(row.get("summary")) is str}
+    if constraints:
+        result["task_constraints"] = constraints
     command_report = run.get("command_requirements", {})
     if not isinstance(command_report, dict) or not isinstance(command_report.get("missing", {}), dict):
         raise HarnessError("运行台账 command_requirements 诊断无效；使用 status --full 查看原始内容")
@@ -508,12 +516,12 @@ def operation_arguments(args):
                 "commander": args.commander, "pause_after_plan": args.pause_after_plan, "step": args.step,
                 "scope": list(args.scope or ())}
     return {"run_id": args.run_id, "approve_plan": args.approve_plan, "step": args.step,
-            "reverify": args.reverify,
+            "no_dispatch": args.no_dispatch, "reverify": args.reverify,
             "confirm_exited": list(args.confirm_exited or ()),
             "environment_update": str(args.environment_update) if args.environment_update is not None else None,
             "operator_decision": [str(path) for path in args.operator_decision or ()],
-            "execution_guidance": str(args.execution_guidance) if getattr(args, "execution_guidance", None) is not None else None,
             "reject_request": str(args.reject_request) if getattr(args, "reject_request", None) is not None else None,
+            "accept_review": getattr(args, "accept_review", None),
             "scope": list(args.scope or ())}
 
 
@@ -528,10 +536,12 @@ def resume_options(args):
                                         else args.operator_decision)
     if args.scope:
         options["scope"] = args.scope
-    if getattr(args, "execution_guidance", None) is not None:
-        options["execution_guidance"] = args.execution_guidance
+    if args.no_dispatch:
+        options["no_dispatch"] = True
     if getattr(args, "reject_request", None) is not None:
         options["reject_request"] = args.reject_request
+    if getattr(args, "accept_review", None) is not None:
+        options["accept_review"] = args.accept_review
     return options
 
 
@@ -539,7 +549,6 @@ def file_inputs_present(args):
     if args.command == "run":
         return args.plan is not None
     return (args.environment_update is not None or bool(args.operator_decision)
-            or getattr(args, "execution_guidance", None) is not None
             or getattr(args, "reject_request", None) is not None)
 
 
@@ -725,15 +734,17 @@ def _main(argv=None):
     resume.add_argument("--operation-id", metavar="ID", help="本次操作记录的 ID；默认自动生成，已存在则拒绝")
     resume.add_argument("--approve-plan", action="store_true", help="批准等待确认的计划并继续")
     resume.add_argument("--step", action="store_true", help="最多接受一个任务后暂停")
+    resume.add_argument("--no-dispatch", action="store_true",
+                        help="照常预检与结算，下一步要新派发模型时暂停为 paused，不调用模型；之后用 status RUN --full 查看实际阶段")
     resume.add_argument("--reverify", action="store_true", help="仅在本次恢复首次整体验收时重验失败快照；不重抽审阅结论；已返回的指挥决定存在时拒绝")
     resume.add_argument("--confirm-exited", action="append", metavar="DISPATCH_ID",
                         help="确认指定旧 dispatch 已退出并记录证据；可重复指定")
     resume.add_argument("--environment-update", type=Path, metavar="FILE",
                         help="提供操作者环境澄清 JSON 文件；不扩展权限、文件范围或命令授权")
-    resume.add_argument("--execution-guidance", type=Path, metavar="FILE",
-                        help="在停止边界提供绑定任务及候选的执行约束；不授权命令或放松验收")
     resume.add_argument("--reject-request", type=Path, metavar="FILE",
-                        help="拒绝已判定合格而未落地的指挥提案，或当前续作请求（{request_id, reason}）；不授权命令、不重置预算")
+                        help="拒绝已判定合格而未落地的指挥提案、当前续作请求，或审阅冲突里的批准（{request_id, reason}）；不授权命令、不重置预算")
+    resume.add_argument("--accept-review", metavar="CONFLICT_ID",
+                        help="接受审阅冲突停止里的合格批准（request_id）；只登记选择，其余接受门照常检查")
     resume.add_argument("--operator-decision", type=Path, action="append", metavar="FILE",
                         help="回答 status 中的操作者决策请求；可重复指定，整批校验保存后继续，不跳过验收或授予命令权限")
     resume.add_argument("--scope", action="append", metavar="PATTERN",
@@ -751,6 +762,11 @@ def _main(argv=None):
     abandon.add_argument("run_id", help=run_id)
     abandon.add_argument("--confirm-exited", action="append", metavar="DISPATCH_ID",
                          help="确认指定旧 dispatch 已退出并记录证据；可重复指定")
+    constrain = _command(sub, "constrain", "在停点为一个未接受的任务登记、替换或撤回操作者约束；只登记，不派发模型、"
+                                           "不改变 run 的状态与预算，之后用普通 resume 继续")
+    constrain.add_argument("run_id", help=run_id)
+    constrain.add_argument("file", type=Path, metavar="FILE",
+                           help='约束 JSON 文件 {"task_id": …, "summary": …}；summary 为该任务完整的当前约束，null 表示撤回')
     retirement = _command(sub, "cleanup-run", "预览 run 保留的全新验证检出与工作树；保留分支、台账与证据，不加载配置")
     retirement.add_argument("run_id", help=run_id)
     retirement.add_argument("--remove", action="store_true",
@@ -939,6 +955,13 @@ def _main(argv=None):
                     options = {"confirm_exited": args.confirm_exited} if args.confirm_exited else {}
                     result = Runtime(config, repo).abandon(args.run_id, **options)
                     observe_command_result(lambda: print_saved_result(status_summary(result)), saved_run_id=args.run_id)
+            elif args.command == "constrain":
+                with interrupts.installed():
+                    # Read and checked once before Runtime, whose construction makes private state.
+                    precheck_run(state, args.run_id, load=True)
+                    value = task_constraints.read_input(args.file)
+                    result = Runtime(config, repo).constrain(args.run_id, value)
+                    observe_command_result(lambda: print_saved_result(result), saved_run_id=args.run_id)
             elif args.command == "sync":
                 claude, codex = mcp_configs(config, state, args.role)
                 try:

@@ -29,60 +29,68 @@ def _handoff_evidence(outcome, source):
 
 
 @stops.reads_evidence
-def read_worker_input(directory, entry, intent, field):
-    """Read one referenced input after checking its path, file type and SHA256."""
-    dispatch_id = entry['id']
+def read_input(directory, dispatch_id, name, artifact, digest, label):
+    """Read one published dispatch input after checking its path, file type and SHA256."""
     if (not isinstance(dispatch_id, str) or dispatch_id in ('', '.', '..')
             or '/' in dispatch_id or '\0' in dispatch_id):
-        raise HarnessError('worker input dispatch identity invalid; preserve evidence')
+        raise HarnessError(f'{label} dispatch identity invalid; preserve evidence')
     job = Path(directory) / 'dispatches' / dispatch_id
-    path = job / INPUTS[field]
-    digest = intent.get(field + '_artifact_digest')
-    if intent.get(field + '_artifact') != str(path) or not isinstance(digest, str):
-        raise HarnessError(f'worker {field} reference invalid; preserve evidence')
-    raw = worker_evidence_files(job).read((INPUTS[field],), limit=None).evidence({'artifact': str(path)})
+    path = job / name
+    if artifact != str(path) or not isinstance(digest, str):
+        raise HarnessError(f'{label} reference invalid; preserve evidence')
+    raw = worker_evidence_files(job).read((name,), limit=None).evidence({'artifact': str(path)})
     if hashlib.sha256(raw).hexdigest() != digest:
-        raise HarnessError(f'worker {field} artifact changed; preserve evidence: {path}')
+        raise HarnessError(f'{label} artifact changed; preserve evidence: {path}')
     try:
         value = json.loads(raw)
     except (ValueError, UnicodeError) as error:
-        raise HarnessError(f'worker {field} artifact is not valid JSON; preserve evidence') from error
+        raise HarnessError(f'{label} artifact is not valid JSON; preserve evidence') from error
     if not isinstance(value, dict):
-        raise HarnessError(f'worker {field} artifact must be an object; preserve evidence')
+        raise HarnessError(f'{label} artifact must be an object; preserve evidence')
     return value
+
+
+def read_worker_input(directory, entry, intent, field):
+    return read_input(directory, entry['id'], INPUTS[field], intent.get(field + '_artifact'),
+                      intent.get(field + '_artifact_digest'), f'worker {field}')
+
+
+def publish_input(context, dispatch_id, name, value, label):
+    """Write and verify one immutable dispatch input before any accounting: its path and SHA256.
+
+    The caller mutates budgets, the receipt intent and invoked only after this
+    returns, then saves them together. A failed write therefore charges nothing;
+    an unreferenced file left by an interruption is ignored by later dispatches.
+    """
+    path = context.directory / 'dispatches' / dispatch_id / name
+    raw = json_bytes(value)
+    source = {'artifact': str(path)}
+    files = run_files(context).under('dispatches', dispatch_id)
+    probe = files.probe((name,)).or_local_io()
+    if probe.state != 'present' and not (probe.state == 'absent' and probe.step.leaf):
+        probe.evidence(source)
+    try:
+        if probe.state == 'absent' and probe.step.leaf:
+            write_json(path, value)
+    except OSError as error:
+        raise HarnessError(f'cannot publish {label} before invocation; no budget was charged: {error}', stop=stops.make("runtime_failure", "io", data={"error_type": type(error).__name__})) from error
+    if files.read((name,), limit=None).evidence(source) != raw:
+        raise EvidenceError(f'{label} artifact conflict; preserve evidence',
+                            stop=stops.make("evidence", "runtime_integrity", source=source))
+    return {'artifact': str(path), 'artifact_digest': hashlib.sha256(raw).hexdigest()}
 
 
 class WorkerReceipts(RuntimeService):
     def publish_inputs(self, entry, schema, packet):
-        """Write and verify the immutable worker inputs before any accounting.
-
-        The caller mutates budgets, the receipt intent and invoked only after this
-        returns, then saves them together. A failed write therefore charges nothing;
-        an unreferenced file left by an interruption is ignored by later dispatches.
-        """
+        """Publish the immutable worker inputs (``publish_input``) before any accounting."""
         key = f"worker:{entry['kind']}:{entry['task_id']}"
         if key in self.context.run['worker_receipts']:
             raise HarnessError('worker receipt already active')
-        job = self.context.directory / 'dispatches' / entry['id']
         inputs = {}
         for field, value in (('packet', packet), ('schema', schema)):
-            path = job / INPUTS[field]
-            raw = json_bytes(value)
-            source = {'artifact': str(path)}
-            files = run_files(self.context).under('dispatches', entry['id'])
-            probe = files.probe((path.name,)).or_local_io()
-            if probe.state != 'present' and not (probe.state == 'absent' and probe.step.leaf):
-                probe.evidence(source)
-            try:
-                if probe.state == 'absent' and probe.step.leaf:
-                    write_json(path, value)
-            except OSError as error:
-                raise HarnessError(f'cannot publish worker {field} before invocation; no budget was charged: {error}', stop=stops.make("runtime_failure", "io", data={"error_type": type(error).__name__})) from error
-            if files.read((path.name,), limit=None).evidence(source) != raw:
-                raise EvidenceError(f'worker {field} artifact conflict; preserve evidence',
-                                    stop=stops.make("evidence", "runtime_integrity", source=source))
-            inputs[field + '_artifact'] = str(path)
-            inputs[field + '_artifact_digest'] = hashlib.sha256(raw).hexdigest()
+            published = publish_input(self.context, entry['id'], INPUTS[field], value, f'worker {field}')
+            inputs[field + '_artifact'] = published['artifact']
+            inputs[field + '_artifact_digest'] = published['artifact_digest']
         return inputs
 
     def prepare_intent(self, entry, inputs, *, digest, attempt):

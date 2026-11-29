@@ -860,7 +860,7 @@ APP_JS = r""""use strict";
     return "续作请求的类型或内容无法识别；可核对目标仓库的 .harness/project.toml 中的 permissions.worker_commands 与 runtime.agent_timeout_seconds。";
   }
 
-  // Only what needs the operator now; a recorded quota wait, rework hints and call errors are shown where they belong.
+  // Only what needs the operator now; a recorded quota wait, the rework record and call errors are shown where they belong.
   function attentionItems(data, run, summary) {
     var items = [];
     function add(tone, title, body) { items.push({ tone: tone, title: title, body: body }); }
@@ -975,93 +975,216 @@ APP_JS = r""""use strict";
     return box;
   }
 
-  // Rework hints observe finished reviews and attempt counts: history to judge by, not an item to act on now.
-  function conclusionText(review) {
-    if (review.outcome === "rejected") {
-      return "否决" + (review.verdict === "approve" ? "（审阅写的是 approve，因阻断问题或处置缺口被否决）" : "");
-    }
-    if (review.outcome === "approved") { return "批准，待接受"; }
-    if (review.outcome === "invalidated") { return "审阅记录已失效（候选变化）"; }
-    return show(review.outcome);
+  // The rework record (status RUN's rework) states ledger facts: history to judge by, not an item to act on now.
+  // Its outcomes are the ledger's words; an attempt in flight is named as recorded, never as a live process.
+  var REWORK_OUTCOME = {
+    running: "未结束（台账）", verifying: "验证阶段（台账）", reviewing: "审阅阶段（台账）", rejected: "否决",
+    invalidated: "审阅记录已失效", approved: "批准", approval_not_accepted: "批准未被接受", no_review: "无审阅记录",
+    rejected_by_operator: "批准被所有者退回", verification_failed: "整体验证失败", left_rejected: "拒绝后候选已变化"
+  };
+  var OWNER_CHOICE = { accept: "所有者接受了这份批准", reject: "所有者退回了这份批准" };
+  var IN_FLIGHT = ["running", "verifying", "reviewing"];
+  var REWORKED = ["rejected", "invalidated", "no_review", "rejected_by_operator"];
+  var ATTEMPT_ROWS = 10;
+  var RECENT_SIZES = 5;
+  function objects(value) { return Array.isArray(value) ? value.filter(function (item) { return item && typeof item === "object"; }) : []; }
+  function sizeOf(row) { return row.size && typeof row.size === "object" ? row.size : null; }
+  function lines(size) {
+    return "+" + show(size.added_lines) + "/−" + show(size.deleted_lines) +
+      (typeof size.binary_files === "number" && size.binary_files > 0 ? "（另有 " + size.binary_files + " 个二进制文件）" : "");
   }
-  function taskRework(item) {
-    var latest = item.latest_review && typeof item.latest_review === "object" ? item.latest_review : null;
-    var compared = Array.isArray(item.compared_reviews) ? item.compared_reviews.filter(function (ref) {
-      return ref && typeof ref === "object"; }) : [];
-    var labels = Array.isArray(item.repeated_labels) ? item.repeated_labels : [];
-    var since = item.attempts_since_latest_review;
-    var box = el("div", "alert tone-info");
-    attr(box, "data-rework-item", "task:" + present(item.task_id));
-    attr(box, "data-latest-attempt", present(item.latest_attempt));
-    attr(box, "data-since-review", present(since));
-    attr(box, "data-latest-outcome", latest ? present(latest.outcome) : "");
-    attr(box, "data-compared-rounds", compared.map(function (ref) { return present(ref.round); }).join(","));
-    box.appendChild(el("h3", null, "任务 " + show(item.task_id)));
-    box.appendChild(el("p", null, "工作尝试 " + show(item.work_attempts) + " 次 · 有结论的尝试中实际否决 " +
-      show(item.review_rejections) + " 次"));
-    if (compared.length) {
-      var basis = el("p", null, "依据：");
-      attr(basis, "data-basis", "label");
-      compared.forEach(function (ref, index) {
-        put(basis, (index ? "；" : "") + "第 " + show(ref.round) + " 轮（第 " + show(ref.attempt) + " 次尝试，审阅 ");
-        basis.appendChild(idMono(ref.review_dispatch_id));
-        put(basis, "）");
-      });
-      put(basis, "都新报告了阻断标签 ");
-      labels.forEach(function (label, index) {
-        if (index) { put(basis, "、"); }
-        basis.appendChild(mono(label));
-      });
-      if (item.repeated_labels_truncated) { put(basis, " 等（只列前 " + labels.length + " 个）"); }
-      box.appendChild(basis);
-      box.appendChild(notice("最近两次有结论的尝试都被否决，且都新报告了这些标签。标签是审阅者写的文字，相同标签不代表同一个问题；" +
-        "以原键 open 指出的旧问题不算重复报告。可对照“运行信息”标签页的审阅轮次。", "hint"));
+  function signed(value) { return typeof value === "number" && value > 0 ? "+" + value : show(value); }
+  function excerpt(value) {
+    if (Array.isArray(value)) { value = value.join("；"); }
+    return typeof value === "string" && value.trim() ? clip(value, TEXT_EXCERPT).text : "（空）";
+  }
+  function outcomeNode(outcome) {
+    var node = el("span", null, own(REWORK_OUTCOME, outcome) || show(outcome));
+    attr(node, "data-outcome", present(outcome));
+    return node;
+  }
+  // An attempt's conclusion, and the owner's choice on a review conflict where the ledger records one: the choice
+  // file is named, not read; a rejection keeps its reason on the record it voided.
+  function conclusion(row) {
+    var choice = row.operator_choice && typeof row.operator_choice === "object" ? row.operator_choice : null;
+    if (!choice) { return outcomeNode(row.outcome); }
+    var note = line("item-sub", own(OWNER_CHOICE, choice.choice) || "所有者的选择：" + show(choice.choice),
+      typeof choice.reason === "string" ? "，理由：" + excerpt(choice.reason) : null, " · 选择文件 ", mono(choice.artifact));
+    attr(note, "data-operator-choice", present(choice.choice));
+    return line(null, outcomeNode(row.outcome), note);
+  }
+  // The attempt still in its stage per the ledger: its unjudged findings are unobserved, not left unjudged.
+  function pendingAttempt(attempts) {
+    var last = attempts[attempts.length - 1];
+    return last && IN_FLIGHT.indexOf(last.outcome) >= 0 ? last.attempt : null;
+  }
+  function reworkSizes(attempts) {
+    var sized = attempts.filter(sizeOf);
+    var box = el("div");
+    attr(box, "data-rework-sizes", "true");
+    if (sized.length) {
+      var last = sized[sized.length - 1];
+      var first = sized.filter(function (row) { return row.size.base_commit === last.size.base_commit; })[0];
+      var head = el("p", null, "候选规模（相对任务基线）：" + (first === last ? "" : "第 " + show(first.attempt) + " 次 " +
+        lines(first.size) + " → ") + "第 " + show(last.attempt) + " 次 " + lines(last.size));
+      attr(head, "data-size-first", present(first.attempt));
+      attr(head, "data-size-latest", present(last.attempt));
+      box.appendChild(head);
     } else {
-      box.appendChild(el("p", null, "依据：只因工作尝试次数达到阈值触发，没有可比较的重复报告标签。"));
+      box.appendChild(el("p", null, "候选规模：无候选测量"));
     }
-    var when;
-    if (!latest) { when = "尚无有结论的审阅"; }
-    else if (typeof since !== "number") { when = "尝试编号不可用"; }
-    else if (since > 0) {
-      when = "最近一次有结论的是第 " + show(latest.attempt) + " 次尝试（第 " + show(latest.round) + " 轮，" + conclusionText(latest) +
-        "）；之后尝试编号已到第 " + show(item.latest_attempt) + " 次（编号增加 " + since + "，被豁免的调用也占编号），尚无审阅结论";
-    } else {
-      when = "最新一次尝试（第 " + show(item.latest_attempt) + " 次）的结论：" + conclusionText(latest) +
-        "（第 " + show(latest.round) + " 轮）";
-    }
-    box.appendChild(el("p", null, when));
+    var recent = el("p", "item-sub", "最近 " + Math.min(RECENT_SIZES, attempts.length) + " 次：");
+    attempts.slice(-RECENT_SIZES).forEach(function (row, index) {
+      var size = sizeOf(row);
+      var item = el("span", null, (index ? "；" : "") + "第 " + show(row.attempt) + " 次 " + (size ? lines(size) : "无候选测量"));
+      attr(item, "data-size-attempt", present(row.attempt));
+      attr(item, "data-size-measured", !!size);
+      if (size && !row.change && sized.indexOf(row) > 0) {
+        put(item, "（基线变了，不比较）");
+        attr(item, "data-base-changed", "true");
+      }
+      recent.appendChild(item);
+    });
+    box.appendChild(recent);
     return box;
   }
-  function finalRework(item) {
-    var rejection = item.latest_rejection && typeof item.latest_rejection === "object" ? item.latest_rejection : {};
-    var last = item.latest_final_attempt && typeof item.latest_final_attempt === "object" ? item.latest_final_attempt : {};
+  function reworkFindings(record, attempts) {
+    var pending = pendingAttempt(attempts);
+    var open = objects(record.findings).filter(function (row) { return row.status === "open"; });
+    var streak = function (row) { return typeof row.open_streak === "number" ? row.open_streak : 0; };
+    open.sort(function (a, b) { return streak(b) - streak(a); });
+    var box = el("div");
+    attr(box, "data-rework-open", open.length);
+    box.appendChild(el("p", null, "仍开着的问题：" + (open.length ? open.length + " 条" : "无")));
+    if (!open.length) { return box; }
+    var ul = el("ul", "items");
+    open.forEach(function (row) {
+      var li = el("li");
+      attr(li, "data-finding", show(row.review_dispatch_id) + "#" + show(row.finding_index));
+      attr(li, "data-open-streak", present(row.open_streak));
+      var basis = row.basis && typeof row.basis === "object" ? row.basis : {};
+      li.appendChild(line("item-head", mono(row.label), el("span", "item-sub", "出处 " + show(basis.kind) +
+        (basis.ref ? " · " + show(basis.ref) : ""))));
+      li.appendChild(el("p", "excerpt", excerpt(row.message)));
+      var since = row.open_streak_since_attempt, judged = objects(row.judgments).some(function (item) {
+        return item.attempt === pending && item.counted === true; });
+      var counted = el("div", "item-sub", "第 " + show(row.raised_attempt) + " 次提出 · 连续 " + show(row.open_streak) + " 个候选判 open");
+      if (since !== null && since !== undefined) {
+        put(counted, "（自第 " + show(since) + " 次；其间 " + show(row.unobserved_in_streak) + " 个候选未判定");
+        if (pending !== null && !judged) {
+          put(counted, "，含台账中尚无结论的第 " + show(pending) + " 次");
+          attr(li, "data-unobserved-pending", present(pending));
+        }
+        put(counted, "）");
+      }
+      put(counted, " · 重开 " + show(row.reopened) + " 次");
+      li.appendChild(counted);
+      li.appendChild(line("item-sub", "来源：审阅原件 ", mono(row.artifact), " · 审阅 ", idMono(row.review_dispatch_id)));
+      var latest = row.latest && typeof row.latest === "object" ? row.latest : null;
+      // The judging review's original lies where every returned result does: under its dispatch in the run directory.
+      var original = latest && typeof latest.review_dispatch_id === "string" ? "dispatches/" + latest.review_dispatch_id +
+        "/returned-result.json" : null;
+      li.appendChild(latest ? line("item-sub", "最新判定：第 " + show(latest.attempt) + " 次 " + show(latest.written) +
+        " · 来源：审阅原件（运行目录下） ", mono(original), " · 审阅 ", idMono(latest.review_dispatch_id), "：" + excerpt(latest.evidence))
+        : el("div", "item-sub", "尚无计入的判定"));
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    return box;
+  }
+  function newBlocking(row) {
+    var kinds = row.new_by_basis && typeof row.new_by_basis === "object" ? row.new_by_basis : {};
+    var parts = Object.keys(kinds).map(function (kind) { return kind + " " + show(kinds[kind]); });
+    return show(row.new_blocking) + (parts.length ? "（" + parts.join("、") + "）" : "");
+  }
+  function unobserved(row) {
+    var pending = IN_FLIGHT.indexOf(row.outcome) >= 0;
+    var node = el("span", null, show(row.unobserved) + (pending ? "（这次尝试尚无结论）" : ""));
+    attr(node, "data-unobserved", present(row.unobserved));
+    if (pending) { attr(node, "data-pending", "true"); }
+    return node;
+  }
+  // The latest rows in a table, the earlier ones behind a disclosure.
+  function attemptTable(key, attempts, headers, cells) {
+    var holder = el("div");
+    holder.appendChild(table(headers, attempts.slice(-ATTEMPT_ROWS).map(cells), key));
+    var earlier = attempts.slice(0, -ATTEMPT_ROWS);
+    if (earlier.length) {
+      var more = disclosure(key + ":earlier", "展开更早的 " + earlier.length + " 次尝试");
+      more.appendChild(table(headers, earlier.map(cells), key + ":earlier"));
+      holder.appendChild(more);
+    }
+    return holder;
+  }
+  function taskRework(id, record) {
+    var attempts = objects(record.attempts), sized = attempts.filter(sizeOf);
+    var budget = record.work_attempts && typeof record.work_attempts === "object" ? record.work_attempts : {};
+    var box = el("div", "alert tone-info");
+    attr(box, "data-rework-item", "task:" + id);
+    box.appendChild(el("h3", null, "任务 " + id + " · 工作尝试 已用 " + show(budget.used) + " / 上限 " + show(budget.limit) +
+      "（剩余 " + show(budget.remaining) + "）"));
+    box.appendChild(reworkSizes(attempts));
+    box.appendChild(reworkFindings(record, attempts));
+    box.appendChild(attemptTable("rework-task:" + id, attempts, ["尝试", "规模", "相对变化", "新阻断（按出处）", "解决", "重开",
+      "仍 open", "未判定", "结论", "指挥决定"], function (row) {
+      var size = sizeOf(row), change = row.change && typeof row.change === "object" ? row.change : null;
+      var decision = row.decision && typeof row.decision === "object" ? row.decision : null;
+      return [show(row.attempt) + (row.exempt ? "（豁免）" : ""), size ? lines(size) + " · " + fmtBytes(size.diff_bytes) : "无候选测量",
+        change ? "相对第 " + show(change.from_attempt) + " 次：新增 " + signed(change.added_lines) + "，删除 " + signed(change.deleted_lines)
+          : size && sized.indexOf(row) > 0 ? "基线变了，不比较" : optional(null),
+        newBlocking(row), row.resolved, row.reopened, row.still_open, unobserved(row), conclusion(row),
+        decision ? line(null, show(decision.action) + " · " + excerpt(decision.reason) + " · ", idMono(decision.dispatch_id)) : optional(null)];
+    }));
+    return box;
+  }
+  function finalRework(record) {
+    var attempts = objects(record.attempts);
     var box = el("div", "alert tone-info");
     attr(box, "data-rework-item", "final");
-    attr(box, "data-latest-rejection-attempt", present(rejection.attempt));
-    attr(box, "data-latest-final-attempt", present(last.attempt));
     box.appendChild(el("h3", null, "整体验收"));
-    box.appendChild(el("p", null, "整体审阅拒绝 " + show(item.review_rejections) + " 次"));
-    var rejected = el("p", null, "最近一次拒绝：第 " + show(rejection.attempt) + " 次整体尝试，审阅 ");
-    rejected.appendChild(idMono(rejection.review_dispatch_id));
-    box.appendChild(rejected);
-    var recorded = el("p", null, "最近一次整体尝试：第 " + show(last.attempt) + " 次，台账记录 status ");
-    recorded.appendChild(mono(last.status));
-    put(recorded, " · phase ");
-    recorded.appendChild(mono(last.phase));
-    box.appendChild(recorded);
+    box.appendChild(reworkFindings(record, attempts));
+    box.appendChild(attemptTable("rework-final", attempts, ["整体尝试", "HEAD", "审阅批数", "新阻断（按出处）", "解决", "重开",
+      "仍 open", "未判定", "结论"], function (row) {
+      return [show(row.attempt), mono(row.head), objects(row.reviews).length, newBlocking(row), row.resolved, row.reopened,
+        row.still_open, unobserved(row), conclusion(row)];
+    }));
     return box;
   }
-  function reworkSection(convergence) {
-    var warnings = convergence && Array.isArray(convergence.warnings) ? convergence.warnings.filter(function (item) {
-      return item && typeof item === "object"; }) : [];
-    if (!warnings.length) { return null; }
-    var section = card("返工提示（已结束审阅与尝试计数的历史观察，不需要立即处理）");
+  function unavailableItem(key, title, reason) {
+    var box = el("div", "alert tone-info");
+    attr(box, "data-rework-item", key);
+    attr(box, "data-unavailable", "true");
+    box.appendChild(el("h3", null, title));
+    box.appendChild(el("p", null, "返工记录不可用：" + show(reason)));
+    return box;
+  }
+  // Until the run ends: each unaccepted task with a rejected, invalidated, unreviewed or owner-returned attempt, and
+  // the whole run once it was rejected; an item that cannot be computed is shown as unavailable on its own.
+  function reworkSection(rework, run, accepted) {
+    if (!rework || typeof rework !== "object" || run.status === "completed" || run.status === "abandoned") { return null; }
+    var tasks = rework.tasks && typeof rework.tasks === "object" ? rework.tasks : {};
+    var items = [];
+    Object.keys(tasks).forEach(function (id) {
+      var record = tasks[id];
+      if (!record || typeof record !== "object") { return; }
+      if (record.unavailable !== undefined) {
+        if (accepted.indexOf(id) < 0) { items.push(unavailableItem("task:" + id, "任务 " + id, record.unavailable)); }
+      } else if (!record.accepted && objects(record.attempts).some(function (row) { return REWORKED.indexOf(row.outcome) >= 0; })) {
+        items.push(taskRework(id, record));
+      }
+    });
+    var final = rework.final && typeof rework.final === "object" ? rework.final : null;
+    if (final && final.unavailable !== undefined) { items.push(unavailableItem("final", "整体验收", final.unavailable)); }
+    else if (final && objects(final.attempts).some(function (row) { return row.outcome === "rejected" || row.outcome === "left_rejected"; })) {
+      items.push(finalRework(final));
+    }
+    if (!items.length) { return null; }
+    var section = card("返工记录");
     attr(section, "data-rework", "true");
-    section.appendChild(notice("取自已结束的审阅与尝试计数，只供判断是否继续；台账最后记录的阶段见首屏的阶段标记。", "hint"));
     var alerts = el("div", "alerts");
-    warnings.forEach(function (item) { alerts.appendChild(item.kind === "whole_run_rework" ? finalRework(item) : taskRework(item)); });
+    items.forEach(function (item) { alerts.appendChild(item); });
     section.appendChild(alerts);
-    if (convergence.suggestion) { section.appendChild(notice(convergence.suggestion, "hint")); }
+    section.appendChild(notice("只读台账；不改变预算、权限或验收。", "hint"));
     return section;
   }
 
@@ -1141,7 +1264,7 @@ APP_JS = r""""use strict";
       attention.appendChild(alerts);
       nodes.push(attention);
     }
-    var rework = reworkSection(summary.convergence);
+    var rework = reworkSection(summary.rework, run, Array.isArray(summary.accepted_tasks) ? summary.accepted_tasks : []);
     if (rework) { nodes.push(rework); }
 
     // Overview metrics.
@@ -1767,18 +1890,40 @@ APP_JS = r""""use strict";
       panel.appendChild(el("h3", null, "续作绑定"));
       panel.appendChild(kv(Object.keys(summary.continuation).map(function (key) { return [key, summary.continuation[key]]; })));
     }
-    var rounds = summary.review_rounds && summary.review_rounds.tasks ? summary.review_rounds.tasks : null;
-    if (rounds && Object.keys(rounds).length) {
-      panel.appendChild(el("h3", null, "审阅逐轮首次出现的阻断问题（只读度量，不推断成因）"));
-      var rows = [];
-      Object.keys(rounds).forEach(function (task) {
-        (Array.isArray(rounds[task]) ? rounds[task] : []).forEach(function (item) {
-          var ids = Array.isArray(item.new_blocking) ? item.new_blocking : [];
-          rows.push([task, show(item.round) + (item.status ? "（" + item.status + "）" : ""), item.verdict,
-            ids.length ? ids.join("、") : optional(null), mono(item.review_dispatch_id), mono(item.snapshot_digest)]);
+    var constraints = summary.task_constraints;
+    if (constraints) {
+      panel.appendChild(el("h3", null, "任务约束（未接受任务的当前值）"));
+      panel.appendChild(kv(Object.keys(constraints).map(function (task) {
+        var item = constraints[task] || {};
+        return [task, line(null, longText("constraint:" + task, item.summary, TEXT_EXCERPT),
+          line("item-sub", "记录 ", idMono(item.id), " · 序号 " + show(item.sequence)))];
+      })));
+    }
+    // Every batch of every task attempt, ended runs included; a batch's new blocking findings are the record's
+    // findings it raised (their identity names the raising review).
+    var records = summary.rework && summary.rework.tasks && typeof summary.rework.tasks === "object" ? summary.rework.tasks : {};
+    var batches = [], missing = [];
+    Object.keys(records).forEach(function (task) {
+      var record = records[task];
+      if (!record || typeof record !== "object") { return; }
+      if (record.unavailable !== undefined) { missing.push("任务 " + task + " 的返工记录不可用：" + show(record.unavailable)); return; }
+      var raised = objects(record.findings);
+      objects(record.attempts).forEach(function (row) {
+        objects(row.reviews).forEach(function (item) {
+          var verdict = el("span", null, (item.approved === true ? "批准" : item.approved === false ? "未批准" : "无审阅原文") +
+            (typeof item.status === "string" ? "（" + item.status + "）" : ""));
+          attr(verdict, "data-approved", String(item.approved));
+          batches.push([task, row.attempt, item.batch, verdict, item.usable === true ? "可用" : "不可用", mono(item.review_dispatch_id),
+            mono(row.snapshot_digest), raised.filter(function (finding) { return finding.review_dispatch_id === item.review_dispatch_id; }).length]);
         });
       });
-      panel.appendChild(table(["任务", "轮次", "结论", "首次出现的阻断", "审阅 dispatch", "候选摘要"], rows, "review-rounds"));
+    });
+    if (batches.length || missing.length) {
+      panel.appendChild(el("h3", null, "审阅批次（只读台账）"));
+      if (batches.length) {
+        panel.appendChild(table(["任务", "尝试", "批", "结论", "可用性", "审阅 dispatch", "候选摘要", "新阻断数"], batches, "review-batches"));
+      }
+      missing.forEach(function (text) { panel.appendChild(notice(text, "tone-warn")); });
     }
     return panel;
   }

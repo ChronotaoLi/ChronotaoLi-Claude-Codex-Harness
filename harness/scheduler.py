@@ -3,18 +3,20 @@
 ``next_step`` is the single derivation of what happens next. It reads only the
 ledger, the worktree snapshot, the configured command grants and this process's
 ``--reverify``/``--step`` options; no persistent flag says a decision is needed.
+``--no-dispatch`` is not a step: it stops ``Dispatcher.dispatch_once`` before the next fresh call.
 """
 from __future__ import annotations
 from collections import namedtuple
 from copy import deepcopy
 from .continuation import continuation_gate, continuation_stop, resolve_continuation, validate_continuation_rejection
+from .dispatch import DispatchPaused
 from .finalization import needs_decision, same_snapshot_record
 from .operations import observe_terminal
 from .planning import attempt_limit_error, DECIDE_KEY, directive_mismatch
 from .recovery import acceptance_review_records, snapshot_digest
 from .run_store import RunStore
 from .util import HarnessError
-from . import interrupts, quota_wait, stops
+from . import interrupts, quota_wait, stops, task_constraints
 from .services import RuntimeService
 
 Step = namedtuple("Step", "kind data")
@@ -81,8 +83,9 @@ class Scheduler(RuntimeService):
             limit = self.context.config.data["runtime"]["max_attempts"]
             if current:
                 self.services.tasks.check_task_scope(next(t for t in run["tasks"] if t["id"] == current))
-                if self.services.budgets.task_budget_used(current) >= limit:
-                    raise attempt_limit_error(current, limit)
+                used = self.services.budgets.task_budget_used(current)
+                if used >= limit:
+                    raise attempt_limit_error(current, limit, used)
                 # A task's prerequisites must not prevent selecting other ready work.
                 # The selected worker is checked again before its invocation is counted.
                 self.services.environment.check_environment(current)
@@ -94,7 +97,8 @@ class Scheduler(RuntimeService):
                 return Step("worker", (task, saved["directive"]))
             if planning.published_directive_missing():
                 raise HarnessError("修订已发布但待派发指令缺失；保留现场", stop=stops.make("runtime_failure", "invariant"))
-            if len(ready) == 1 and not run.get("feedback"):
+            # A task constraint that voided the commander's directive owes the task a new decision first.
+            if len(ready) == 1 and not run.get("feedback") and not task_constraints.decision_owed(run, ready[0]["id"]):
                 task = ready[0]
                 tid = task["id"]
                 if (not run["attempts"].get(tid)
@@ -131,92 +135,102 @@ class Scheduler(RuntimeService):
 
     def _execute_until_terminal(self, supplied_plan, *, step, resumed):
         try:
-            self.admission()
             try:
-                interrupts.deliver()
-                replayed = self.services.tasks.replay_worker()
-            except HarnessError as error:
-                # Not yet running: a quota failure of a replayed worker result's review stops, saying why it did not wait.
-                self.services.quota_wait.decline(error, "not_running")
-                raise
-            invalidated = acceptance_review_records(self.context.run)
-            if invalidated:
-                with self.context.publish():
-                    for record in invalidated:
-                        record["status"] = "invalidated"
-            self.services.workflow.synchronize_decision_requests()
-            while not self.context.run["tasks"]:
-                interrupts.deliver()
-                planned = self.next_step()
-                if planned.kind == "supplied_plan":
-                    plan = supplied_plan if supplied_plan is not None else planned.data
-                    self.services.planning.record_plan(self.services.planning.validate_tasks(plan), "Initial plan")
-                elif planned.kind == "decide":
-                    try:
-                        self.services.planning.decide(planned.data)
-                    except HarnessError as error:
-                        # Not yet running: a quota failure of the first plan stops, saying why it did not wait.
-                        self.services.quota_wait.decline(error, "not_running")
-                        raise
-                else:
-                    raise HarnessError("首版计划尚未登记；保留现场", stop=stops.make("runtime_failure", "invariant"))
-            self.services.planning.report_command_requirements()
-            if not self.context.run["attempts"] or self.context.run.get("environment_updates") or self.context.run.get("operator_decisions"):
-                # The estimate reads the whole-run history, a written leave included.
-                self.services.finalization.publish_written_leave()
-                self.services.packets.preflight_final_context()
-            if self.context.run["plan_approval_required"] and not self.context.run["plan_approved"]:
-                plan = self.context.run["plan_history"][0]
-                self.context.run["status"] = "awaiting_approval"
-                self.context.run["stop"] = stops.make(
-                    "plan_approval", "initial_plan",
-                    data={"revision": plan["revision"], "task_count": len(self.context.run["tasks"])},
-                    source={"artifact": plan["artifact"], "artifact_digest": plan["artifact_digest"]})
-                # Settled like every stop before its save: a load failure stops the run instead.
-                self.services.lifecycle.settle_publication("plan_approval", "initial_plan")
-                return self.context.save(terminal=True)
-            self.context.run["status"] = "running"
-            self.context.run.pop("stop", None)
-            quota_wait.clear(self.context.run)   # a killed process's wait is never inherited
-            self.context.save()
-            accepted_this_call = int(bool(replayed)) + int(self.services.tasks.finish_post_accept())
-            if self.context.run.get("pending_acceptance"):
-                interrupts.deliver()
-                if self.services.tasks.accept_pending():
-                    accepted_this_call += 1
-            while True:
-                interrupts.deliver()
                 self.admission()
-                action = self.next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed)
                 try:
-                    if action.kind == "apply_revision":
-                        self.services.planning.apply_pending_revision()
-                    elif action.kind == "continue_task":
-                        if self.services.tasks.continue_task():
-                            accepted_this_call += 1
-                    elif action.kind == "pause":
-                        self.context.run["status"] = "paused"
-                        return self.context.save(terminal=True)
-                    elif action.kind == "worker":
-                        if self.services.tasks.task_attempt(*action.data):
-                            accepted_this_call += 1
-                    elif action.kind == "decide":
-                        self.services.planning.decide(action.data)
-                    elif action.kind == "final_review":
-                        result = self.services.finalization.final_review(reverify=self.context.reverify_requested)
-                        if result:
-                            break
-                    else:
-                        raise HarnessError(f"调度推导出未知步骤：{action.kind}", stop=stops.make("runtime_failure", "invariant"))
+                    interrupts.deliver()
+                    replayed = self.services.tasks.replay_worker()
                 except HarnessError as error:
-                    # A Claude role's committed usage-limit failure may be waited out in this process
-                    # (harness.quota_wait); then every gate runs again and the next step is derived anew.
-                    if self.services.quota_wait.after_failure(error):
-                        continue
+                    # Not yet running: a quota failure of a replayed worker result's review stops, saying why it did not wait.
+                    self.services.quota_wait.decline(error, "not_running")
                     raise
-            self.services.planning.verify_plan_authority()
-            self.context.run.update(status="completed", result=result)
-            self.context.save(terminal=True)
+                invalidated = acceptance_review_records(self.context.run)
+                if invalidated:
+                    with self.context.publish():
+                        for record in invalidated:
+                            record["status"] = "invalidated"
+                self.services.workflow.synchronize_decision_requests()
+                while not self.context.run["tasks"]:
+                    interrupts.deliver()
+                    planned = self.next_step()
+                    if planned.kind == "supplied_plan":
+                        plan = supplied_plan if supplied_plan is not None else planned.data
+                        self.services.planning.record_plan(self.services.planning.validate_tasks(plan), "Initial plan")
+                    elif planned.kind == "decide":
+                        try:
+                            self.services.planning.decide(planned.data)
+                        except HarnessError as error:
+                            # Not yet running: a quota failure of the first plan stops, saying why it did not wait.
+                            self.services.quota_wait.decline(error, "not_running")
+                            raise
+                    else:
+                        raise HarnessError("首版计划尚未登记；保留现场", stop=stops.make("runtime_failure", "invariant"))
+                self.services.planning.report_command_requirements()
+                # A kept proposal's replay judges the plan it would publish on these same records, so a plain
+                # resume reaches its stop again (invariant 36); the registered plan's estimate does not come first.
+                if ((not self.context.run["attempts"] or self.context.run.get("environment_updates")
+                     or self.context.run.get("operator_decisions")) and not self.services.planning.kept_proposal()):
+                    # The estimate reads the whole-run history, a written leave included.
+                    self.services.finalization.publish_written_leave()
+                    self.services.packets.preflight_final_context()
+                if self.context.run["plan_approval_required"] and not self.context.run["plan_approved"]:
+                    plan = self.context.run["plan_history"][0]
+                    self.context.run["status"] = "awaiting_approval"
+                    self.context.run["stop"] = stops.make(
+                        "plan_approval", "initial_plan",
+                        data={"revision": plan["revision"], "task_count": len(self.context.run["tasks"])},
+                        source={"artifact": plan["artifact"], "artifact_digest": plan["artifact_digest"]})
+                    # Settled like every stop before its save: a load failure stops the run instead.
+                    self.services.lifecycle.settle_publication("plan_approval", "initial_plan")
+                    return self.context.save(terminal=True)
+                self.context.run["status"] = "running"
+                self.context.run.pop("stop", None)
+                quota_wait.clear(self.context.run)   # a killed process's wait is never inherited
+                self.context.save()
+                accepted_this_call = int(bool(replayed)) + int(self.services.tasks.finish_post_accept())
+                if self.context.run.get("pending_acceptance"):
+                    interrupts.deliver()
+                    if self.services.tasks.accept_pending():
+                        accepted_this_call += 1
+                while True:
+                    interrupts.deliver()
+                    self.admission()
+                    action = self.next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed)
+                    try:
+                        if action.kind == "apply_revision":
+                            self.services.planning.apply_pending_revision()
+                        elif action.kind == "continue_task":
+                            if self.services.tasks.continue_task():
+                                accepted_this_call += 1
+                        elif action.kind == "pause":
+                            raise DispatchPaused()  # saved below, where --no-dispatch pauses
+                        elif action.kind == "worker":
+                            if self.services.tasks.task_attempt(*action.data):
+                                accepted_this_call += 1
+                        elif action.kind == "decide":
+                            self.services.planning.decide(action.data)
+                        elif action.kind == "final_review":
+                            result = self.services.finalization.final_review(reverify=self.context.reverify_requested)
+                            if result:
+                                break
+                        else:
+                            raise HarnessError(f"调度推导出未知步骤：{action.kind}", stop=stops.make("runtime_failure", "invariant"))
+                    except HarnessError as error:
+                        # A Claude role's committed usage-limit failure may be waited out in this process
+                        # (harness.quota_wait); then every gate runs again and the next step is derived anew.
+                        if self.services.quota_wait.after_failure(error):
+                            continue
+                        raise
+                self.services.planning.verify_plan_authority()
+                self.context.run.update(status="completed", result=result)
+                self.context.save(terminal=True)
+            except DispatchPaused:
+                # --step after an accepted task, or --no-dispatch before a fresh model call. One save also ends
+                # the stop and wait this call resumed from: a pause can come before the execution loop clears them.
+                self.context.run["status"] = "paused"
+                self.context.run.pop("stop", None)
+                quota_wait.clear(self.context.run)
+                return self.context.save(terminal=True)
         except BaseException as error:
             # A quota failure takes its account snapshot before the stop is settled and saved;
             # an interrupt during that probe becomes the error to stop with.

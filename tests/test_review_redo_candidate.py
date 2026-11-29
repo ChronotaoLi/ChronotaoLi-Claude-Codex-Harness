@@ -8,7 +8,7 @@ from harness.dispatch import Dispatcher
 from harness.receipts import ResultReceipts
 from harness.util import HarnessError, read_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 FINAL_KEY = "reviewer:final_review:final"
 
@@ -35,14 +35,13 @@ def final_entries(run):
 
 def final_backend(invalid=()):
     """Three whole-run rejections of 22 findings each, each followed by a correction task; the
-    whole-run reviews numbered in ``invalid`` (1-based) return an output without a verdict."""
+    whole-run reviews numbered in ``invalid`` (1-based) return an output without a summary."""
     def change(backend, kwargs, packet, result):
         finals = len(calls(backend, kind="final_review"))
         if kwargs["kind"] == "final_review" and finals <= 3:
-            result.update(verdict="request_changes",
-                          findings=[{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
+            set_review(result, [{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
         elif kwargs["kind"] == "final_review" and finals in invalid:
-            result.pop("verdict")
+            result.pop("summary")
         elif trigger_kind(kwargs, packet) == "final":
             task = copy.deepcopy(packet["original_tasks"][0])
             task.update(id=f"correct{finals}", depends_on=["greet"])
@@ -237,7 +236,7 @@ class RedoJudgedOnAnotherCandidateTests(RepoCase):
     def judged_on_b(self, kind, key):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == kind and len(calls(backend, kind=kind)) <= 2:
-                result.pop("verdict")
+                result.pop("summary")
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         original, seen = Dispatcher.redo_basis, {}

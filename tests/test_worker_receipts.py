@@ -146,6 +146,64 @@ class WorkerReceiptTests(RepoCase):
         self.assertEqual([row['id'] for row in final['dispatches'] if row['role'] == 'worker'], [worker['id']])
         self.assertFalse(final['worker_receipts'])
 
+    def test_worker_packet_base_commit_is_the_accepted_baseline_and_replay_keeps_the_published_packet(self):
+        plan = self.plan()
+        plan['tasks'].append({**plan['tasks'][0], 'id': 'document', 'depends_on': ['greet'],
+                              'allowed_paths': ['usage.txt']})
+
+        class Backend(ExitReportingBackend):
+            def __init__(self):
+                self.calls = []
+
+            def invoke(self, **kwargs):
+                packet = json.loads(kwargs['prompt'].split('\n\nREFERENCE MEMORY')[0])['packet']
+                task_id = kwargs['schema']['properties']['task_id']['enum'][0]
+                self.calls.append((kwargs['role'], kwargs['kind'], task_id, packet))
+                if kwargs['role'] == 'worker' and task_id == 'document':
+                    (kwargs['cwd'] / 'usage.txt').write_text('Use greet(name).\n')
+                return super().invoke(**kwargs)
+
+        base = git.head(self.repo)
+        first = Backend()
+        engine = self.engine(first)
+        original_save = engine.context.save
+        state = {'dead': False}
+
+        def save(*args, **kwargs):
+            # Die once the second task's worker receipt is bound, before its handoff is settled.
+            if state['dead']:
+                return
+            original_save(*args, **kwargs)
+            if 'artifact_digest' in engine.run['worker_receipts'].get('worker:implement:document', {}):
+                state['dead'] = True
+                raise KeyboardInterrupt()
+
+        with patch.object(engine.context, 'save', side_effect=save):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.start('Implement and document greeting', plan)
+        saved = read_json(engine.directory / 'state.json')
+        accepted = saved['accepted']['greet']['commit']
+        self.assertNotEqual(accepted, base)
+        self.assertNotIn('pending_task', saved)
+        worker, = [row for row in saved['dispatches'] if row['role'] == 'worker' and row['task_id'] == 'document']
+        packet_path = engine.directory / 'dispatches' / worker['id'] / 'packet.json'
+        published = packet_path.read_bytes()
+        self.assertEqual(json.loads(published)['base_commit'], accepted)
+        greet_worker, greet_review = [packet for role, kind, task_id, packet in first.calls
+                                      if task_id == 'greet' and kind in ('implement', 'review')]
+        self.assertEqual((greet_worker['base_commit'], greet_review['base_commit']), (base, base))
+
+        second = Backend()
+        run = self.engine(second).resume(saved['id'])
+        self.assertEqual(run['status'], 'completed')
+        self.assertIn('document', run['accepted'])
+        self.assertFalse([call for call in second.calls if call[0] == 'worker'])
+        self.assertEqual([row['id'] for row in run['dispatches'] if row['role'] == 'worker' and row['task_id'] == 'document'],
+                         [worker['id']])
+        self.assertEqual(packet_path.read_bytes(), published)
+        review, = [packet for role, kind, task_id, packet in second.calls if (kind, task_id) == ('review', 'document')]
+        self.assertEqual(review['base_commit'], accepted)
+
     def test_handoff_lookup_error_preserves_feedback_receipt_and_recovery(self):
         for kind in ('completed', 'task', 'operator', 'environment', 'continuation', 'invalid'):
             with self.subTest(kind=kind):

@@ -10,7 +10,8 @@ from .versions import RUN_SCHEMA_VERSION, missing_ledger, parse_current_ledger, 
 from .commands import validate_commands
 from .config import normalized, require_run_commands
 from .contracts import validate_required_commands
-from . import acceptance, checkout_identity, git, interrupts, quota_wait, scope as boundary, stops
+from . import (acceptance, checkout_identity, git, interrupts, quota_wait, review_conflicts, scope as boundary, stops,
+               task_constraints)
 from .operations import observe_terminal, warn
 from .finalization import FINAL_RECEIPT, validate_result
 from .input_projection import validate_dispatch_indexes as validate_input_dispatch_indexes
@@ -19,13 +20,21 @@ from .planning import DECIDE_KEY
 from .review_progress import entries
 from .services import RuntimeService
 from .continuation import (packet as continuation_packet, prepare_continuation_rejection,
-                           publish_continuation_rejection, read_execution_guidance, read_request_rejection,
-                           record_execution_guidance)
+                           publish_continuation_rejection, read_request_rejection)
 from .shared import asset_digest, validate_mcp
 from .state_files import StateFiles
-from .util import (HarnessError, ensure_dispatches_exited, escape_json_controls, fold_name, uid,
+from .util import (HarnessError, ensure_dispatches_exited, escape_json_controls, exit_owed, fold_name, uid,
                    validate_command_directories)
 from .workflow import Workflow
+
+
+def unsettled(run):
+    """Saved receipts, an unpublished revision or an exit to confirm: what a resume settles before anything else.
+
+    The exits ensure_dispatches_exited checks, judged from saved fields only: nothing is observed or saved.
+    """
+    return (any(run[key] for key in ("worker_receipts", "review_receipts", "commander_receipts"))
+            or "pending_revision" in run or any(map(exit_owed, run["dispatches"])))
 
 
 class RunLifecycle(RuntimeService):
@@ -69,7 +78,7 @@ class RunLifecycle(RuntimeService):
                     "scope": scope,
                     "environment_updates": [], "environment_checks": [],
                     "decision_requests": [], "operator_decisions": [], "task_checkpoints": [], "checkpoint_batches": [],
-                    "continuation_history": [], "execution_guidance": [],
+                    "continuation_history": [], "task_constraints": [],
                     "worktree_binding": {},
                     "agent_dispatches": 0,
                     "plan_approval_required": pause_after_plan, "plan_approved": not pause_after_plan,
@@ -164,7 +173,7 @@ class RunLifecycle(RuntimeService):
                     "agent_dispatches": int, "plan_approval_required": bool, "plan_approved": bool,
                     "environment_updates": list, "environment_checks": list,
                     "decision_requests": list, "operator_decisions": list, "task_checkpoints": list, "checkpoint_batches": list,
-                    "continuation_history": list, "execution_guidance": list, "store_revision": int}
+                    "continuation_history": list, "task_constraints": list, "store_revision": int}
         if (any(type(self.context.run.get(k)) is not t for k, t in required.items())
                 or any(not isinstance(d, dict) for d in self.context.run["dispatches"])):
             raise HarnessError("运行台账字段缺失或类型无效；保留原文件并核对证据")
@@ -191,6 +200,7 @@ class RunLifecycle(RuntimeService):
         self.services.decisions.validate_decision_links()
         self.services.progress.validate_checkpoint_links()
         continuation_packet(runtime)
+        task_constraints.validate(runtime)
 
     def settle_stop(self, error, *, ident=None):
         """Settle a stop before it is saved or leaves (spec 2.2): rerun the load checks.
@@ -400,12 +410,27 @@ class RunLifecycle(RuntimeService):
             task_ids.add(ident)
             folded_ids.add(fold_name(ident))
 
+        def sized(holder, measured):
+            # Shape only: the size was measured when its diff was written, and nothing recounts it.
+            value = holder.get("candidate_size")
+            if not measured:
+                return "candidate_size" not in holder
+            return (isinstance(value, dict) and set(value) == {"diff_bytes", "added_lines", "deleted_lines", "binary_files", "base_commit"}
+                    and all(type(value[key]) is int and value[key] >= 0
+                            for key in ("diff_bytes", "added_lines", "deleted_lines", "binary_files"))
+                    and isinstance(value["base_commit"], str))
+
         # Review histories are read from disk only here and afterwards changed only by the
         # runtime, so every later reader sees objects that hold a review unless their state says not.
         for tid, records in self.context.run["review_history"].items():
             if not isinstance(records, list):
                 fail(f"review_history.{tid} 必须是列表")
             entries(records)
+            if not all(sized(record, bool(record.get("diff_artifact"))) for record in records):
+                fail(f"review_history.{tid} 的 candidate_size 必须恰随 diff_artifact 出现且形状合格")
+        stage = self.context.run.get("pending_task", {}).get("stage")
+        if stage in ("reviewing", "verifying") and not sized(self.context.run["pending_task"], stage == "reviewing"):
+            fail("pending_task.candidate_size 必须在 reviewing 阶段出现且形状合格，在 verifying 阶段不得出现")
         from .finalization import validate_final_records
         validate_final_records(self.context.run["final_history"])
 
@@ -511,6 +536,32 @@ class RunLifecycle(RuntimeService):
                 if entry["retry_of"] in retried:
                     fail("dispatches.retry_of 重复")
                 retried.add(entry["retry_of"])
+
+        # The decide a directive came from: shape and an earlier decide only; check_directive compares a revision's with its plan.
+        positions = {entry.get("id"): index for index, entry in enumerate(dispatch_list) if isinstance(entry.get("id"), str)}
+
+        def decision_source(value, field, before):
+            value = mapping(value, field)
+            if (set(value) != {"dispatch_id", "action", "reason"} or value["action"] not in ("implement", "revise")
+                    or not isinstance(value["reason"], str) or len(value["reason"]) > 4000):
+                fail(field + " 必须只含 dispatch_id、action（implement 或 revise）与至多 4000 字符的 reason")
+            reference(value["dispatch_id"], "commander:decide:run", field)
+            if positions[value["dispatch_id"]] >= before:
+                fail(field + " 必须引用此前的指挥决定")
+
+        if directive is not None and "source" in directive:
+            decision_source(directive["source"], "pending_directive.source", len(dispatch_list))
+        for index, entry in enumerate(dispatch_list):
+            if "directive_source" in entry:
+                if entry.get("role") != "worker" or entry.get("invoked") is not True:
+                    fail("dispatches.directive_source 只能在已调用的 worker 派发上")
+                decision_source(entry["directive_source"], "dispatches.directive_source", index)
+        # A directive a task constraint voided keeps its source, from a decide before that registration;
+        # task_constraints.validate checks the rest of the row.
+        for row in self.context.run["task_constraints"]:
+            voided = row.get("superseded_directive") if isinstance(row, dict) else None
+            if isinstance(voided, dict) and "source" in voided and type(row.get("dispatch_count")) is int:
+                decision_source(voided["source"], "task_constraints.superseded_directive.source", row["dispatch_count"])
         for tid, recovery in self.context.run.get("worker_recovery", {}).items():
             source(recovery, f"worker:implement:{tid}", "worker_recovery." + tid)
         # A rejected proposal (spec-6 5.3): shape only; the rejection file is read where it is used.
@@ -579,9 +630,64 @@ class RunLifecycle(RuntimeService):
         return self.context.run_lock(quota_wait.busy_stop(self.context.run), abandon_locked)
 
     @interrupts.installed()
+    def constrain(self, ident, value):
+        """Register ``value`` (task_constraints.read_input) for one unaccepted task at a settled stop.
+
+        It only registers: no model, no exit confirmation, no change of status, stop or budgets. A refusal
+        writes no ledger; the committed registration is the terminal result a later failure keeps.
+        """
+        interrupts.bind(self.context.store)
+        self.load_run(ident)
+        task_id = value["task_id"]
+
+        def constrain_locked():
+            self.load_run(ident)
+            run = self.context.run
+
+            def refuse(stage, text):
+                raise HarnessError(text, stop=stops.make("invalid_input", "run_state", source={"task_id": task_id},
+                                                         data={"status": run["status"], "stage": stage}))
+            changed = False
+            try:
+                interrupts.deliver()
+                if run["status"] in ("completed", "abandoned"):
+                    refuse("terminal", "run 已完成或已放弃，不能登记任务约束")
+                self.services.planning.verify_plan_authority()
+                if unsettled(run):
+                    refuse("unsettled", "台账里还有未结算的回执、未确认的退出、未发布的修订或持有的提案；"
+                                        "先 resume RUN --no-dispatch（需要时带 --confirm-exited、--scope 或 --reject-request）"
+                                        "结算，它不调用模型；之后按 status RUN --full 显示的实际阶段决定能否登记")
+                if task_id not in {task["id"] for task in run["tasks"]}:
+                    refuse("unknown_task", f"任务 {task_id} 不在当前计划里；先 status RUN 核对任务 ID")
+                if task_id in run["accepted"]:
+                    refuse("task_accepted", f"任务 {task_id} 已接受，约束只保留历史；需要改动时新开修正任务")
+                if run.get("pending_acceptance", {}).get("task_id") == task_id:
+                    refuse("pending_acceptance", f"任务 {task_id} 已有保存的批准或提交意图，接受不再调用模型，约束不会被审阅读到；"
+                                                 "普通 resume 完成接受，或 abandon")
+                if task_constraints.voided_directive(run, task_id) is not None:
+                    # The worker dispatch's own directive check: a constraint is no way to switch candidates.
+                    self.verify_binding_and_indexes()
+                    self.services.planning.check_directive(task_id, self.context.snapshot())
+                changed = task_constraints.publish(self.context, value) is not None
+            except BaseException as error:
+                if not self.context.store.keep_terminal(error):
+                    self.settle_stop(error, ident=ident)
+                    raise
+                changed = True
+            row = task_constraints.latest(run, task_id)
+            voided = changed and row["superseded_directive"] is not None
+            if changed:
+                observe_terminal("task_constraint_registered", self.context.event, "task_constraint_registered",
+                                 task_id=task_id, constraint_id=row["id"], sequence=row["sequence"],
+                                 withdrawn=row["summary"] is None, voided_directive=voided)
+            return {"run_id": run["id"], "task_id": task_id, "changed": changed, "constraint": deepcopy(row),
+                    "voided_directive": voided, "status": run["status"]}
+        return self.context.run_lock(quota_wait.busy_stop(self.context.run), constrain_locked)
+
+    @interrupts.installed()
     def resume(self, ident, *, step=False, approve_plan=False, reverify=False, confirm_exited=(),
                scope=(), environment_update=None, operator_decision=None,
-               execution_guidance=None, reject_request=None):
+               reject_request=None, accept_review=None, no_dispatch=False):
         interrupts.bind(self.context.store)
         runtime = self.context
         self.context.saved_stop = None
@@ -604,20 +710,20 @@ class RunLifecycle(RuntimeService):
                 self.context.commander = self.context.run["commander"]
                 if self.context.run["status"] == "completed":
                     if (confirm_exited or scope or environment_update is not None or operator_decision is not None
-                            or execution_guidance is not None or reject_request is not None):
-                        raise HarnessError("恢复修改选项仅用于未完成的 run（含 --scope、--reject-request 与 --execution-guidance）",
+                            or reject_request is not None or accept_review is not None):
+                        raise HarnessError("恢复修改选项仅用于未完成的 run（含 --scope、--reject-request 与 --accept-review）",
                                            stop=state("completed"))
                     interrupts.terminal()
                     return self.context.run
                 if reject_request is not None and (operator_decision is not None or environment_update is not None
-                        or execution_guidance is not None or reverify or scope):
-                    raise HarnessError("--reject-request 不能与决定、环境更新、执行指导、重验或扩大范围合用",
+                        or reverify or scope or accept_review is not None):
+                    raise HarnessError("--reject-request 不能与决定、环境更新、重验、扩大范围或接受审阅冲突合用",
                                        stop=incompatible("--reject-request", "--operator-decision", "--environment-update",
-                                                         "--execution-guidance", "--reverify", "--scope"))
-                if execution_guidance is not None and (operator_decision is not None or environment_update is not None
+                                                         "--reverify", "--scope", "--accept-review"))
+                if accept_review is not None and (operator_decision is not None or environment_update is not None
                         or reverify or scope):
-                    raise HarnessError("--execution-guidance 不能与决定、环境更新、重验或扩大范围合用",
-                                       stop=incompatible("--execution-guidance", "--operator-decision", "--environment-update",
+                    raise HarnessError("--accept-review 不能与决定、环境更新、重验或扩大范围合用",
+                                       stop=incompatible("--accept-review", "--operator-decision", "--environment-update",
                                                          "--reverify", "--scope"))
                 if operator_decision is not None and environment_update is not None:
                     raise HarnessError("--operator-decision 不能与环境更新合用",
@@ -647,15 +753,28 @@ class RunLifecycle(RuntimeService):
                         # A stop answer ends this resume before re-verification could happen.
                         raise HarnessError("--reverify 不能与 stop 答复合用",
                                            stop=incompatible("--operator-decision(stop)", "--reverify"))
-                # The other input files are read here too, once, before any write: a file that
+                # The rejection file is read here too, once, before any write: a file that
                 # cannot be read or parsed is refused without rewriting the run.
-                guidance = read_execution_guidance(execution_guidance) if execution_guidance is not None else None
                 rejection = read_request_rejection(reject_request) if reject_request is not None else None
+                accepted_conflict = review_conflicts.read_accept(accept_review) if accept_review is not None else None
+                conflict_choice = ((accepted_conflict, "accept") if accepted_conflict is not None
+                                   else (rejection["request_id"], "reject")
+                                   if rejection is not None and rejection["request_id"].startswith("conflict_") else None)
+                if conflict_choice is not None and confirm_exited:
+                    raise HarnessError("审阅冲突的选择不能与 --confirm-exited 合用；先单独 resume RUN --confirm-exited 结算退出，"
+                                       "run 再次停在这次冲突时再选择",
+                                       stop=incompatible(review_conflicts.OPTIONS[conflict_choice[1]], "--confirm-exited"))
                 self.context.reverify_requested = reverify
                 with stops.classify("config_mismatch", "immutable_config"):
                     changes = self.context.config.resume_changes(self.context.run["config_snapshot"])
                 # Checked before any write of this resume, the audited exit confirmation included.
                 self.verify_assets_and_plan()
+                if conflict_choice is not None and (unsettled(self.context.run)
+                                                    or self.services.workflow.commander_gate() is not None):
+                    # A choice on a review conflict saves nothing before it is checked: a run with anything left to
+                    # settle, or with an open commander question (registered by a process that died before saving its
+                    # stop), is not stopped at the conflict; a plain resume settles it or stops at the question.
+                    raise review_conflicts.stale(*conflict_choice)
                 self.context.confirm_exited(confirm_exited)
                 self.context.ensure_exited()
                 self.verify_binding_and_indexes()
@@ -674,8 +793,13 @@ class RunLifecycle(RuntimeService):
                 decision_values, decisions = (self.services.decisions.prepare_operator_decisions(
                                                   operator_decision, values=parsed_decisions)
                                               if operator_decision is not None else ([], []))
-                publish_rejection = None
-                if rejection is not None:
+                publish_rejection = choice = None
+                if conflict_choice is not None:
+                    # The saved stop and the release gate's own derivation on the live candidate; checked again
+                    # before publication.
+                    choice = review_conflicts.prepare_choice(runtime, *conflict_choice,
+                                                             rejection["reason"] if rejection is not None else None)
+                elif rejection is not None:
                     if rejection["request_id"].startswith("proposal_"):
                         prepared = self.services.planning.prepare_proposal_rejection(rejection)
                         publish_rejection = lambda: self.services.planning.record_proposal_rejection(prepared)
@@ -685,9 +809,14 @@ class RunLifecycle(RuntimeService):
                 added = [pattern for pattern in declared if pattern not in self.context.run["scope"]]
                 # After every input is prepared: a rejected input never follows this possible digest save.
                 self.services.receipts.validate_pending_terminal_captures()
-                # One commit: the answers, the widened boundary and the adopted relaxation (spec-6 3.1).
-                self.services.decisions.commit_resume_inputs(
-                    decisions, scope_added=added, relaxed_config=self.context.config.data if changes else None)
+                relaxed = self.context.config.data if changes else None
+                if choice is not None:
+                    # A choice on a review conflict takes no answer or scope; the conflict is checked again on the
+                    # live candidate before the relaxation is saved with the choice, so a stale one changes nothing.
+                    review_conflicts.publish_choice(runtime, choice, relaxed)
+                else:
+                    # One commit: the answers, the widened boundary and the adopted relaxation (spec-6 3.1).
+                    self.services.decisions.commit_resume_inputs(decisions, scope_added=added, relaxed_config=relaxed)
                 if changes:
                     self.context.event("resume_config_changed", changes=changes)
                 if added:
@@ -707,8 +836,6 @@ class RunLifecycle(RuntimeService):
                 self.context.memory.repo = self.context.worktree
                 self.context.memory.binding = self.context.run["worktree_binding"]
                 self.services.environment.record_environment_update(update)
-                if execution_guidance is not None:
-                    record_execution_guidance(runtime, execution_guidance, value=guidance)
                 if publish_rejection is not None:
                     publish_rejection()
                 self.services.planning.report_command_requirements()
@@ -728,7 +855,12 @@ class RunLifecycle(RuntimeService):
                 # survive rejection. Stops inside execute() still emit run_stopped.
                 interrupts.deliver()
                 self.announce("run_resumed")
-                return self.services.scheduler.execute(step=step, resumed=True)
+                # Scoped to this resume's scheduling: a later call on the same runtime dispatches.
+                self.context.no_dispatch_requested = no_dispatch
+                try:
+                    return self.services.scheduler.execute(step=step, resumed=True)
+                finally:
+                    self.context.no_dispatch_requested = False
             except BaseException as error:
                 # The disk approval report and a saved stop already checked their own ledgers.
                 saved = self.context.saved_stop

@@ -6,7 +6,7 @@ from unittest.mock import patch
 from harness.budgets import work_attempts
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 class DecisionLifecycleTests(RepoCase):
@@ -176,7 +176,7 @@ class DecisionLifecycleTests(RepoCase):
                 result['decision_requests'] = [{'id': 'dependent-choice', 'task_id': 'dependent',
                                                'question': 'Continue with dependent work?'}]
             if kwargs['kind'] == 'review' and reject_source:
-                result.update(verdict='request_changes', findings=[finding()])
+                set_review(result, [finding()])
             if kwargs['role'] == 'worker' and kwargs['task']['id'] != 'greet':
                 with (kwargs['cwd'] / 'hello.py').open('a') as stream:
                     stream.write('# ' + kwargs['task']['id'] + '\n')
@@ -354,7 +354,7 @@ class DecisionLifecycleTests(RepoCase):
     def test_final_question_answer_decides_again_without_rerolling_rejected_final_review(self):
         def reject_then_stop(backend, kwargs, packet, result):
             if kwargs['kind'] == 'final_review':
-                result.update(verdict='request_changes', findings=[finding()])
+                set_review(result, [finding()])
         backend = ScriptedBackend(reject_then_stop)
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):

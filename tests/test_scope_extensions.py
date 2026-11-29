@@ -3,10 +3,10 @@ import json
 import unittest
 from pathlib import Path
 
-from harness.contracts import apply_revision, ScopeExtensionRequired, validate_revision
+from harness.contracts import apply_revision, ScopeExtensionRequired, task_revision_error, validate_revision
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, crash_after_save, decide_bound
-from test_runtime_changes import ScriptedBackend
+from test_runtime_changes import READ_ONLY, ScriptedBackend, update
 
 
 def expanded_revision(original, scope="support.txt"):
@@ -14,8 +14,7 @@ def expanded_revision(original, scope="support.txt"):
     prerequisite.update(id="prepare", title="Prepare prerequisite", allowed_paths=["hello.py", scope])
     return {"action": "revise", "reason": "Add the missing prerequisite",
             "new_tasks": [prerequisite],
-            "updates": [{"id": original["id"], "description": original["description"],
-                         "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}]}
+            "updates": [update(original, deps=["prepare"])]}
 
 
 class ScopeExtensionContractTests(unittest.TestCase):
@@ -33,7 +32,8 @@ class ScopeExtensionContractTests(unittest.TestCase):
         # An existing task's acceptance never changes; its scope may only grow at the end.
         changed = copy.deepcopy(revised)
         changed[0]["acceptance"].append("support.txt")
-        with self.assertRaisesRegex(HarnessError, "既有验收条件"):
+        self.assertIsNotNone(task_revision_error(original, changed))
+        with self.assertRaises(HarnessError):
             validate_revision(original, changed, set(), scope=["support.txt"])
         changed = copy.deepcopy(revised)
         changed[0]["allowed_paths"] = ["support.txt"]
@@ -120,9 +120,7 @@ class ScopeExtensionRecoveryTests(RepoCase):
             if kwargs["role"] == "commander" and (packet["trigger"].get("feedback") or {}).get("worker"):
                 original = packet["original_tasks"][0]
                 result.update(action="revise", reason="Clarify", selected_task="greet", instruction="Continue",
-                              new_tasks=[], updates=[{"id": "greet", "description": "Implement greet precisely",
-                                                      "add_depends_on": [], "add_allowed_paths": [],
-                                                      "add_required_commands": []}])
+                              new_tasks=[], updates=[update(original, commands=[READ_ONLY])])
         backend = ScriptedBackend(revise_in_scope)
         stopped = self.engine(backend)
         # The controller dies right after the returned revision is bound, before its judgment.

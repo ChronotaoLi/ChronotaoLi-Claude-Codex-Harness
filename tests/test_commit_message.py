@@ -17,7 +17,7 @@ from harness.contracts import WORK, judge_work
 from harness.git import commit_message_text
 from harness.util import EvidenceError, HarnessError, read_json, write_json
 from test_harness import RepoCase, ROOT, crash_after_save, crash_point
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 def message(subject, body=""):
@@ -159,9 +159,8 @@ class CommitMessageTests(RepoCase):
             if kwargs["role"] == "worker":
                 result["commit_message"] = message("greet stuff" if self.workers(backend) == 1 else wanted)
             if kwargs["kind"] == "review" and packet["commit_message"]["subject"] != wanted:
-                result.update(verdict="request_changes", findings=[{
-                    **finding(), "location": "commit_message.subject",
-                    "message": "The repository requires a conventional commit subject"}])
+                set_review(result, [finding(location="commit_message.subject",
+                                             message="The repository requires a conventional commit subject")])
         backend = ScriptedBackend(script)
         engine = self.engine(backend)
         return engine, backend, wanted

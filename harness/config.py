@@ -15,7 +15,7 @@ DEFAULTS = {
     "runtime": {
         "agent_timeout_seconds": 3600, "verify_timeout_seconds": 300,
         "max_attempts": 5, "max_agent_dispatches": 200,
-        "context_chars": 100000, "claude_max_turns": 50,
+        "context_chars": 120000, "claude_max_turns": 50,
         "claude_max_turns_by_role": {},
         "quota_wait_max_seconds": 21600,
     },

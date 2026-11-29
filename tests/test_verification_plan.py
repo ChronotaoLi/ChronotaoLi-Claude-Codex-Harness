@@ -15,8 +15,9 @@ from harness.config import Config
 from harness.input_projection import project_commands
 from harness.packets import PacketBuilder
 from harness.state_files import StateFiles, StateReadError
-from harness.util import EvidenceError
-from harness.verification_plan import build_verification_plan, candidate_preflight, finding_progress, recent_costs, verification_role_view
+from harness.util import EvidenceError, HarnessError
+from harness.verification_plan import (build_verification_plan, candidate_preflight, project_finding_sources, recent_costs,
+                                     verification_role_view)
 
 
 def rule5_id(command):
@@ -132,65 +133,6 @@ class VerificationPlanTests(unittest.TestCase):
             self.assertEqual(report["failures"], [{"code": "evidence_invalid", "requirement_id": "proof",
                                                    "path": "proof.txt", "reason": "missing"}])
 
-    def test_progress_absence_and_worker_claim_do_not_close_findings(self):
-        run = {"review_history": {"task": [
-            {"artifact": "first.json", "dispatch_id": "review-1", "snapshot_digest": "candidate-1", "review": {
-                "findings": [{"id": "F1", "severity": "blocking", "message": "gap"}]}},
-            {"artifact": "second.json", "dispatch_id": "review-2", "snapshot_digest": "candidate-2", "review": {
-                "findings": []}},
-        ]}, "feedback": {"worker": {"repair_claims": {"f1": {"summary": "fixed", "evidence_paths": []}}}}}
-        row = finding_progress(run, ["task"])["findings"][0]
-        self.assertEqual(row["status"], "open")
-        later = run["review_history"]["task"][-1]
-        later["required_findings"] = [{"key": "f1", "review_dispatch_id": "review-1", "finding_index": 0,
-                                       "label": "F1", "artifact": "first.json"}]
-        later["review"]["finding_dispositions"] = {"f1": {"status": "resolved", "evidence": ["checked"]}}
-        row = finding_progress(run, ["task"])["findings"][0]
-        self.assertEqual(row["status"], "resolved")
-        self.assertEqual(row["disposition_source"]["snapshot_digest"], "candidate-2")
-        self.assertEqual(finding_progress(run, ["task"], limit=0)["omitted_count"], 1)
-
-    def test_progress_identifies_findings_by_source_and_position_with_repeated_labels(self):
-        review = {"dispatch_id": "stale-body-id", "findings": [
-            {"id": "bad/id", "severity": "blocking", "message": "first"},
-            {"id": "bad/id", "severity": "blocking", "message": "second"}]}
-        original = {"artifact": "wrapper.json", "dispatch_id": "stale-ledger-id",
-                    "snapshot_digest": "candidate-1", "review": review,
-                    "review_source": {"dispatch_id": "review-1", "artifact": "raw.json",
-                                      "artifact_digest": "raw-digest", "snapshot_digest": "candidate-1"}}
-        run = {"review_history": {"task": [original]}}
-        rows = finding_progress(run, ["task"])["findings"]
-        self.assertEqual([(r["label"], r["finding_index"]) for r in rows], [("bad/id", 0), ("bad/id", 1)])
-        self.assertTrue(all(r["review_dispatch_id"] == "review-1" and r["artifact"] == "raw.json"
-                            and r["source_artifact_digest"] == "raw-digest" for r in rows))
-        later = {"dispatch_id": "review-2", "artifact": "later.json", "snapshot_digest": "candidate-2",
-                 "required_findings": [{"key": "f1", "review_dispatch_id": "review-1", "finding_index": 0,
-                                        "label": "bad/id", "artifact": "raw.json"},
-                                       {"key": "f2", "review_dispatch_id": "review-1", "finding_index": 1,
-                                        "label": "bad/id", "artifact": "raw.json"}],
-                 "review": {"findings": [], "finding_dispositions": {
-                     "f1": {"status": "open", "evidence": []},
-                     "f2": {"status": "resolved", "evidence": ["checked second"]}}}}
-        run["review_history"]["task"].append(later)
-        for diagnostics in ({"status": "invalid_rejected"}, {"disposition_errors": ["gap"]},
-                            {"validation_error": "bad evidence"}, {"status": "invalidated"}):
-            later.update(diagnostics)
-            self.assertEqual([r["status"] for r in finding_progress(run, ["task"])["findings"]], ["open", "open"])
-            for key in diagnostics:
-                later.pop(key)
-        rows = finding_progress(run, ["task"])["findings"]
-        self.assertEqual([r["status"] for r in rows], ["open", "resolved"])
-        self.assertEqual(rows[1]["snapshot_digest"], "candidate-1")
-        self.assertEqual(rows[1]["disposition_source"]["snapshot_digest"], "candidate-2")
-        # A key absent from the record's copy is never projected onto a finding.
-        later["required_findings"] = later["required_findings"][:1]
-        self.assertEqual([r["status"] for r in finding_progress(run, ["task"])["findings"]], ["open", "open"])
-        # This standalone projection does not claim to verify source files.
-        del original["review_source"]
-        del original["dispatch_id"]
-        del review["dispatch_id"]
-        self.assertTrue(all(r["status"] == "unknown" for r in finding_progress(run, ["task"])["findings"][:2]))
-
     def fixture(self, root):
         data = b"host evidence"
         (root / "proof.txt").write_bytes(data)
@@ -291,6 +233,28 @@ class VerificationPlanTests(unittest.TestCase):
             report = candidate_preflight(task, worker, **args)
             self.assertTrue(report["passed"])
             self.assertEqual(report["evidence"], [])
+
+class FindingSourceProjectionTests(unittest.TestCase):
+    """project_finding_sources, kept from the removed finding-progress index module."""
+
+    def test_required_source_projection_preserves_every_reference_and_is_repeatable(self):
+        packet = {'required_findings': [dict(key=f'f{i + 1}', review_dispatch_id='review', finding_index=i,
+                    label='duplicate', artifact='/private/' + 'original/' * 100 + 'review.json')
+                    for i in range(3)]}
+        projected = project_finding_sources(packet)
+        self.assertEqual(projected['required_finding_sources'], {'review': {'artifact': packet['required_findings'][0]['artifact']}})
+        for before, after in zip(packet['required_findings'], projected['required_findings']):
+            self.assertEqual({**after, **projected['required_finding_sources'][after['review_dispatch_id']]}, before)
+        self.assertEqual(project_finding_sources(projected), projected)
+        self.assertTrue(all('artifact' in row for row in packet['required_findings']))
+        with self.assertRaises(HarnessError):
+            project_finding_sources({'required_findings': [{'key': 'f1', 'review_dispatch_id': 'missing', 'finding_index': 0}]})
+
+    def test_small_required_list_retains_cheaper_inline_form(self):
+        packet = {'required_findings': [dict(key='f1', review_dispatch_id='review', finding_index=0,
+                                             label='one', artifact='/raw.json')]}
+        self.assertEqual(project_finding_sources(packet), packet)
+
 
 if __name__ == "__main__":
     unittest.main()

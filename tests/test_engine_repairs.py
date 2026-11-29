@@ -10,7 +10,7 @@ from harness.recovery import snapshot_digest
 from harness.memory import Memory
 from harness.util import HarnessError, read_json, write_json
 from test_harness import RepoCase, ROOT, crash_after_save, no_command_exit
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
 class RecordingBackend(ScriptedBackend):
@@ -125,24 +125,28 @@ class EngineRepairsTests(RepoCase):
                     self.assertEqual(reviews[1]["retry_of"], reviews[0]["id"])
                 self.assertEqual(git.head(engine.worktree), engine.run["base_commit"])
 
-    def test_invalid_review_rejection_keeps_negative_findings_for_normal_rework(self):
+    def test_invalid_review_rejection_is_redone_before_any_rework(self):
         def reject_twice(backend, kwargs, packet, result):
             if kwargs["kind"] == "review":
                 count = sum(call["kind"] == "review" for call in backend.calls)
                 if count <= 2:
-                    result.update(verdict="request_changes", findings=[finding()])
+                    set_review(result, [{**finding(), "id": f"review-{count}"}])
                     if count == 1:
                         result["summary"] = "x" * 4001
         backend = RecordingBackend(reject_twice)
         engine = self.engine(backend)
         result = engine.start("Implement greet", self.plan())
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 3)
-        self.assertEqual(sum(call["kind"] == "review" for call in backend.calls), 3)
+        # The invalid rejection is redone on its candidate; only the redo's valid rejection reaches a worker.
+        self.assertEqual([call["role"] for call in backend.calls if call["kind"] in ("implement", "review")],
+                         ["worker", "reviewer", "reviewer", "worker", "reviewer"])
+        self.assertEqual(result["attempts"], {"greet": 2})
+        invalid, redo, _ = [d for d in result["dispatches"] if d.get("kind") == "review"]
+        self.assertEqual((invalid["status"], redo["retry_of"]), ("invalid", invalid["id"]))
         workers = [call for call in backend.calls if call["role"] == "worker"]
-        self.assertEqual(workers[1]["packet"]["prior_reviews"][0]["review"]["findings"], [finding()])
-        first = result["review_history"]["greet"][0]
-        self.assertEqual((first["status"], first["review"]["verdict"]), ("invalid_rejected", "request_changes"))
+        self.assertEqual([row["label"] for row in workers[1]["packet"]["required_findings"]], ["review-2"])
+        self.assertEqual([record["review_source"]["dispatch_id"] for record in result["review_history"]["greet"]][:1],
+                         [redo["id"]])
 
     def test_invalid_blocked_worker_keeps_its_route_without_another_worker(self):
         for blocker_kind in ("environment", "task"):
@@ -187,7 +191,9 @@ class EngineRepairsTests(RepoCase):
             self.assertTrue(check["output_truncated"])
             self.assertGreater(Path(check["log"]).with_suffix(".stdout").stat().st_size, 8000)
             self.assertGreater(Path(check["log"]).with_suffix(".stderr").stat().st_size, 8000)
-        self.assertTrue(all(len(request["prompt"]) <= 32000 for request in backend.requests))
+        # The largest prompt measures 35.3K and 35.9K on the merged tree with a 116- and a 215-character temporary
+        # directory; untruncated output alone would add 48K.
+        self.assertTrue(all(len(request["prompt"]) <= 37500 for request in backend.requests))
         self.assertEqual(len(read_json(engine.services.verification.verification_directory("greet", 1) / "results.json")), 3)
 
     def test_only_independently_reviewed_summary_enters_accepted_memory(self):
@@ -322,8 +328,8 @@ class EngineRepairsTests(RepoCase):
             elif trigger_kind(kwargs, packet) == "task" and (packet["trigger"]["feedback"] or {}).get("worker"):
                 prerequisite = copy.deepcopy(self.plan()["tasks"][0])
                 prerequisite.update(id="prerequisite", title="Resolve prerequisite")
-                revised(result, packet, "Resolve prerequisite work", new_tasks=[prerequisite], selected="prerequisite", updates=[{
-                    "id": "greet", "description": "Implement after prerequisite", "add_depends_on": ["prerequisite"], "add_allowed_paths": [], "add_required_commands": []}])
+                revised(result, packet, "Resolve prerequisite work", new_tasks=[prerequisite], selected="prerequisite", updates=[
+                    update(self.plan()["tasks"][0], deps=["prerequisite"])])
         backend = RecordingBackend(replan)
         engine = self.engine(backend)
         def fail_archive(repo, expected_head, archive, owned_root, **kwargs):

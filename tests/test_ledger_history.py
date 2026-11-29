@@ -37,7 +37,7 @@ from harness.workspace_inputs import prepare_run
 from harness.worker_returns import SOURCES
 from test_state_files import held_lock
 from test_dashboard import DashboardCase, tree_snapshot
-from test_harness import ROOT, RepoCase, write_project_config
+from test_harness import ROOT, RepoCase, cli_notice, write_project_config
 from test_runtime_changes import ScriptedBackend
 
 INPUTS = {'packet': 'packet.json', 'schema': 'schema.json'}
@@ -241,7 +241,7 @@ class CurrentLedgerTests(RepoCase):
         self.assertEqual(self.path.read_bytes(), self.before)
 
     def test_new_ledger_has_no_removed_fields_and_status_sums_attempts(self):
-        self.assertEqual(self.run['schema_version'], 20)
+        self.assertEqual(self.run['schema_version'], RUN_SCHEMA_VERSION)
         self.assertFalse(REMOVED_KEYS & set(self.run))
         self.assertFalse({'max_total_attempts', 'claude_output_mode'} & set(self.run['config_snapshot']['runtime']))
         self.assertFalse(any('capture' in entry['worker_receipt'] for entry in self.workers(self.run)))
@@ -273,6 +273,15 @@ def refusal(version):
     return f'台账版本缺失或无效，不支持（当前版本 {RUN_SCHEMA_VERSION}）'
 
 
+def refusal_data(version):
+    """The typed refusal's data: the saved version when it is an integer, and the supported one."""
+    return {**({'schema_version': version} if type(version) is int else {}), 'supported': RUN_SCHEMA_VERSION}
+
+
+# A well-formed --accept-review identity, so only the ledger version can refuse it.
+CONFLICT = 'conflict_' + '0' * 64
+
+
 def ledger_bytes(current, version, **fields):
     """The current ledger saved under another version, or replaced by a non-object."""
     if version in (ARRAY, NULL):
@@ -287,8 +296,8 @@ def ledger_bytes(current, version, **fields):
 
 
 class UnsupportedLedgerTests(DashboardCase):
-    # Object ledgers of other versions (including a string and a boolean), then non-objects.
-    VERSIONS = (19, 18, RUN_SCHEMA_VERSION + 1, 1, str(RUN_SCHEMA_VERSION), True, MISSING, ARRAY, NULL)
+    # Object ledgers of other versions (the previous release's first, a string and a boolean included), then non-objects.
+    VERSIONS = (RUN_SCHEMA_VERSION - 1, 18, RUN_SCHEMA_VERSION + 1, 1, str(RUN_SCHEMA_VERSION), True, MISSING, ARRAY, NULL)
 
     def setUp(self):
         super().setUp()
@@ -316,6 +325,8 @@ class UnsupportedLedgerTests(DashboardCase):
                                    'files': [{'source': 'deps/input.dat', 'destination': 'vendor/input.dat',
                                               'sha256': sha(source), 'mode': 0o644, 'type': 'file',
                                               'ownership': 'input_copy'}]})
+        self.constraint = Path(folder.name).resolve() / 'constraint.json'
+        write_json(self.constraint, {'task_id': 'greet', 'summary': 'Keep the greeting on one line'})
 
     def save(self, version, **fields):
         self.path.write_bytes(ledger_bytes(self.current, version, **fields))
@@ -333,12 +344,19 @@ class UnsupportedLedgerTests(DashboardCase):
             code = cli.main(['--config', str(ROOT / 'harness.toml'), '--repo', str(self.repo), *argv])
         return code, output.getvalue(), errors.getvalue()
 
+    def assert_refusal(self, stop, version, entry=None):
+        self.assertEqual((stop['kind'], stop['reason'], stop['data']),
+                         ('unsupported_ledger', 'ledger_version', refusal_data(version)), entry)
+
     def entries(self):
         state = self.repo / '.harness'
         return ((lambda: self.engine(self.backend).resume(self.ident)),
                 (lambda: self.engine(self.backend).resume(self.ident, approve_plan=True)),
                 (lambda: self.engine(self.backend).resume(self.ident, reverify=True)),
+                (lambda: self.engine(self.backend).resume(self.ident, no_dispatch=True)),
+                (lambda: self.engine(self.backend).resume(self.ident, accept_review=CONFLICT)),
                 (lambda: self.engine(self.backend).abandon(self.ident)),
+                (lambda: self.engine(self.backend).constrain(self.ident, read_json(self.constraint))),
                 (lambda: prepare_run(self.repo, self.ident, self.manifest)),
                 (lambda: cleanup_run(self.repo, self.ident)),
                 (lambda: cleanup_run(self.repo, self.ident, remove=True)),
@@ -353,12 +371,15 @@ class UnsupportedLedgerTests(DashboardCase):
                     self.save(version, status=status)
                     before = self.tree()
                     pattern = re.escape(refusal(version))
-                    for call in self.entries():
-                        with self.assertRaisesRegex(HarnessError, pattern):
+                    for index, call in enumerate(self.entries()):
+                        with self.assertRaises(HarnessError) as caught:
                             call()
+                        self.assert_refusal(caught.exception.stop, version, index)
                     with self.assertRaisesRegex(observe.Unsupported, pattern):
                         observe.run_detail(state, self.ident)
-                    for argv in (('resume', self.ident), ('abandon', self.ident), ('status', self.ident),
+                    for argv in (('resume', self.ident), ('resume', self.ident, '--no-dispatch'),
+                                 ('resume', self.ident, '--accept-review', CONFLICT), ('abandon', self.ident),
+                                 ('constrain', self.ident, str(self.constraint)), ('status', self.ident),
                                  ('status', self.ident, '--full'), ('watch', self.ident),
                                  ('permission-diagnostics', self.ident, 'dispatch-1'),
                                  ('cleanup-run', self.ident), ('cleanup-run', self.ident, '--remove'),
@@ -367,6 +388,7 @@ class UnsupportedLedgerTests(DashboardCase):
                         # Version refusals are input errors (2); cleanup-run keeps its own 0/1 results.
                         self.assertEqual((code, output), (1 if argv[0] == 'cleanup-run' else 2, ''), argv)
                         self.assertIn(refusal(version), errors)
+                        self.assert_refusal(cli_notice(errors), version, argv)
                     # No ledger, lock, receipt, input copy or worktree file was written or removed.
                     self.assertEqual(self.tree(), before)
         self.assertEqual(self.backend.calls, [])
@@ -403,11 +425,12 @@ class UnsupportedLedgerTests(DashboardCase):
         """Every entry that creates or takes run.lock on an existing run, called directly and from the CLI."""
         calls = (lambda: self.engine(self.backend).resume(self.ident),
                  lambda: self.engine(self.backend).abandon(self.ident),
+                 lambda: self.engine(self.backend).constrain(self.ident, read_json(self.constraint)),
                  lambda: prepare_run(self.repo, self.ident, self.manifest),
                  lambda: cleanup_run(self.repo, self.ident),
                  lambda: cleanup_run(self.repo, self.ident, remove=True),
                  lambda: cleanup_run(self.repo, self.ident, confirm_exited=('dispatch-1',)))
-        argvs = (('resume', self.ident), ('abandon', self.ident),
+        argvs = (('resume', self.ident), ('abandon', self.ident), ('constrain', self.ident, str(self.constraint)),
                  ('prepare-run', self.ident, '--manifest', str(self.manifest)),
                  ('cleanup-run', self.ident), ('cleanup-run', self.ident, '--remove'),
                  ('cleanup-run', self.ident, '--confirm-exited', 'dispatch-1'))
@@ -418,12 +441,12 @@ class UnsupportedLedgerTests(DashboardCase):
         for index, call in enumerate(calls):
             with self.assertRaisesRegex(HarnessError, re.escape(refusal(version))) as caught:
                 call()
-            self.assertEqual((caught.exception.stop['kind'], caught.exception.stop['reason']),
-                             ('unsupported_ledger', 'ledger_version'), index)
+            self.assert_refusal(caught.exception.stop, version, index)
         for argv in argvs:
             code, output, errors = self.cli(*argv)
             self.assertEqual((code, output), (1 if argv[0] == 'cleanup-run' else 2, ''), argv)
             self.assertIn(refusal(version), errors)
+            self.assert_refusal(cli_notice(errors), version, argv)
 
     def test_lock_taking_entries_refuse_another_version_without_creating_the_lock(self):
         # A run interrupted after its first save has a ledger and no lock file.

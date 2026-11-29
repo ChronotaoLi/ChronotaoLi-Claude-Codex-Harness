@@ -7,18 +7,16 @@ from pathlib import Path
 
 from harness.config import DEFAULTS
 from harness.context import ContextCapacityError, compact_plan, compose, prompt_json
-from harness.contracts import apply_revision
+from harness.contracts import apply_revision, task_revision_error
 from harness.util import HarnessError, dump, read_json
 from test_harness import RepoCase, ROOT, walk_exit
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
 def reconstruct(packet):
     tasks = copy.deepcopy(packet[packet.get("tasks_ref", packet.get("tasks_base_ref"))])
     by_id = {task["id"]: task for task in tasks}
     for update in packet.get("tasks_delta", {}).get("updates", []):
-        if "description" in update:
-            by_id[update["id"]]["description"] = update["description"]
         by_id[update["id"]]["depends_on"].extend(update.get("add_depends_on", []))
         by_id[update["id"]]["allowed_paths"].extend(update.get("add_allowed_paths", []))
         if update.get("add_required_commands"):
@@ -34,23 +32,20 @@ class PlanCompactionTests(unittest.TestCase):
         first.update(id="prepare", title="Prepare", description="First prerequisite")
         current = apply_revision(original, {
             "action": "revise", "reason": "Need prerequisite", "new_tasks": [first],
-            "updates": [{"id": "greet", "description": "Implement after preparation",
-                         "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}],
+            "updates": [update(original[0], deps=["prepare"])],
         }, set())
         second = copy.deepcopy(first)
         second.update(id="document", description="Document integration", depends_on=["greet"])
+        # A later revision appends to a task an earlier one added: the delta carries it inside new_tasks.
         current = apply_revision(current, {
-            "action": "revise", "reason": "Clarify implementation", "new_tasks": [second],
-            "updates": [{"id": "greet", "description": "Implement the complete contract after preparation",
-                         "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []},
-                        {"id": "prepare", "description": "Clarified prerequisite", "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}],
+            "action": "revise", "reason": "Check the prerequisite", "new_tasks": [second],
+            "updates": [update(first, commands=[{"cwd": ".", "argv": ["python3", "-m", "unittest", "prepare_test"]}])],
         }, set())
         # A third revision appends scope and a prerequisite command to an unaccepted original task.
         current = apply_revision(current, {
             "action": "revise", "reason": "Widen greet", "new_tasks": [],
-            "updates": [{"id": "greet", "description": "Implement the complete contract after preparation",
-                         "add_depends_on": [], "add_allowed_paths": ["hello_test.py"],
-                         "add_required_commands": [{"cwd": ".", "argv": ["python3", "-m", "unittest", "hello_test"]}]}],
+            "updates": [update(original[0], paths=["hello_test.py"],
+                               commands=[{"cwd": ".", "argv": ["python3", "-m", "unittest", "hello_test"]}])],
         }, set(), scope=["hello_test.py"])
         packet = compact_plan(original, current)
         self.assertEqual(reconstruct(packet), current)
@@ -61,8 +56,8 @@ class PlanCompactionTests(unittest.TestCase):
         self.assertEqual(packet["original_tasks"], original)
         self.assertEqual([task["id"] for task in packet["tasks_delta"]["new_tasks"]], ["prepare", "document"])
         self.assertEqual(len(packet["tasks_delta"]["updates"]), 1)
-        self.assertNotIn("acceptance", packet["tasks_delta"]["updates"][0])
-        self.assertNotIn("allowed_paths", packet["tasks_delta"]["updates"][0])
+        self.assertEqual(set(packet["tasks_delta"]["updates"][0]),
+                         {"id", "add_depends_on", "add_allowed_paths", "add_required_commands"})
         current[0]["acceptance"].append("A later mutation must not change the packet")
         self.assertEqual(packet["original_tasks"], original)
 
@@ -80,19 +75,24 @@ class PlanCompactionTests(unittest.TestCase):
 
     def test_changed_original_obligation_cannot_be_silently_dropped(self):
         original = read_json(ROOT / "examples" / "plan.json")["tasks"]
-        changed = copy.deepcopy(original)
-        changed[0]["acceptance"] = ["weaker"]
-        with self.assertRaises(HarnessError):
-            compact_plan(original, changed)
+        for field, value in (("acceptance", ["weaker"]), ("description", "Rewritten by a revision"),
+                             ("title", "Renamed")):
+            changed = copy.deepcopy(original)
+            changed[0][field] = value
+            with self.subTest(field=field):
+                self.assertIsNotNone(task_revision_error(original, changed))
+                with self.assertRaises(HarnessError):
+                    compact_plan(original, changed)
 
 
 class FinalContextCapacityTests(RepoCase):
     def setUp(self):
         super().setUp()
-        # Keep capacity pressure independent of the default run budget. The shared
-        # RULES text that every prompt carries sets the floor of this constraint
-        # (B2 moved the required-finding reading rules there from the packets).
-        self.config.data["runtime"]["context_chars"] = 34000
+        # Keep capacity pressure independent of the default run budget: between the twenty long tasks' final review,
+        # required and projected. Measured on the merged tree with a 116- and a 215-character temporary directory:
+        # required 35.0K at both (the shared RULES text every prompt carries sets that floor), projected 68.4K and
+        # 72.6K (about 40 fewer for each character less); the largest dispatch of these tests needs 27.7K.
+        self.config.data["runtime"]["context_chars"] = 49000
 
     def plan(self):
         return read_json(ROOT / "examples" / "plan.json")
@@ -254,16 +254,16 @@ class FinalContextCapacityTests(RepoCase):
         self.assertNotIn(str(engine.directory / "state.json"), dump(packet["accepted"]))
 
     def test_final_review_after_revision_keeps_original_obligations_only_once(self):
-        # The decide prompt carries the 13.5K original plan (about 39.0K here, with the
-        # append-only update fields, the scope boundary and the run-level finding progress);
-        # the final prompt (about 34.6K) must fit and the duplicated plan (about 48K) must not.
-        self.config.data["runtime"]["context_chars"] = 40000
+        # The decide prompt carries the 13.5K original plan and must fit, as must the final prompt; the duplicated plan
+        # must not. Measured on the merged tree with a 116- and a 215-character temporary directory: the decide 46.1K
+        # and 46.9K, the duplicated plan 55.9K and 57.1K (about 11 fewer for each character less).
+        self.config.data["runtime"]["context_chars"] = 51000
         final_inputs = []
         def corrective(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
                 final_inputs.append(json.loads(kwargs["prompt"].split("\n\nREFERENCE MEMORY")[0]))
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", title="Correct final issue", description="Resolve the final finding",

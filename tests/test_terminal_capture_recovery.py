@@ -9,9 +9,10 @@ import time
 from unittest.mock import patch
 
 from harness.adapters import CLIBackend
+from harness.contracts import review_approved
 from harness.util import HarnessError, group_alive, read_json, write_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 class LingeringCLI(ScriptedBackend):
@@ -72,7 +73,7 @@ class TerminalCaptureRecoveryTests(RepoCase):
     @staticmethod
     def reject(backend, kwargs, packet, result):
         if kwargs["kind"] == "review" and not backend.jobs:
-            result.update(verdict="request_changes", findings=[finding()])
+            set_review(result, [finding()])
 
     def start_failed(self, backend, *, plan=True, **options):
         engine = self.engine(backend)
@@ -85,8 +86,8 @@ class TerminalCaptureRecoveryTests(RepoCase):
         result = self.engine(backend).start("Implement greet", read_json(ROOT / "examples/plan.json"))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(sum(result["attempts"].values()), 2)
-        self.assertEqual([item["review"]["verdict"] for item in result["review_history"]["greet"]],
-                         ["request_changes", "approve"])
+        self.assertEqual([review_approved(item["review"]) for item in result["review_history"]["greet"]],
+                         [False, True])
         entry = next(d for d in result["dispatches"] if d["id"] == backend.jobs[0].name)
         self.assertTrue(entry["exit_confirmed"])
         self.assertEqual(entry["process_outcome"]["cleanup_actions"].count("drain_descendants"), 1)
@@ -119,7 +120,7 @@ class TerminalCaptureRecoveryTests(RepoCase):
         engine = self.start_failed(backend)
         calls = len(backend.calls)
         receipt = engine.run["review_receipts"]["reviewer:review:greet"]
-        self.assertEqual(read_json(Path(receipt["artifact"]))["verdict"], "request_changes")
+        self.assertFalse(review_approved(read_json(Path(receipt["artifact"]))))
         self.assertIn("terminal_capture_digest", receipt)
         with self.assertRaisesRegex(HarnessError, "进程组仍存在"):
             self.engine(backend).resume(engine.run["id"])
@@ -128,8 +129,8 @@ class TerminalCaptureRecoveryTests(RepoCase):
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(sum(result["attempts"].values()), 2)
-        self.assertEqual([item["review"]["verdict"] for item in result["review_history"]["greet"]],
-                         ["request_changes", "approve"])
+        self.assertEqual([review_approved(item["review"]) for item in result["review_history"]["greet"]],
+                         [False, True])
         original = next(d for d in result["dispatches"] if d["id"] == backend.jobs[0].name)
         self.assertEqual(original["exit_code"], 0)
         self.assertTrue(original["exit_confirmed"])

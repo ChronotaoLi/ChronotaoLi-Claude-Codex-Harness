@@ -69,15 +69,11 @@ class InputProjectionTests(unittest.TestCase):
 
     def test_history_bounded_active_conditions_preserved_full_history_retrievable(self):
         rows = [{'id': str(i), 'request': {'reason': 'x' * 1000}} for i in range(100)]
-        guidance = [{'id': str(i), 'input': {'constraint': 'g' * 1000},
-                     'applicability': {'active': i == 99}} for i in range(100)]
-        packet = {'goal': 'original', 'continuation_history': rows, 'pending_continuation': '99',
-                  'execution_guidance': guidance}
+        packet = {'goal': 'original', 'continuation_history': rows, 'pending_continuation': '99'}
         before = deepcopy(packet)
         result = project_history(packet, self.root)
         self.assertLess(len(prompt_json(result)), 6000)
         self.assertEqual(result['continuation_history'], [rows[-1]])
-        self.assertEqual(result['execution_guidance'], [guidance[-1]])
         self.assertEqual(packet, before)
         refs = list(result['input_evidence_indexes'].values())
         validate_indexes(self.root, refs)
@@ -85,23 +81,11 @@ class InputProjectionTests(unittest.TestCase):
         for ref in refs:
             recovered += self.index_records(ref['artifact'], ref['artifact_digest'])
         self.assertIn(rows[0], recovered)
-        self.assertIn(guidance[0], recovered)
         path = Path(refs[0]['artifact'])
         path.write_bytes(b'{}')
         with self.assertRaises(HarnessError):
             project_history(packet, self.root)
         self.assertEqual(path.read_bytes(), b'{}')
-
-    def test_oversized_applicable_guidance_is_a_mandatory_complete_read(self):
-        row = {'id': 'active', 'input': {'constraint': 'binding ' * 2000},
-               'source': {'dispatch_id': 'worker'}, 'applicability': {'active': True}}
-        result = project_history({'execution_guidance': [row]}, self.root)
-        self.assertEqual(result['execution_guidance'], [])
-        # The index is a reference and count; reading it is a shared RULES obligation.
-        ref = next(iter(result['input_evidence_indexes'].values()))
-        self.assertEqual(result['execution_guidance_index'],
-                         {'input_index': ref['artifact_digest'], 'count': 1})
-        self.assertEqual(self.index_records(ref['artifact'], ref['artifact_digest']), [row])
 
     def test_long_exact_commands_are_retrievable_without_changing_source_grants(self):
         argv = {'cwd': '.', 'argv': ['python3', '-c', 'long exact command ' * 2000]}

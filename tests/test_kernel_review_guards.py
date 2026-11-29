@@ -10,6 +10,7 @@ from harness.run_store import RunStore
 from harness.run_context import RunContext
 from harness.review_progress import bind_review_source, repair_findings, required_findings
 from harness.util import EvidenceError, HarnessError
+from test_runtime_changes import finding, frozen_review_request, review_output
 
 
 class KernelReviewGuards(unittest.TestCase):
@@ -30,23 +31,23 @@ class KernelReviewGuards(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             context = SimpleNamespace(state=Path(tmp), run={'id': 'run_guard', 'review_receipts': {}})
             with self.assertRaises(HarnessError):
-                bind_review_source(context, 'review', 't', {'verdict': 'approve'}, 'candidate')
+                bind_review_source(context, 'review', 't', {'summary': 'ok', 'findings': []}, 'candidate')
 
     def test_historical_ledger_copy_cannot_close_or_erase_original(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp).resolve() / 'runs/run_guard/dispatches/reviewer/returned-result.json'
             path.parent.mkdir(parents=True)
-            body = {'task_id': 't', 'dispatch_id': 'reviewer', 'verdict': 'request_changes',
-                    'findings': [{'id': 'f', 'severity': 'blocking'}]}
+            body = {'task_id': 't', 'dispatch_id': 'reviewer', **review_output([{**finding(), 'id': 'f'}], summary='Inspected')}
             path.write_text(json.dumps(body))
             source = {'dispatch_id': 'reviewer', 'artifact': str(path),
                       'artifact_digest': hashlib.sha256(path.read_bytes()).hexdigest(),
                       'snapshot_digest': 'candidate'}
-            record = {'dispatch_id': 'reviewer', 'artifact': 'inspectable',
+            record = {'dispatch_id': 'reviewer', 'artifact': 'inspectable', 'required_findings': [],
                       'review_source': source, 'snapshot_digest': 'candidate',
                       'review': {k: v for k, v in body.items() if k not in ('task_id', 'dispatch_id')}}
             run = {'id': 'run_guard', 'dispatches': [{'id': 'reviewer', 'role': 'reviewer',
-                   'kind': 'review', 'task_id': 't', 'snapshot_digest': 'candidate'}], 'review_history': {'t': [record]}}
+                   'kind': 'review', 'task_id': 't', 'snapshot_digest': 'candidate',
+                   'review_request': frozen_review_request(path.parent, 't', [])}], 'review_history': {'t': [record]}}
             self.assertEqual(len(required_findings(run, 't', 'candidate', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))), 1)
             record['review']['findings'] = []
             with self.assertRaises(HarnessError):

@@ -7,13 +7,14 @@ from unittest.mock import patch
 
 from harness import observe
 from harness.cli import status_summary
+from harness.contracts import review_approved
 from harness.diagnostics import ledger_stage
 from harness.util import read_json
 from test_harness import ROOT, RepoCase
 # By module: a TestCase imported by name is collected again here.
 import test_final_attempt_switch as switch
 import test_review_batches as batches
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 def stage(step, task_id=None, attempt=None, role=None, kind=None, dispatch_id=None, process_state=None):
@@ -184,7 +185,7 @@ class LedgerStageLifecycleTests(RepoCase):
                 number = sum(call["role"] == "worker" for call in backend.calls)
                 path.write_text(path.read_text(encoding="utf-8") + f"# attempt {number}\n", encoding="utf-8")
             if kwargs["kind"] == "review" and sum(call["kind"] == "review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
 
         def during(backend, kwargs, packet):
             # What status and the dashboard read while the call runs: the saved ledger, nothing else.
@@ -240,7 +241,7 @@ class LedgerStageBatchTests(RepoCase):
         def batch_approved(ledger):
             # An approval registered while the review of the same candidate goes on: an intermediate batch.
             pending, records = ledger.get("pending_task"), ledger["review_history"].get("greet", [])
-            return bool(pending and records and records[-1].get("review", {}).get("verdict") == "approve"
+            return bool(pending and records and "review" in records[-1] and review_approved(records[-1]["review"])
                         and records[-1]["snapshot_digest"] == pending["snapshot_digest"])
         registered = first(seen, "save", batch_approved)
         ledger = seen[registered][1]
@@ -276,7 +277,7 @@ class LedgerStageBatchTests(RepoCase):
                          [stage("dispatch", "final", 4, "reviewer", "final_review", dispatch, "starting")])
 
     def test_a_left_whole_run_attempt_is_no_longer_the_step(self):
-        for left, change in (("invalidated", None), ("invalid_rejected", switch.reject_first)):
+        for left, change in (("invalidated", None), ("left_rejected", switch.reject_first)):
             with self.subTest(left=left):
                 self.setUp()
                 backend = ScriptedBackend(change)

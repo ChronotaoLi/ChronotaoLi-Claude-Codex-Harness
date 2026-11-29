@@ -8,7 +8,7 @@ from unittest.mock import patch
 from harness.context import capacity_report
 from harness.util import read_json
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 
 class FinalPacketBuilderTests(RepoCase):
@@ -41,7 +41,7 @@ class FinalPacketBuilderTests(RepoCase):
                 actual = json.loads(kwargs["prompt"].split("\n\nREFERENCE MEMORY")[0])
                 observed.append((actual, *captured[0]))
                 if len(observed) == 1:
-                    result.update(verdict="request_changes", findings=[finding()])
+                    set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", title="Correct final finding",
@@ -61,8 +61,10 @@ class FinalPacketBuilderTests(RepoCase):
                 expected["dispatch_id"] = estimated["dispatch_id"]
                 expected["packet"]["diff_artifact"] = estimated["packet"]["diff_artifact"]
                 expected["packet"]["verification"] = estimated["packet"]["verification"]
-                # The ignored listing is read when the review is built, like its outputs.
+                # The ignored listing is read when the review is built, like its outputs; so are the changed paths.
                 expected["packet"]["ignored_paths"] = estimated["packet"]["ignored_paths"]
+                self.assertEqual((estimated["packet"]["changed_files"], actual["packet"]["changed_files"]), ([], ["hello.py"]))
+                expected["packet"]["changed_files"] = []
                 self.assertEqual(estimated, expected)
                 # Final review takes the index only; no empty checkpoint lists.
                 self.assertFalse({"task_checkpoints", "checkpoint_history", "checkpoint_sources"}
@@ -87,7 +89,7 @@ class FinalPacketBuilderTests(RepoCase):
         first = builder.final_review_packet(checks=[], diff_artifact="first.diff", changed_paths=[], ignored_paths=None)
         replacement = copy.deepcopy(engine.run)
         replacement["goal"] = "Replacement goal"
-        replacement["tasks"][0]["description"] = "Refined implementation requirement"
+        replacement["tasks"][0]["allowed_paths"].append("greeting_notes.md")
         replacement["final_history"] = [
             {"status": "verification_failed", "artifact": "old-final.json", "verification_failures": [],
              "approved_batches": []},
@@ -101,7 +103,7 @@ class FinalPacketBuilderTests(RepoCase):
         self.assertEqual(first["goal"], "Initial goal")
         self.assertEqual(first["prior_reviews"], [])
         self.assertEqual(second["goal"], "Replacement goal")
-        self.assertEqual(second["tasks_delta"]["updates"][0]["description"], replacement["tasks"][0]["description"])
+        self.assertEqual(second["tasks_delta"]["updates"][0]["add_allowed_paths"], ["greeting_notes.md"])
         self.assertEqual([row["artifact"] for row in second["prior_reviews"]], ["old-final.json"])
         self.assertEqual(second["instruction_file_changes"]["paths"], ["AGENTS.md"])
         self.assertEqual(first["instruction_file_changes"]["paths"], [])

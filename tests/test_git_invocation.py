@@ -34,11 +34,12 @@ import run_shards
 import stop_tripwire
 from acceptance_support import accept_now, acceptance_checkout
 from harness import (cleanup, cli, command_server, dashboard, finalization, git, git_query, interrupts, memory, operations,
-                     permission_smoke, private_state, stops, tool_smoke, workspace_inputs)
+                     permission_smoke, private_state, review_conflicts, stops, tool_smoke, workspace_inputs)
 from harness.config import Config
 from harness.util import HarnessError, read_json
-from test_decide import Script, block_first, blocked_by_task, describe, revise, task
+from test_decide import Script, block_first, blocked_by_task, revise, task
 from test_harness import ROOT, RepoCase, cli_notice, write_project_config
+from test_runtime_changes import update
 
 IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false")
 # Every event githooks(5) of Git 2.56 lists.
@@ -774,7 +775,7 @@ class UntrackedFilesTests(IsolatedRepoCase):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
                 seen["clean"] = packet["workspace"]["clean"]
                 return revise(selected="p", instruction="prepare first", new_tasks=[task("p", paths=["a.txt"])],
-                              updates=[describe("a", deps=["p"])])
+                              updates=[update(task("a"), deps=["p"])])
             return None
 
         def work(script, tid, n, kwargs, result):
@@ -940,7 +941,7 @@ class TreeDiffTests(IsolatedRepoCase):
         names, patch_bytes = porcelain()
         self.assertNotEqual(configured, (names, patch_bytes))  # the configuration is in effect for porcelain diff
         self.assertEqual(names, b"a.txt\0b.txt\0")
-        self.assertEqual(listed, [os.fsdecode(names).split("\0")])
+        self.assertEqual(listed, [["a.txt", "b.txt"]])
         final, = [path for path in engine.directory.rglob("change.diff")
                   if "final" in path.relative_to(engine.directory).parts]
         self.assertEqual(final.read_bytes(), patch_bytes)
@@ -2369,10 +2370,14 @@ READ_SITES = {
     ("git", "ignored_paths"): (1, lambda c: git.ignored_paths(c.linked, binding=c.binding)),
     ("git", "read_worktree"): (2, lambda c: git.read_worktree(c.linked, binding=c.binding)),
     ("finalization", "FinalAcceptance.final_review"): (2, lambda c: c.final_entry()),
+    ("review_conflicts", "live"): (1, lambda c: c.whole_run_conflict()),
     ("git", "prove_image"): (1, lambda c: c.prove_candidate_image()),
     ("git", "changed"): (1, lambda c: git.changed(c.linked, binding=c.binding)),
     ("git", "diff_bytes"): (1, lambda c: git.diff_bytes(c.linked, binding=c.binding)),
     ("git", "_range_diff"): (1, lambda c: c.range_comparison()),
+    ("git", "_base_entry"): (2, lambda c: git.base_path_exists(c.linked, c.tip, "test_hello.py", binding=c.binding)),
+    ("git", "base_file_text"): (2, lambda c: git.base_file_text(c.linked, c.tip, "test_hello.py", binding=c.binding,
+                                                               limit=4096)),
     ("git", "archive_and_reset"): (1, lambda c: c.archive_candidate()),
     ("git", "build_commit"): (3, lambda c: c.build_candidate()),
     ("git", "_check_candidate_tree"): (1, lambda c: c.build_candidate()),
@@ -2504,6 +2509,13 @@ class ReadSiteTests(IsolatedRepoCase):
             self.assertEqual(stops.of(caught.exception)["reason"], "dirty_final_workspace")
         finally:
             changed.unlink()
+
+    def whole_run_conflict(self):
+        snapshot = {"head": self.tip}
+        context = SimpleNamespace(state=self.scratch / "state", worktree=self.linked, snapshot=lambda: snapshot, run={
+            "id": "fixture", "tasks": [{"id": "task"}], "accepted": ["task"], "expected_head": self.tip,
+            "worktree_binding": self.binding, "final_history": []})
+        self.assertIsNone(review_conflicts.live(context))
 
     def range_comparison(self):
         self.assertIn(b"committed fixture change", git.range_diff_bytes(self.linked, self.base, self.tip, binding=self.binding))
@@ -2762,7 +2774,7 @@ class LifecycleEffectTests(IsolatedRepoCase):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
                 return revise(selected="p", instruction="prepare first", new_tasks=[task("p", paths=["a.txt"])],
-                              updates=[describe("a", deps=["p"])])
+                              updates=[update(task("a"), deps=["p"])])
             return None
 
         def work(script, tid, n, kwargs, result):

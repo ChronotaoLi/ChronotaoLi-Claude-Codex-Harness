@@ -67,13 +67,16 @@ class Runtime:
     def abandon(self, ident, *, confirm_exited=()):
         return self.services.lifecycle.abandon(ident, confirm_exited=confirm_exited)
 
+    def constrain(self, ident, value):
+        return self.services.lifecycle.constrain(ident, value)
+
     def resume(self, ident, *, step=False, approve_plan=False, reverify=False, confirm_exited=(),
                scope=(), environment_update=None, operator_decision=None,
-               execution_guidance=None, reject_request=None):
+               reject_request=None, accept_review=None, no_dispatch=False):
         return self.services.lifecycle.resume(ident, step=step, approve_plan=approve_plan, reverify=reverify,
             confirm_exited=confirm_exited,
             scope=scope, environment_update=environment_update, operator_decision=operator_decision,
-            execution_guidance=execution_guidance, reject_request=reject_request)
+            reject_request=reject_request, accept_review=accept_review, no_dispatch=no_dispatch)
 
     def execute(self, supplied_plan=None, *, step=False):
         return self.services.scheduler.execute(supplied_plan, step=step)

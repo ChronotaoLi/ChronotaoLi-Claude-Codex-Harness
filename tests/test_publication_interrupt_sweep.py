@@ -47,7 +47,7 @@ import test_decide_recovery as decide_fixtures
 import test_quota_wait as quota_fixtures
 from test_review_batches import plan
 from test_review_transitions import evidence_plan, ledger
-from test_runtime_changes import ScriptedBackend, revised, trigger_kind, update
+from test_runtime_changes import READ_ONLY, ScriptedBackend, revised, trigger_kind, update
 
 START = RunLifecycle.start.__wrapped__.__code__
 START_LOCKED, = (code for code in START.co_consts
@@ -101,7 +101,7 @@ def branch_point(function, condition, statement, following):
 
 def final_receipt_point():
     return branch_point(Dispatcher.dispatch_once, "role == 'reviewer'", "self.context.save()",
-                        "return self.services.receipts.finish_review_receipt(key, schema)")
+                        "return self.services.receipts.finish_review_receipt(key)")
 
 
 def final_receipt_trial(trials):
@@ -650,6 +650,8 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
                         if row["review_receipts"].get(FINAL_RECEIPT, {}).get("artifact_digest"))
         receipt = adoption["review_receipts"][FINAL_RECEIPT]
         ident = receipt["dispatch_id"]
+        # A registered review's source names the original; the frozen request stays on the dispatch entry.
+        source = {key: value for key, value in receipt.items() if key != "review_request"}
         self.assertEqual(invocation.commits[invocation.delivery_commit_count - 1], at_delivery)
         self.assertEqual(invocation.commits[-1], saved)
         revisions = [row["store_revision"] for row in invocation.commits]
@@ -674,11 +676,11 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
             self.assertGreater(at_delivery["store_revision"], adoption["store_revision"])
             self.assertNotIn(FINAL_RECEIPT, saved["review_receipts"])
             self.assertEqual(saved["final_history"][-1]["status"], "approved")
-            self.assertEqual(saved["final_history"][-1]["review_source"], receipt)
+            self.assertEqual(saved["final_history"][-1]["review_source"], source)
         for row in (saved, final):
             entry, = (item for item in row["dispatches"] if item.get("kind") == "final_review")
-            self.assertEqual((entry["id"], entry["role"], entry["task_id"], entry["invoked"]),
-                             (ident, "reviewer", "final", True))
+            self.assertEqual((entry["id"], entry["role"], entry["task_id"], entry["invoked"], entry["review_request"]),
+                             (ident, "reviewer", "final", True, receipt["review_request"]))
             self.assertEqual(entry["status"], "failed" if row is saved and mode == "C" else "completed")
             self.assertEqual(row["attempts"], at_delivery["attempts"])
             self.assertEqual(row["agent_dispatches"], at_delivery["agent_dispatches"])
@@ -688,7 +690,7 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
         self.assertEqual(len(invocation.engine.backend.calls), saved["agent_dispatches"])
         self.assertNotIn(FINAL_RECEIPT, final["review_receipts"])
         self.assertEqual(final["final_history"][-1]["status"], "approved")
-        self.assertEqual(final["final_history"][-1]["review_source"], receipt)
+        self.assertEqual(final["final_history"][-1]["review_source"], source)
 
     def assert_git_reaped(self, process):
         self.assertTrue(process.stdout.closed and process.stderr.closed)
@@ -1223,12 +1225,11 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
                    check_baseline=rejected, window=window)
 
     def test_invalid_blocker_and_revision(self):
-        description = "Implement greet after clarifying the example"
         def change(backend, kwargs, packet, result):
-            if kwargs["role"] == "worker" and kwargs["task"]["description"] != description:
+            if kwargs["role"] == "worker" and READ_ONLY not in kwargs["task"].get("required_commands", []):
                 result.update(status="blocked", blocker_kind="task", blockers=["x" * 4001])
             if trigger_kind(kwargs, packet) == "task":
-                revised(result, packet, "Clarified", updates=[update(plan()["tasks"][0], description)])
+                revised(result, packet, "Clarified", updates=[update(plan()["tasks"][0], commands=[READ_ONLY])])
         def before_revision(local):
             return len(local["self"].context.run["plan_history"]) == 1
 
@@ -1413,7 +1414,7 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
             if kwargs["role"] == "worker" and sum(call["role"] == "worker" for call in backend.calls) == 1:
                 result.update(status="blocked", blocker_kind="task", blockers=["Clarify the example"])
             if trigger_kind(kwargs, packet) == "task":
-                revised(result, packet, "Clarified", updates=[update(plan()["tasks"][0], "Use the greeting example")])
+                revised(result, packet, "Clarified", updates=[update(plan()["tasks"][0], commands=[READ_ONLY])])
 
         def blocked(row):
             original, fresh = [entry for entry in row["dispatches"] if entry["role"] == "worker" and entry["invoked"]]

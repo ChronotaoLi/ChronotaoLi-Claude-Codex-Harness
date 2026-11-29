@@ -11,12 +11,13 @@ import harness.finalization as finalization
 import harness.review_progress as review_progress
 from harness.state_files import StateFiles
 from harness.recovery import run_files
-from harness.review_progress import BATCH_LIMIT, repair_findings, required_findings
+from harness.review_progress import BATCH_LIMIT, frozen_judgment, repair_findings, required_findings
 from harness.task_lifecycle import TaskLifecycle
-from harness.util import EvidenceError, HarnessError, read_json
+from harness.contracts import envelope, review_approved, review_schema
+from harness.util import EvidenceError, HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase
 import test_review_finding_identity  # by module: a TestCase imported by name is collected again here
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, frozen_review_input, review_output, revised, set_review, trigger_kind
 
 
 def plan():
@@ -68,7 +69,7 @@ def scripted(new_blocking, after=None):
         elif kwargs["kind"] == "review":
             number = len(calls(backend, kind="review"))
             if number <= len(new_blocking):
-                result.update(verdict="request_changes", findings=[
+                set_review(result, [
                     {**finding(), "id": f"r{number}-{index}"} for index in range(new_blocking[number - 1])])
             elif after:
                 after(backend, kwargs, packet, result, number)
@@ -125,9 +126,9 @@ class TaskBatchTests(RepoCase):
         """Rule 5: any batch's rejection is rework; the next candidate starts again from the first batch."""
         def after(backend, kwargs, packet, result, number):
             if number == 6:   # the second batch of the fifth candidate
-                result.update(verdict="request_changes")
                 result["finding_dispositions"][packet["required_findings"][0]["key"]] = {
                     "status": "open", "evidence": ["hello.py still has the defect"]}
+                set_review(result)
         backend = scripted([20, 20, 20, 1], after)
         engine = self.engine(backend)
         result = engine.start("Implement greet", plan())
@@ -139,8 +140,8 @@ class TaskBatchTests(RepoCase):
         self.assertEqual(sizes(reviews), [0, 20, 40, 60, 60, 1, 60, 1])
         self.assertIn("r3-19", labels(reviews[6]["packet"]["required_findings"]))
         self.assertEqual(labels(reviews[7]["packet"]["required_findings"]), ["r4-0"])
-        statuses = [record["review"]["verdict"] for record in result["review_history"]["greet"]]
-        self.assertEqual(statuses[4:], ["approve", "request_changes", "approve", "approve"])
+        statuses = [review_approved(record["review"]) for record in result["review_history"]["greet"]]
+        self.assertEqual(statuses[4:], [True, False, True, True])
 
     def test_the_rotation_reaches_findings_beyond_the_first_sixty(self):
         """Rule 3: the worker's first sixty open are reviewed; once resolved, the rest move up."""
@@ -150,12 +151,11 @@ class TaskBatchTests(RepoCase):
             elif kwargs["kind"] == "review":
                 number = len(calls(backend, kind="review"))
                 if number <= 3:
-                    result.update(verdict="request_changes",
-                                  findings=[{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
+                    set_review(result, [{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
                 if number <= 3 or number == 5:   # the fifth is the fourth candidate's second batch
-                    result.update(verdict="request_changes")
                     for row in result.get("finding_dispositions", {}).values():
                         row.update(status="open", evidence=["hello.py still has the defect"])
+                    set_review(result)
         backend = ScriptedBackend(change)
         result = self.engine(backend).start("Implement greet", plan())
         self.assertEqual(result["status"], "completed")
@@ -228,8 +228,8 @@ class TaskBatchTests(RepoCase):
         engine = self.engine(backend)
         original = TaskLifecycle._finish_review
 
-        def premature(service, pending, record, paths, keys, diagnostics, remaining):
-            return original(service, pending, record, paths, keys, diagnostics, [])
+        def premature(service, pending, record, paths, keys, remaining):
+            return original(service, pending, record, paths, keys, [])
         with patch.object(TaskLifecycle, "_finish_review", autospec=True, side_effect=premature), \
                 self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
@@ -278,15 +278,22 @@ class TaskBatchSelectionTests(unittest.TestCase):
     dispositions = staticmethod(test_review_finding_identity.FindingIdentityTests.dispositions)
 
     def reported(self, record, ident, count, snapshot="S0"):
-        return record(ident, dict(verdict="request_changes",
-                                  findings=[{**finding(), "id": f"{ident}-{index}"} for index in range(count)]),
-                      snapshot)
+        """``count`` findings labelled ident-0.. in source order, reported by as many reviews as one review's bound
+        (30) needs: ident, ident.1, ident.2, ... Returns their records."""
+        return [record(ident if part == 0 else f"{ident}.{part}", dict(summary="Inspected", findings=[
+                    {**finding(), "id": f"{ident}-{index}"} for index in range(start, min(start + 30, count))]),
+                       snapshot)
+                for part, start in enumerate(range(0, max(count, 1), 30))]
 
-    def resolve(self, record, ident, rows, snapshot, verdict="approve", **statuses):
+    def resolve(self, record, ident, rows, snapshot, **statuses):
         """A usable review of ``snapshot`` disposing of ``rows``: resolved unless named otherwise."""
         marks = {row["key"]: statuses.get(row["key"], "resolved") for row in rows}
-        return record(ident, dict(verdict=verdict, findings=[], finding_dispositions=self.dispositions(**marks)),
+        return record(ident, review_output(summary="s", finding_dispositions=self.dispositions(**marks)),
                       snapshot, required_findings=rows)
+
+    @staticmethod
+    def sources(rows):
+        return [(row["review_dispatch_id"], row["finding_index"]) for row in rows]
 
     def test_open_findings_are_chosen_first_and_keyed_in_source_order(self):
         with TemporaryDirectory() as tmp:
@@ -300,19 +307,19 @@ class TaskBatchSelectionTests(unittest.TestCase):
             batch = required_findings(run, "t", "C", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
             self.assertEqual(labels(batch), rounds(("R1", 59)) + ["R1-60"])
             self.assertEqual([row["key"] for row in batch], [f"f{n}" for n in range(1, BATCH_LIMIT + 1)])
-            self.assertEqual([row["finding_index"] for row in batch], [*range(59), 60])
+            self.assertEqual(self.sources(batch), [*(("R1", n) for n in range(30)), *(("R1.1", n) for n in range(29)),
+                                                   ("R1.2", 0)])
 
     def test_a_list_that_fits_is_the_whole_list_in_source_order(self):
         with TemporaryDirectory() as tmp:
             run, record = self.history(tmp)
-            original = self.reported(record, "R1", 60)
+            originals = self.reported(record, "R1", 60)
             on_a = required_findings(run, "t", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
             # Half resolved, half open on A: the statuses differ, the order on C does not.
-            self.resolve(record, "R2", on_a, "A", verdict="request_changes",
-                         **{f"f{n}": "open" for n in range(31, 61)})
-            source = original["review_source"]
-            whole = [{"key": f"f{index + 1}", "review_dispatch_id": "R1", "finding_index": index,
-                      "label": f"R1-{index}", "artifact": source["artifact"]} for index in range(60)]
+            self.resolve(record, "R2", on_a, "A", **{f"f{n}": "open" for n in range(31, 61)})
+            whole = [{"key": f"f{index + 1}", "review_dispatch_id": originals[index // 30]["review_source"]["dispatch_id"],
+                      "finding_index": index % 30, "label": f"R1-{index}",
+                      "artifact": originals[index // 30]["review_source"]["artifact"]} for index in range(60)]
             self.assertEqual(required_findings(run, "t", "C", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])), whole)
             self.assertEqual(on_a, whole)
 
@@ -327,7 +334,7 @@ class TaskBatchSelectionTests(unittest.TestCase):
                     if batch:
                         self.resolve(record, f"B{reviews}", batch, "C")
                     else:
-                        record(f"B{reviews}", dict(verdict="approve", findings=[]), "C")
+                        record(f"B{reviews}", review_output(summary="s"), "C")
                     following = required_findings(run, "t", "C", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
                     self.assertFalse({(r["review_dispatch_id"], r["finding_index"]) for r in following}
                                      & {(r["review_dispatch_id"], r["finding_index"]) for r in batch})
@@ -357,12 +364,18 @@ def final_fixture(tmp):
     """A whole-run history whose review originals are real files; records are appended by the test."""
     run = {"id": "run_final", "dispatches": [], "final_history": []}
 
-    def original(ident, review, snapshot):
+    def original(ident, review, snapshot, required=()):
         path = Path(tmp).resolve() / "runs/run_final/dispatches" / ident / "returned-result.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(dict(task_id="final", dispatch_id=ident, **review)))
+        # The request the dispatch froze: the contract and mapping every later judgment of the original reads.
+        request = path.parent / "request.json"
+        write_json(request, {"schema": envelope(review_schema(list(required)), "final", ident),
+                             "input": frozen_review_input("final", required)})
         run["dispatches"].append(dict(id=ident, role="reviewer", kind="final_review", task_id="final",
-                                      snapshot_digest=snapshot))
+                                      snapshot_digest=snapshot, review_request={
+                                          "artifact": str(request),
+                                          "artifact_digest": hashlib.sha256(request.read_bytes()).hexdigest()}))
         return dict(dispatch_id=ident, artifact=str(path),
                     artifact_digest=hashlib.sha256(path.read_bytes()).hexdigest(), snapshot_digest=snapshot)
     return run, original
@@ -371,7 +384,7 @@ def final_fixture(tmp):
 class ApprovedBatchContractTests(unittest.TestCase):
     def rejected_then(self, tmp):
         run, original = final_fixture(tmp)
-        r1 = dict(verdict="request_changes", findings=[{**finding(), "id": "X"}], summary="s")
+        r1 = review_output([{**finding(), "id": "X"}], summary="s")
         run["final_history"].append(dict(attempt=1, head="h", snapshot_digest="S0", status="rejected",
                                          required_findings=[], review=r1, review_source=original("R1", r1, "S0"),
                                          approved_batches=[]))
@@ -384,36 +397,39 @@ class ApprovedBatchContractTests(unittest.TestCase):
                 run, original = self.rejected_then(tmp)
                 rows = required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True)
                 self.assertEqual(labels(rows), ["X"])
-                bad = dict(verdict="request_changes", findings=[], summary="s",
-                           finding_dispositions={"f1": {"status": "resolved", "evidence": ["x"]}})
+                # A valid rejection: X answered open, with its evidence.
+                bad = review_output(summary="s", finding_dispositions={"f1": {"status": "open", "evidence": ["x"]}})
                 attempt = dict(attempt=2, head="h", snapshot_digest="A", status=status, required_findings=[],
                                approved_batches=[dict(dispatch_id="R2", required_findings=rows, review=bad,
-                                                      review_source=original("R2", bad, "A"))])
+                                                      review_source=original("R2", bad, "A", rows))])
                 if status != "running":
-                    last = dict(verdict="request_changes", findings=[], summary="s")
+                    last = review_output([{**finding(), "id": "W"}], summary="s")
                     attempt.update(phase="finished", review=last, review_source=original("R2b", last, "A"))
                 run["final_history"].append(attempt)
-                ok = dict(verdict="approve", findings=[], summary="s")
+                ok = review_output(summary="s")
                 run["final_history"].append(dict(attempt=3, head="h", snapshot_digest="A", status="approved",
                                                  required_findings=[], review=ok, approved_batches=[],
                                                  review_source=original("R3", ok, "A")))
+                files = StateFiles(Path(tmp).resolve()).under("runs", run["id"])
                 with self.assertRaises(EvidenceError) as caught:
-                    required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True)
+                    required_findings(run, "final", "A", files=files, whole_run=True)
                 self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
                                  ("evidence", "runtime_integrity"))
-                self.assertIn("批准条目不满足批准契约", str(caught.exception))
+                # The batch's original passes its contract; only the derivation refuses it as an approval.
+                original_bad = read_json(Path(attempt["approved_batches"][0]["review_source"]["artifact"]))
+                self.assertEqual((frozen_judgment(run, "R2", original_bad, files=files).state, review_approved(bad)),
+                                 ("valid", False))
 
     def test_approved_batches_must_be_a_list_of_reviews(self):
         """Every whole-run record carries its approved batches, each written with its review."""
-        approval = dict(verdict="approve", findings=[], summary="s",
-                        finding_dispositions={"f1": {"status": "resolved", "evidence": ["checked on A"]}})
+        approval = review_output(summary="s", finding_dispositions={"f1": {"status": "resolved", "evidence": ["checked on A"]}})
         cases = {"missing": None, "not_a_list": {}, "not_an_object": [[]], "without_review": "drop"}
         for name, damage in cases.items():
             with self.subTest(case=name), TemporaryDirectory() as tmp:
                 run, original = self.rejected_then(tmp)
                 rows = required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True)
                 batch = dict(dispatch_id="R2", required_findings=rows, review=approval,
-                             review_source=original("R2", approval, "A"))
+                             review_source=original("R2", approval, "A", rows))
                 attempt = dict(attempt=2, head="h", snapshot_digest="A", status="running", phase="reviewing",
                                required_findings=[], approved_batches=[batch])
                 run["final_history"].append(attempt)
@@ -443,8 +459,7 @@ class FinalBatchTests(RepoCase):
         def change(backend, kwargs, packet, result):
             finals = len(calls(backend, kind="final_review"))
             if kwargs["kind"] == "final_review" and finals <= 3:
-                result.update(verdict="request_changes",
-                              findings=[{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
+                set_review(result, [{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
             elif kwargs["kind"] == "final_review" and extra:
                 extra(backend, kwargs, packet, result, finals)
             elif trigger_kind(kwargs, packet) == "final":
@@ -490,11 +505,11 @@ class FinalBatchTests(RepoCase):
         batch["required_findings"][0]["label"] = label
         self.assertTrue(final.final_review())
         # An approved batch whose contract no longer holds under its own mapping stops every traversal.
-        gaps = review_progress.disposition_gaps
+        approved = review_progress.review_approved
 
-        def failing(review, rows):
-            return [{"code": "finding_not_independently_resolved"}] if rows == batch["required_findings"] else gaps(review, rows)
-        with patch("harness.review_progress.disposition_gaps", side_effect=failing), \
+        def failing(review):
+            return False if review == batch["review"] else approved(review)
+        with patch("harness.review_progress.review_approved", side_effect=failing), \
                 self.assertRaises(HarnessError) as caught:
             final.final_review()
         self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
@@ -549,9 +564,9 @@ class FinalBatchTests(RepoCase):
 
         def second_batch_rejects(backend, kwargs, packet, result, finals):
             if finals == 5:
-                result.update(verdict="request_changes")
                 result["finding_dispositions"][packet["required_findings"][0]["key"]] = {
                     "status": "open", "evidence": ["the whole-run candidate still has it"]}
+                set_review(result)
         backend = self.final_backend(second_batch_rejects)
         engine = self.engine(backend)
         original = engine.context.event

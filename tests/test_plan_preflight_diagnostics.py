@@ -8,7 +8,7 @@ from harness import git
 from harness.cleanup import cleanup_run
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, cli_notice, run_cli, scratch
-from test_runtime_changes import ScriptedBackend, current_tasks, trigger_kind, revised as revised_
+from test_runtime_changes import READ_ONLY, ScriptedBackend, current_tasks, revised as revised_, trigger_kind, update
 
 
 class PlanPreflightDiagnosticsTests(RepoCase):
@@ -132,9 +132,8 @@ class PlanPreflightDiagnosticsTests(RepoCase):
             elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"]:
                 greet = current_tasks(packet)[0]
                 if sum(c["kind"] == "decide" for c in backend.calls) == 1:
-                    revised_(result, packet, "Refine description", selected="greet",
-                             updates=[{"id": "greet", "description": greet["description"] + " with clarification",
-                                       "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                    revised_(result, packet, "Add a prerequisite check", selected="greet",
+                             updates=[update(greet, commands=[READ_ONLY])])
                 else:
                     revised_(result, packet, "Add followup", selected="followup",
                              new_tasks=[{**copy.deepcopy(greet), "id": "followup"}])

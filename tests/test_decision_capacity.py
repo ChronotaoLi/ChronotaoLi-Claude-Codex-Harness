@@ -97,4 +97,5 @@ class DecisionCapacityTests(RepoCase):
         final = next(d for d in result['dispatches'] if d.get('kind') == 'final_review')
         used = read_json(engine.directory / 'dispatches' / final['id'] / 'context-report.json')['used_chars']
         self.assertLessEqual(report['required_chars'], used)
-        self.assertLessEqual(used, 32000)
+        # Measured on the merged tree with a 116- and a 215-character temporary directory: 28.9K and 29.9K.
+        self.assertLessEqual(used, 31000)

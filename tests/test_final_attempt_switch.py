@@ -18,6 +18,7 @@ import harness.dispatch as dispatch
 import harness.finalization as finalization
 from harness import cli, interrupts, stops
 from harness.adapters import CLIBackend
+from harness.contracts import review_approved
 from harness.dispatch import Dispatcher
 from harness.finalization import FinalAcceptance
 from harness.packets import PacketBuilder
@@ -29,7 +30,7 @@ from harness.util import HarnessError, dump, read_json, write_json
 from test_harness import RepoCase, after_save
 from test_provider_failures import FifoWatchdog
 import test_review_batches as batches   # by module: a TestCase imported by name is collected again here
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 KEY = "reviewer:final_review:final"
 
@@ -40,8 +41,7 @@ def three_rejections(extra=None):
     def change(backend, kwargs, packet, result):
         finals = len(batches.calls(backend, kind="final_review"))
         if kwargs["kind"] == "final_review" and finals <= 3:
-            result.update(verdict="request_changes",
-                          findings=[{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
+            set_review(result, [{**finding(), "id": f"g{finals}-{index}"} for index in range(22)])
         elif kwargs["kind"] == "final_review" and extra:
             extra(backend, kwargs, packet, result, finals)
         elif trigger_kind(kwargs, packet) == "final":
@@ -56,7 +56,7 @@ def three_rejections(extra=None):
 def reject_on_a(backend, kwargs, packet, result, finals):
     """The fourth attempt's first batch rejects: its first key open and one new finding."""
     if finals == 4:
-        result.update(verdict="request_changes", findings=[{**finding(), "id": "found-on-a"}])
+        set_review(result, [{**finding(), "id": "found-on-a"}])
         result["finding_dispositions"][packet["required_findings"][0]["key"]] = {
             "status": "open", "evidence": ["still wrong on A"]}
 
@@ -66,12 +66,12 @@ def before_judgment(backend, *at):
     the returned receipt stays."""
     original, raised = ResultReceipts.finish_review_receipt, set()
 
-    def interrupt(service, key, schema):
+    def interrupt(service, key):
         count = len(batches.calls(backend, kind="final_review"))
         if key == KEY and count in at and count not in raised:
             raised.add(count)
             raise KeyboardInterrupt()
-        return original(service, key, schema)
+        return original(service, key)
     return patch.object(ResultReceipts, "finish_review_receipt", autospec=True, side_effect=interrupt)
 
 
@@ -91,7 +91,7 @@ def after_first_approval():
 def reject_first(backend, kwargs, packet, result):
     """The first whole-run review rejects with one new finding; the correction task it leads to changes the candidate."""
     if kwargs["kind"] == "final_review" and len(batches.calls(backend, kind="final_review")) == 1:
-        result.update(verdict="request_changes", findings=[{**finding(), "id": "found-on-a"}])
+        set_review(result, [{**finding(), "id": "found-on-a"}])
     elif trigger_kind(kwargs, packet) == "final":
         task = copy.deepcopy(packet["original_tasks"][0])
         task.update(id="correct", depends_on=["greet"])
@@ -105,7 +105,7 @@ def at_leave_write(action, *, after=True):
     original, hit = finalization.write_json, []
 
     def writing(path, value):
-        leave = Path(path).name == "final.json" and value.get("status") in ("invalidated", "invalid_rejected")
+        leave = Path(path).name == "final.json" and value.get("status") in ("invalidated", "left_rejected")
         if leave and not after and not hit:
             hit.append(True)
             action()
@@ -132,7 +132,7 @@ def c_then_a(verdict):
     def change(backend, kwargs, packet, result):
         finals = len(batches.calls(backend, kind="final_review"))
         if kwargs["kind"] == "final_review" and (finals == 1 or finals == 2 and verdict == "request_changes"):
-            result.update(verdict="request_changes", findings=[{**finding(), "id": f"found-{finals}"}])
+            set_review(result, [{**finding(), "id": f"found-{finals}"}])
         elif trigger_kind(kwargs, packet) == "final":
             task = copy.deepcopy(packet["original_tasks"][0])
             task.update(id="correct", depends_on=["greet"])
@@ -213,10 +213,10 @@ class AttemptSwitchTests(RepoCase):
         os.chmod(engine.worktree / "hello.py", 0o664)
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(statuses(result), ["rejected"] * 3 + ["invalid_rejected", "approved"])
+        self.assertEqual(statuses(result), ["rejected"] * 3 + ["left_rejected", "approved"])
         left = result["final_history"][3]
-        self.assert_left(left, receipt, "invalid_rejected")
-        self.assertEqual(left["review"]["verdict"], "request_changes")
+        self.assert_left(left, receipt, "left_rejected")
+        self.assertFalse(review_approved(left["review"]))
         self.assertNotIn("validation_error", left)
         self.assertNotEqual(result["final_history"][4]["snapshot_digest"], left["snapshot_digest"])
         finals = batches.calls(backend, kind="final_review")
@@ -226,7 +226,7 @@ class AttemptSwitchTests(RepoCase):
         self.assertIn(ident(reopened), [ident(row) for row in first])
         self.assertEqual(batches.labels(first)[-1], "found-on-a")
         self.assertEqual([(row["attempt"], row["dispatch_id"], row["status"]) for row in batches.events(engine, "final_attempt_left")],
-                         [(4, receipt["dispatch_id"], "invalid_rejected")])
+                         [(4, receipt["dispatch_id"], "left_rejected")])
 
     def test_an_unreturned_intent_is_discarded_and_the_attempt_stays_running(self):
         """T4-2: the call never returned; the fourth attempt keeps running and B starts its own."""
@@ -275,7 +275,7 @@ class AttemptSwitchTests(RepoCase):
         self.assertEqual(len(batches.calls(backend, kind="final_review")), finals)
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
-        self.assert_left(result["final_history"][3], saved["review_receipts"][KEY], "invalid_rejected")
+        self.assert_left(result["final_history"][3], saved["review_receipts"][KEY], "left_rejected")
         self.assertEqual(batches.sizes(batches.calls(backend, kind="final_review")), [0, 22, 44, 60, 60, 7])
 
     def test_signal_after_final_original_preserves_its_registered_approval(self):
@@ -351,7 +351,7 @@ class AttemptSwitchTests(RepoCase):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and phase["b"]:
                 phase["b"] = False
-                result.update(verdict="request_changes", findings=[{**finding(), "id": "only-on-b"}])
+                set_review(result, [{**finding(), "id": "only-on-b"}])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         with after_first_approval(), self.assertRaises(KeyboardInterrupt):
@@ -369,7 +369,7 @@ class AttemptSwitchTests(RepoCase):
         before = len(batches.calls(backend, kind="final_review"))
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(statuses(result), ["approved", "invalid_rejected", "approved"])
+        self.assertEqual(statuses(result), ["approved", "left_rejected", "approved"])
         history = result["final_history"]
         self.assertEqual(history[0]["snapshot_digest"], history[2]["snapshot_digest"])
         finals = batches.calls(backend, kind="final_review")
@@ -389,7 +389,7 @@ class AttemptSwitchTests(RepoCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.engine(backend).resume(engine.run["id"])
             mid = batches.state(engine)
-            self.assertEqual(statuses(mid), ["rejected"] * 3 + ["invalid_rejected", "running"])
+            self.assertEqual(statuses(mid), ["rejected"] * 3 + ["left_rejected", "running"])
             b_receipt = mid["review_receipts"][KEY]
             os.chmod(hello, 0o644)                      # back to A
             before = len(backend.calls)
@@ -402,9 +402,9 @@ class AttemptSwitchTests(RepoCase):
         self.assertEqual([record["attempt"] for record in history[5:] if record["snapshot_digest"] == a_digest], [])
         # B's attempt was left at the next whole-run review: its returned approval approves nothing.
         self.assert_left(history[4], b_receipt, "invalidated")
-        self.assertEqual(history[4]["review"]["verdict"], "approve")
+        self.assertTrue(review_approved(history[4]["review"]))
         self.assertEqual([row["status"] for row in batches.events(engine, "final_attempt_left")],
-                         ["invalid_rejected", "invalidated"])
+                         ["left_rejected", "invalidated"])
 
     def test_a_terminal_capture_on_another_snapshot_keeps_the_original_stop(self):
         """T4-6: resume's preflight refuses, and so does the leave when a path skips that preflight."""
@@ -453,7 +453,7 @@ class AttemptSwitchTests(RepoCase):
         self.assertEqual(statuses(result), ["rejected"] * 3 + ["invalidated", "approved"])
         left = result["final_history"][3]
         self.assert_left(left, saved["review_receipts"][KEY], "invalidated")
-        self.assertEqual(left["review"]["verdict"], "approve")
+        self.assertTrue(review_approved(left["review"]))
         finals = batches.calls(backend, kind="final_review")
         self.assertEqual(batches.sizes(finals), [0, 22, 44, 60, 60, 6])
         self.assertEqual([(row["key"], *ident(row)) for row in finals[4]["packet"]["required_findings"]],
@@ -464,7 +464,7 @@ class AttemptSwitchTests(RepoCase):
         still loads, and the left attempt closes and reports nothing."""
         def unreadable(backend, kwargs, packet, result, finals):
             if finals == 4:
-                result.pop("verdict")
+                result.pop("summary")
         backend = three_rejections(unreadable)
         engine, saved = self.fourth_returned(backend)
         os.chmod(engine.worktree / "hello.py", 0o664)
@@ -484,7 +484,7 @@ class AttemptSwitchTests(RepoCase):
 
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and phase["race"]:
-                result.update(verdict="request_changes", findings=[{**finding(), "id": "found-on-s"}])
+                set_review(result, [{**finding(), "id": "found-on-s"}])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         with after_first_approval(), self.assertRaises(KeyboardInterrupt):
@@ -559,7 +559,7 @@ class AttemptSwitchTests(RepoCase):
                 if written:
                     self.assertEqual(statuses(result), ["invalidated", "approved"])
                     self.assert_left(history[0], receipt, "invalidated")
-                    self.assertEqual(history[0]["review"]["verdict"], "approve")
+                    self.assertTrue(review_approved(history[0]["review"]))
                     self.assertEqual(history[1]["snapshot_digest"], history[0]["snapshot_digest"])
                     self.assertNotEqual(history[1]["review_source"]["dispatch_id"], receipt["dispatch_id"])
                     self.assertEqual((len(finals), left), (2, [(1, receipt["dispatch_id"], "invalidated")]))
@@ -569,7 +569,7 @@ class AttemptSwitchTests(RepoCase):
                     self.assertEqual((len(finals), left), (1, []))
 
     def test_a_written_left_rejection_stands_when_the_candidate_changes_back(self):
-        """Blocker 1, a rejection: the written leave keeps the veto as invalid_rejected and back on A the next call is
+        """Blocker 1, a rejection: the written leave keeps the veto as left_rejected and back on A the next call is
         the commander's decide, never a review of A. Interrupted before the write, the original replays as A's own
         rejection, which also leads to the decide."""
         for written in (True, False):
@@ -580,7 +580,7 @@ class AttemptSwitchTests(RepoCase):
                 before = len(backend.calls)
                 result = self.engine(backend).resume(engine.run["id"])
                 self.assertEqual(result["status"], "completed")
-                status = "invalid_rejected" if written else "rejected"
+                status = "left_rejected" if written else "rejected"
                 self.assertEqual(statuses(result), [status, "approved"])
                 after = backend.calls[before:]
                 self.assertEqual((after[0]["role"], after[0]["kind"]), ("commander", "decide"))
@@ -592,7 +592,7 @@ class AttemptSwitchTests(RepoCase):
                 self.assertEqual(len(finals), 2)
                 self.assertEqual(batches.labels(finals[1]["packet"]["required_findings"]), ["found-on-a"])
                 if written:
-                    self.assert_left(history[0], receipt, "invalid_rejected")
+                    self.assert_left(history[0], receipt, "left_rejected")
 
     def test_a_record_file_that_only_looks_left_is_no_leave(self):
         """Only the exact bytes the leave writes, in a regular file, make it a fact: altered content under a left
@@ -644,7 +644,7 @@ class AttemptSwitchTests(RepoCase):
                     if kwargs["kind"] == "final_review" and phase["b"]:
                         phase["b"] = False
                         if verdict == "request_changes":
-                            result.update(verdict="request_changes", findings=[{**finding(), "id": "only-on-b"}])
+                            set_review(result, [{**finding(), "id": "only-on-b"}])
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
                 with after_first_approval(), self.assertRaises(KeyboardInterrupt):
@@ -663,7 +663,7 @@ class AttemptSwitchTests(RepoCase):
                 self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
                                  ("workspace_mismatch", "candidate_changed"))
                 stopped = batches.state(engine)
-                left = "invalidated" if verdict == "approve" else "invalid_rejected"
+                left = "invalidated" if verdict == "approve" else "left_rejected"
                 self.assertNotEqual(stopped["status"], "completed")
                 self.assertEqual(batches.stop_of(stopped), ("workspace_mismatch", "candidate_changed"))
                 self.assertEqual(statuses(stopped), ["approved", left])
@@ -686,7 +686,7 @@ class AttemptSwitchTests(RepoCase):
         left attempt and A's receipt is consumed, and every later call is the one made after the leave was
         published on B. A left approval approves nothing."""
         for verdict in ("request_changes", "approve"):
-            left = "invalid_rejected" if verdict == "request_changes" else "invalidated"
+            left = "left_rejected" if verdict == "request_changes" else "invalidated"
             ends = {}
             for published in (True, False):
                 with self.subTest(verdict=verdict, published=published):
@@ -717,7 +717,7 @@ class AttemptSwitchTests(RepoCase):
                                      [(2, left)])
                     ends[published] = call_trace(after)
                     self.assertEqual(ends[published][-1][3],
-                                     ["found-1", "found-2"] if left == "invalid_rejected" else ["found-1"])
+                                     ["found-1", "found-2"] if left == "left_rejected" else ["found-1"])
             with self.subTest(verdict=verdict, compared="calls after the resume on C"):
                 self.assertEqual(ends.get(False), ends.get(True))
 
@@ -747,7 +747,7 @@ class AttemptSwitchTests(RepoCase):
                     saved = batches.state(engine)
                     self.assertEqual(len(backend.calls), calls)
                     self.assertNotIn(KEY, saved["review_receipts"])
-                    self.assert_left(saved["final_history"][1], receipt, "invalid_rejected" if verdict == "request_changes"
+                    self.assert_left(saved["final_history"][1], receipt, "left_rejected" if verdict == "request_changes"
                                      else "invalidated")
                     published[name] = ((dump(saved["final_history"][1]) + "\n").encode("utf-8"), artifact.read_bytes())
                 self.assertEqual(published, {name: (written, written) for name in "ABC"})
@@ -784,9 +784,9 @@ class AttemptSwitchTests(RepoCase):
         with patch.object(PacketBuilder, "preflight_final_context", autospec=True, side_effect=observed):
             result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(seen[0], (["rejected", "invalid_rejected"], False))
-        self.assertEqual(statuses(result), ["rejected", "invalid_rejected", "approved"])
-        self.assert_left(result["final_history"][1], receipt, "invalid_rejected")
+        self.assertEqual(seen[0], (["rejected", "left_rejected"], False))
+        self.assertEqual(statuses(result), ["rejected", "left_rejected", "approved"])
+        self.assert_left(result["final_history"][1], receipt, "left_rejected")
 
     def test_the_regular_flow_reads_no_record_file(self):
         """The check before each derivation is decided from the ledger in memory: an uninterrupted run reads no
@@ -877,7 +877,7 @@ class AbandonWrittenLeaveTests(RepoCase):
                             result = runtime.abandon(self.ident)
                         self.assert_abandoned(result, left=True)
                         self.assertEqual(revisions, [result["store_revision"] - 1])
-                        expected = "invalid_rejected" if verdict == "request_changes" else "invalidated"
+                        expected = "left_rejected" if verdict == "request_changes" else "invalidated"
                         self.assertEqual(result["final_history"][-1]["status"], expected)
                         left, abandoned = self.observations()
                         self.assertEqual((left["event"], left["status"], left["dispatch_id"]),

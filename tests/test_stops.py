@@ -31,7 +31,7 @@ def notices(stderr):
 
 class RegistryTests(unittest.TestCase):
     def test_registry_shape_and_projection(self):
-        self.assertEqual(len(stops.REGISTRY), 66)
+        self.assertEqual(len(stops.REGISTRY), 67)
         self.assertLessEqual({("plan_approval", "initial_plan"), ("interrupted", "signal"),
                               ("unclassified", "untyped_harness_error"), ("unclassified", "unexpected_exception")},
                              set(stops.REGISTRY))
@@ -243,6 +243,8 @@ class FitProperty(unittest.TestCase):
             return {self.ident(rng): self.value(rng, stops._command_list) for _ in range(rng.randint(1, 6))}
         if check is stops._strings_map:
             return {self.ident(rng): [self.text(rng, 1, 600) for _ in range(many)] for _ in range(rng.randint(1, 6))}
+        if check is stops._ids:
+            return [self.ident(rng) for _ in range(many)]
         if check is stops._quota_windows:
             return [{"bucket": self.text(rng, 1, 160), "used_percent": rng.choice((100, 250.5)),
                      "resets_at": rng.choice((None, self.text(rng, 1, 40)))} for _ in range(rng.choice((1, 16, 40)))]
@@ -312,6 +314,8 @@ class FitProperty(unittest.TestCase):
             return [{"cwd": "app", "argv": ["cmd", text]} for text in texts]
         if check is stops._quota_windows:
             return [{"bucket": text[:160], "used_percent": 100, "resets_at": None} for text in texts]
+        if check is stops._ids:
+            return [f"veto-{i}" for i in range(start, start + 40)]
         if check is stops._strings_map:
             return {f"t{start + k}": texts[10 * k:10 * k + 10] for k in range(4)}
         if check is stops._command_map:
@@ -927,7 +931,7 @@ class LedgerStopTests(OperationCase):
         notice = notices(err)[-1]
         # The simulated dispatches have already exited when final review is interrupted.
         self.assertTrue(saved["stop"]["data"]["exits_confirmed"])
-        self.assertEqual(notice["stop"]["exits"], [f"resume {run_id}", f"abandon {run_id}"])
+        self.assertEqual(notice["stop"]["exits"], [f"resume {run_id}", f"resume {run_id} --no-dispatch", f"abandon {run_id}"])
         self.assertEqual(notice["stop"], stops.project_ledger(saved, omit_detail=True))
         record = self.record(notice["operation_id"])
         self.assertEqual((record["exit_status"], record["stop"]), (130, notice["stop"]))
@@ -1085,7 +1089,10 @@ class WorkerRecoveryProjectionTests(RepoCase):
 class RecoveryCapacityTests(RepoCase):
     """A resume whose worker context sits just inside the budget completes exactly as before 4a."""
     FAILURE = "service unavailable: " + "x" * 1900
-    MARGIN = 600  # smaller than the failure text: a second copy of it would exceed the budget
+    # Smaller than the failure text (1,921 characters), so a second copy of it would exceed the budget; larger than
+    # the decide's lead over the worker here (1,001 characters on the merged tree, the same with a 116- and a
+    # 215-character temporary directory).
+    MARGIN = 1450
 
     def scenario(self, padding, failure):
         backend = ScriptedBackend()

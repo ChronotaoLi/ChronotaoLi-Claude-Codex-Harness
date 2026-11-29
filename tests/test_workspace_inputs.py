@@ -324,6 +324,29 @@ class WorkspaceInputsTests(unittest.TestCase):
         self.run['pending_task'] = {'stage':'review'}
         self.save()
         with self.assertRaises(HarnessError): self.prepare()
+    def test_unfinished_whole_run_attempt_rejected(self):
+        # resume --no-dispatch pauses inside a whole-run attempt; an empty history is no such stage.
+        self.run['final_history'] = [{'phase': 'finished'}, {'phase': 'reviewing'}]
+        self.save()
+        raw = (self.directory / 'state.json').read_bytes()
+        with self.assertRaises(HarnessError) as refused: self.prepare()
+        self.assertEqual((refused.exception.stop['kind'], refused.exception.stop['reason']), ('invalid_input', 'run_state'))
+        self.assertEqual(((self.directory / 'state.json').read_bytes(), (self.checkout / 'vendor').exists()), (raw, False))
+        self.run['final_history'] = []
+        self.save()
+        self.prepare()
+        self.assertEqual((self.checkout / 'vendor/input.txt').read_text(), 'dependency')
+    def assert_corrupt_history_refused(self, history):
+        self.run['final_history'] = history
+        self.save()
+        raw = (self.directory / 'state.json').read_bytes()
+        with self.assertRaises(HarnessError) as refused: self.prepare()
+        self.assertEqual((refused.exception.stop['kind'], refused.exception.stop['reason']), ('evidence', 'load_integrity'))
+        self.assertEqual(((self.directory / 'state.json').read_bytes(), (self.checkout / 'vendor').exists()), (raw, False))
+    def test_non_record_whole_run_entry_is_a_load_integrity_stop(self):
+        self.assert_corrupt_history_refused([None])
+    def test_non_list_whole_run_history_is_a_load_integrity_stop(self):
+        self.assert_corrupt_history_refused({'phase': 'reviewing'})
     def test_source_change_blocks_cleanup(self):
         self.prepare()
         self.source.write_text('new dependency')

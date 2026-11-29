@@ -27,6 +27,7 @@ class RunContext:
         self.store = RunStore(self.state)
         self.saved_stop = None  # (outgoing error, exit code) for a confirmed stop in this call
         self.reverify_requested = False
+        self.no_dispatch_requested = False
         self._run_lock = None
         # Optional post-commit observer; failures propagate after durable state.
         self.on_save = None

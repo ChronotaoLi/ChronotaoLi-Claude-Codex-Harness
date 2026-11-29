@@ -6,10 +6,10 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
-from . import acceptance, git, interrupts, stops
+from . import acceptance, git, interrupts, review_conflicts, stops
 from .config import PROJECT_FILE
 from .context import compact_checks, compact_feedback, compact_reviews, instruction_file_changes
-from .contracts import envelope, judge_review, review_approved, review_schema, WORK
+from .contracts import review_approved, WORK
 from .memory import Memory, MemoryRecordError, validate_proposals
 from .planning import attempt_limit_error
 from .input_projection import validate_dispatch_indexes as validate_input_dispatch_indexes
@@ -22,8 +22,8 @@ from .recovery import (
 from .services import RuntimeService
 from .continuation import apply_continuation, prepare_continuation
 from .review_progress import (
-    batch_after, bind_review_source, validate_review_source, claim_gaps, claims_for_review, disposition_gaps,
-    required_findings, delivered_worker_findings, require_saved_batch,
+    _frozen_judgment, batch_after, bind_review_source, kept_original, validate_review_source, claim_gaps, claims_for_review,
+    required_findings, delivered_worker_findings, require_frozen_rows, require_saved_batch,
 )
 from .verification_plan import candidate_preflight
 from .verification import checks_passed
@@ -33,6 +33,33 @@ from .util import dump, EvidenceError, HarnessError, read_json, write_json
 # The environment-blocked stop message reaches the stop detail and run_stopped;
 # it carries an excerpt and the digest-bound full artifact.
 ENVIRONMENT_BLOCKER_EXCERPT_CHARS = 2000
+
+
+def pending_approval(context, pending):
+    """The source of a pending acceptance's review that the acceptance gate releases unless an unresolved veto holds it.
+
+    Read only: the gate and an operator's choice on a task conflict derive the same answer; a review that is not
+    a qualified approval covering the task's whole history is damaged evidence or a broken invariant.
+    """
+    tid, run, files = pending["task_id"], context.run, run_files(context)
+    validate_review_source(run, tid, pending, files=files, candidate_digest=pending["snapshot_digest"])
+    source = pending["review_source"]
+    # The pending original is judged again under its frozen request, with the mapping its record saved:
+    # it must pass the whole contract and derive approval.
+    records = [record for record in run["review_history"].get(tid, []) if record.get("review_source") == source]
+    original = {"task_id": tid, "dispatch_id": source["dispatch_id"], **pending["review"]}
+    with stops.evidence_reads(source={"dispatch_id": source["dispatch_id"]}):
+        if len(records) != 1:
+            raise HarnessError("待接受的审阅原件在审阅历史中没有唯一的记录；未提交")
+        request, judgment = _frozen_judgment(run, source["dispatch_id"], original, files=files)
+        require_frozen_rows(request, records[0].get("required_findings"), dispatch_id=source["dispatch_id"])
+        if judgment.state != "valid" or not review_approved(pending["review"]):
+            raise HarnessError("待接受的审阅原件在冻结请求下不是合格的批准；未提交")
+    # The coverage gate, on the whole history: every historical blocking
+    # finding has a usable resolution on this very snapshot.
+    if required_findings(run, tid, pending["snapshot_digest"], files=files):
+        raise HarnessError("批准没有覆盖该任务全部历史阻断问题的独立解决处置；未提交", stop=stops.make("runtime_failure", "invariant"))
+    return source
 
 
 def environment_blocked(result, task_id, dispatch_id, artifact, digest, *, invalid_output):
@@ -126,15 +153,17 @@ class TaskLifecycle(RuntimeService):
         """Start one worker for a saved directive or a direct dispatch (instruction None)."""
         tid = task["id"]
         limit = self.context.config.data["runtime"]["max_attempts"]
-        if self.services.budgets.task_budget_used(tid) >= limit:
-            raise attempt_limit_error(tid, limit)
+        used = self.services.budgets.task_budget_used(tid)
+        if used >= limit:
+            raise attempt_limit_error(tid, limit, used)
         self.context.run["current_task"] = tid
         self.context.save()
         self.context.checkpoint()
         prior_reviews = compact_reviews(self.context.run["review_history"].get(tid, []))
-        feedback = compact_feedback(self.context.run.get("feedback"), prior_reviews)
+        feedback = compact_feedback(self.context.run.get("feedback"))
         result = self.services.dispatch.dispatch("worker", "implement", tid, WORK,
-                 {"goal": self.context.run["goal"], "task": task, "instruction": directive["instruction"],
+                 {"goal": self.context.run["goal"], "task": task, "base_commit": self.context.run["expected_head"],
+                  "instruction": directive["instruction"],
                   "feedback": feedback, "prior_reviews": prior_reviews,
                   "recovery": worker_recovery_context(self.context.run, self.context.directory, tid, feedback=feedback),
                   "dependencies": {d: self.services.packets.accepted_context()[d] for d in task["depends_on"]},
@@ -315,14 +344,12 @@ class TaskLifecycle(RuntimeService):
             return None  # A provider invocation that never returned a result.
         artifact = Path(source["artifact"])
         dispatch_id = source["dispatch_id"]
-        history = self.context.run["review_history"].get(pending["task_id"], [])
-        if any(isinstance(item, dict) and item.get("dispatch_id") == dispatch_id for item in history):
-            return None
-        # Check the original batch before reading or binding the artifact.
+        # Check the original batch before reading or binding the artifact. Registration consumes its receipt in the
+        # same save, so a receipt of a registered dispatch is damaged evidence, refused by the replay's gate.
         if "required_findings" not in pending:
             raise HarnessError("审阅阶段缺少必需问题对照；保留证据", stop=stops.make("runtime_failure", "invariant"))
         require_saved_batch(self.context.run, pending["task_id"], pending["snapshot_digest"],
-                            pending["required_findings"], files=run_files(self.context))
+                            pending["required_findings"], files=run_files(self.context), receipt=source)
         origin = {"artifact": str(artifact), "dispatch_id": dispatch_id}
         read = receipts.artifact_files(source).read(("returned-result.json",), limit=None)
         # Retain the source contract of the evidence validator for unsafe file types.
@@ -333,10 +360,9 @@ class TaskLifecycle(RuntimeService):
         """Prepare an independent history record once the receipt has a saved digest."""
         if digest != source["artifact_digest"]:
             raise EvidenceError("审阅原始结果已改变；禁止通过候选变化丢弃证据", stop=stops.make("evidence", "runtime_integrity", source=origin))
-        try:
-            result = json.loads(raw)
-        except (ValueError, UnicodeError):
-            result = None
+        result = kept_original(raw)
+        # Judged under the request its dispatch froze; the traversals judge it again, never by this record's marks.
+        judgment = self.services.receipts.review_judgment(source, result)
         review_source = {**origin, "artifact_digest": digest, "snapshot_digest": source["snapshot_digest"]}
         record = deepcopy({
             "status": "invalidated", "attempt": pending["attempt"], **review_source,
@@ -344,18 +370,15 @@ class TaskLifecycle(RuntimeService):
             "reason": "候选已变化；原结果仅作待复核证据，不构成当前候选的批准",
             "review_source": review_source, "required_findings": pending["required_findings"],
         })
-        schema = review_schema(pending["required_findings"])
-        if not isinstance(result, dict):
-            record["validation_error"] = "review result is not a JSON object"
+        if "candidate_size" in pending:
+            record["candidate_size"] = deepcopy(pending["candidate_size"])
+        if not judgment.readable:
+            # Kept with only its source: malformed data remains inspectable without presenting it as a review.
+            record["validation_error"] = str(judgment.error)
         else:
-            judgment = judge_review(result, envelope(schema, pending["task_id"], origin["dispatch_id"]))
-            if judgment.state == "invalid" and not judgment.readable:
-                # Malformed data remains inspectable without presenting it as a valid review.
+            record["review"] = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
+            if judgment.error is not None:
                 record["validation_error"] = str(judgment.error)
-            else:
-                record["review"] = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
-                if judgment.error is not None:
-                    record["validation_error"] = str(judgment.error)
         return record
 
     def continue_task(self):
@@ -383,6 +406,9 @@ class TaskLifecycle(RuntimeService):
                     receipts.settle_return(key)
                 if settlement.kind in ("returned", "recoverable"):
                     original = self.read_invalidated_review(pending, key)
+                elif settlement.kind == "invalid":
+                    # Undecodable, it is consumed below without a record; its request is checked like any original's.
+                    receipts.review_request(source)
             kept = []
             if original is not None:
                 raw, digest, origin = original
@@ -415,7 +441,9 @@ class TaskLifecycle(RuntimeService):
                 worker_artifact=pending["worker_artifact"],
                 worker_artifact_digest=pending["worker_artifact_digest"], worker_dispatch_id=worker_id,
                 worker_files=returned_result_files(self.context, worker_id))
-            preflight["failures"].extend(claim_gaps(full_result, delivered, snapshot))
+            # A copy that differs from its original is damaged: its claims name nothing to check.
+            if not any(failure["code"] == "worker_source_invalid" for failure in preflight["failures"]):
+                preflight["failures"].extend(claim_gaps(full_result, delivered, snapshot))
             preflight["passed"] = not preflight["failures"]
             preflight_path = self.context.directory / "preflight" / tid / str(attempt) / "result.json"
             write_json(preflight_path, preflight)
@@ -444,7 +472,10 @@ class TaskLifecycle(RuntimeService):
                 return False
             paths = self.check_task_scope(task)
             evidence = folder / "change.diff"
-            evidence.write_bytes(git.diff_bytes(self.context.worktree, binding=self.context.run["worktree_binding"]))
+            raw = git.diff_bytes(self.context.worktree, binding=self.context.run["worktree_binding"])
+            evidence.write_bytes(raw)
+            # Measured on the bytes just written and published with the stage; readers take it, never recount.
+            size = {**git.diff_stats(raw), "base_commit": snapshot["head"]}
             snapshot_artifact = folder / "snapshot.json"
             write_json(snapshot_artifact, snapshot)
             try:
@@ -457,7 +488,7 @@ class TaskLifecycle(RuntimeService):
             diff_artifact, snapshot_path = str(evidence), str(snapshot_artifact)
             with runtime.publish():
                 pending.update(stage="reviewing", proposals=proposals,
-                               diff_artifact=diff_artifact, snapshot_artifact=snapshot_path)
+                               diff_artifact=diff_artifact, snapshot_artifact=snapshot_path, candidate_size=size)
         evidence = Path(pending["diff_artifact"])
         snapshot_artifact = Path(pending["snapshot_artifact"])
         reviewed_digest = pending["snapshot_digest"]
@@ -475,7 +506,7 @@ class TaskLifecycle(RuntimeService):
                             receipt=self.context.run["review_receipts"].get(key))
         delivered = delivered_worker_findings(self.context, tid, Path(pending["worker_artifact"]).parent.name)
         message = self.review_worker_message(pending)
-        review, diagnostics = self.services.receipts.dispatch_review("review", tid,
+        review = self.services.receipts.dispatch_review("review", tid,
                  {"goal": self.context.run["goal"], "task": task, "base_commit": self.context.run["expected_head"], "changed_files": paths,
                   "instruction_file_changes": instruction_file_changes(paths),
                   "diff_artifact": str(evidence), "verification": compact_checks(checks),
@@ -496,26 +527,23 @@ class TaskLifecycle(RuntimeService):
         record = {"attempt": attempt, "review": review, "diff_artifact": str(evidence),
                   "verification": str(evidence.parent / "results.json"), "artifact": str(review_artifact),
                   "snapshot_digest": reviewed_digest, "snapshot_artifact": str(snapshot_artifact),
-                  "required_findings": deepcopy(required), **diagnostics}
+                  "candidate_size": deepcopy(pending["candidate_size"]),
+                  "required_findings": deepcopy(required)}
         record["review_source"] = bind_review_source(self.context, "review", tid, review, reviewed_digest)
         record["dispatch_id"] = record["review_source"]["dispatch_id"]
-        disposition_errors = disposition_gaps(review, required)
-        if disposition_errors:
-            diagnostics = {**diagnostics, "disposition_errors": disposition_errors}
-            record.update(diagnostics)
         if pending.get("worker_artifact"):
             record["worker_source"] = {"dispatch_id": Path(pending["worker_artifact"]).parent.name,
                                        "artifact": pending["worker_artifact"],
                                        "artifact_digest": pending["worker_artifact_digest"]}
         write_json(review_artifact, record)
-        approved = not diagnostics and review_approved(review)
+        approved = review_approved(review)
         # Computed after the record file and before any ledger change: an approving batch completes
         # the approval only if no historical blocking finding still lacks a resolution on this candidate.
         remaining = (batch_after(self.context.run, tid, reviewed_digest, required, files=run_files(self.context),
                                  records=[*self.context.run["review_history"].get(tid, []), record])
                      if approved else [])
         # Only the batch that completes an approval reads its memory approvals.
-        approved_keys = [] if diagnostics or remaining else self.approved_memory_keys(tid, review, proposals)
+        approved_keys = [] if remaining else self.approved_memory_keys(tid, review, proposals)
         if approved and not remaining:
             try:
                 self.context.memory.check_proposals(proposals, approved_keys)
@@ -524,7 +552,7 @@ class TaskLifecycle(RuntimeService):
             except HarnessError as error:
                 approved_keys = []
                 self.context.event("memory_proposals_discarded", task_id=tid, reason=str(error))
-        outcome = self._finish_review(pending, record, paths, approved_keys, diagnostics, remaining)
+        outcome = self._finish_review(pending, record, paths, approved_keys, remaining)
         if outcome == "next_batch":
             self.context.event("review_batch_approved", task_id=tid, dispatch_id=record["dispatch_id"],
                                next_batch=len(remaining))
@@ -600,7 +628,7 @@ class TaskLifecycle(RuntimeService):
                 or any(destination in run for destination in destinations)):
             raise HarnessError("任务阶段转换冲突；保留原阶段和证据", stop=stops.make("runtime_failure", "invariant"))
 
-    def _finish_review(self, pending, record, paths, approved_keys, diagnostics, remaining):
+    def _finish_review(self, pending, record, paths, approved_keys, remaining):
         """Save review history and its successor phase together, before acceptance.
 
         An approving batch that leaves findings without a resolution on this
@@ -613,7 +641,7 @@ class TaskLifecycle(RuntimeService):
         if pending["stage"] != "reviewing":
             raise HarnessError("任务必须完成验证后才能登记审阅结果", stop=stops.make("runtime_failure", "invariant"))
         tid, review = pending["task_id"], record["review"]
-        approved = not diagnostics and review_approved(review)
+        approved = review_approved(review)
         key = f"reviewer:review:{tid}"
         if approved and remaining:
             outcome, mapping = "next_batch", deepcopy(remaining)
@@ -633,7 +661,9 @@ class TaskLifecycle(RuntimeService):
                     decision_requests=deepcopy(pending["worker_result"].get("decision_requests", [])))
         else:
             outcome = "rejected"
-            successor = {"task_id": tid, "review": review, "artifact": record["artifact"], **diagnostics}
+            # Named by its dispatch: its dispositions reach a packet only through that dispatch's checked mapping.
+            successor = {"task_id": tid, "review": review, "artifact": record["artifact"],
+                         "review_dispatch_id": record["review_source"]["dispatch_id"]}
         with self.context.publish():
             self.context.run["review_history"].setdefault(tid, []).append(record)
             self.context.run["review_receipts"].pop(key, None)
@@ -673,12 +703,11 @@ class TaskLifecycle(RuntimeService):
         return knowledge_ttl_days
 
     def _check_accept_review(self, pending):
-        tid = pending["task_id"]
-        validate_review_source(self.context.run, tid, pending, files=run_files(self.context), candidate_digest=pending["snapshot_digest"])
-        # The coverage gate, on the whole history: every historical blocking
-        # finding has a usable resolution on this very snapshot.
-        if required_findings(self.context.run, tid, pending["snapshot_digest"], files=run_files(self.context)):
-            raise HarnessError("批准没有覆盖该任务全部历史阻断问题的独立解决处置；未提交", stop=stops.make("runtime_failure", "invariant"))
+        source = pending_approval(self.context, pending)
+        # The release gate: no review is dispatched while an approval waits, so none can be later than it.
+        if review_conflicts.release(self.context, "review", pending["task_id"], pending["snapshot_digest"],
+                                    source) == review_conflicts.HELD:
+            raise HarnessError("待接受的批准早于这个候选上未解除的否决；未提交", stop=stops.make("runtime_failure", "invariant"))
 
     def accept_pending(self):
         runtime = self.context

@@ -76,10 +76,14 @@ class CandidateHistoryPreparationTests(scan.TransitionCase):
                 self.assertEqual(engine.run, before)
                 self.assertEqual(scan.batches.state(engine), before)
                 if history == "registered":
-                    # Existing registration short-circuits before mapping validation or artifact reads.
+                    # Registration consumes its receipt in the same save: a receipt naming a registered dispatch is
+                    # damaged evidence, refused before its original is read, and nothing changes.
                     receipt["dispatch_id"] = before["review_history"]["greet"][0]["dispatch_id"]
                     duplicate = copy.deepcopy(engine.run)
-                    self.assertIsNone(task.read_invalidated_review(pending, scan.TASK_KEY))
+                    with self.assertRaises(EvidenceError) as caught:
+                        task.read_invalidated_review(pending, scan.TASK_KEY)
+                    self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                                     ("evidence", "runtime_integrity"))
                     self.assertEqual(engine.run, duplicate)
 
     def test_before_and_inside_transition_keep_exact_history_and_resume_once(self):
@@ -107,7 +111,9 @@ class CandidateHistoryPreparationTests(scan.TransitionCase):
                         self.assertNotIn(scan.TASK_KEY, stopped["review_receipts"])
                         self.assertEqual(stopped["review_history"]["greet"][:-1], old_history.get("greet", []))
                         kept = stopped["review_history"]["greet"][-1]
-                        self.assertEqual(kept["review_source"], receipt)
+                        # The source names the original; the frozen request stays on the dispatch entry.
+                        self.assertEqual(kept["review_source"],
+                                         {key: value for key, value in receipt.items() if key != "review_request"})
                         self.assertEqual(kept["status"], "invalidated")
                     before = len(backend.calls)
                     result = self.engine(backend).resume(engine.run["id"])

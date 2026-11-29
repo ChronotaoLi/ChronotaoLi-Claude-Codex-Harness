@@ -545,12 +545,12 @@ class RejectRequestTests(HeldCase):
         engine, backend = self.held()
         run = saved(engine)
         path = rejection(self, request_of(run))
-        update_file, guidance, decision = (scratch(self) / name for name in ("update.json", "guidance.json", "answer.json"))
-        for item in (update_file, guidance, decision):
+        update_file, decision = (scratch(self) / name for name in ("update.json", "answer.json"))
+        for item in (update_file, decision):
             write_json(item, {})
         raw, calls = (engine.directory / "state.json").read_bytes(), len(backend.calls)
         for extra in (["--scope", "support.txt"], ["--operator-decision", str(decision)],
-                      ["--environment-update", str(update_file)], ["--execution-guidance", str(guidance)], ["--reverify"]):
+                      ["--environment-update", str(update_file)], ["--reverify"]):
             with self.subTest(option=extra[0]):
                 refused_by_cli(self, backend, ["resume", engine.run["id"], "--reject-request", str(path), *extra],
                                ("invalid_input", "incompatible_options"), 2)
@@ -578,7 +578,6 @@ class AppendFieldsTests(HeldCase):
         rebuilt = copy.deepcopy(tasks)
         for row in compact["tasks_delta"]["updates"]:
             task = next(t for t in rebuilt if t["id"] == row["id"])
-            task["description"] = row.get("description", task["description"])
             task["depends_on"] += row.get("add_depends_on", [])
             task["allowed_paths"] += row.get("add_allowed_paths", [])
             if row.get("add_required_commands"):
@@ -811,7 +810,8 @@ class ProtectedAliasTests(RepoCase):
                     "evidence requirement": refused(lambda: validate_plan(tasks)),
                     "candidate": refused(lambda: git.check_scope(self.repo, ["**"])),
                     "evidence preflight": [f["reason"] for f in preflight["failures"] if f["code"] == "evidence_invalid"],
-                    "repair claim": claim_gaps({"repair_claims": {"k": {"evidence_paths": ["vendor/lib.py"]}}}, [],
+                    "repair claim": claim_gaps({"repair_claims": {"f1": {"evidence_paths": ["vendor/lib.py"]}}},
+                                               [{"key": "f1", "review_dispatch_id": "r", "finding_index": 0}],
                                                {"files": {"vendor/lib.py": ""}}) != [],
                     "checkpoint source": refused(lambda: ProgressRecovery(SimpleNamespace(worktree=self.repo))
                                                  ._checkpoint_path("vendor/lib.py")),

@@ -17,9 +17,13 @@ from pathlib import Path
 from harness import contracts, observe, quota
 from harness.cli import status_summary
 from harness.dashboard_page import APP_CSS, APP_JS, INDEX_HTML
+from harness.util import HarnessError, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_convergence import approval, rejection
 from test_dashboard_page_events import BROWSER_JS
+from test_harness import RepoCase
+from test_runtime_changes import ScriptedBackend, finding, finding_key, set_review
+import test_review_batches as batches   # by module: a TestCase imported by name is collected again here
+import test_rework as rework_cases
 
 WORKER = "0b7e6d3c-1f0a-4c55-9d43-2f6f0b1c9a01"
 REVIEWER = "6a0f8e2d-77b1-4e0c-8f7c-3b5d2a9e4c02"
@@ -137,21 +141,100 @@ OBSERVED = observed_at("/tmp/repo/.harness", "/tmp/repo")
 
 
 def projected(ledger):
-    """The rework hint and the ledger stage as cli.status_summary() projects them from a hand-written ledger."""
-    summary = status_summary(ledger)
-    return {"convergence": summary["convergence"], "ledger_stage": summary["ledger_stage"]}
+    """The ledger stage as cli.status_summary() projects it from a hand-written ledger."""
+    return {"ledger_stage": status_summary(ledger)["ledger_stage"]}
 
 
-def review_id(attempt):
-    return f"{attempt}{attempt}{attempt}e2d40-77b1-4e0c-8f7c-3b5d2a9e4c0{attempt}"
+def review_id(attempt, batch=1):
+    return f"{attempt}{attempt}{attempt}e2d40-77b1-4e0c-8f7c-3b5d2a9e4c0{attempt}" + (f"-{batch}" if batch > 1 else "")
 
 
-def sixth_attempt_ledger(task="t2", label="ds1-write-gate", process_state="starting"):
-    """Five rejected attempts, the last two newly reporting one label, while the sixth worker call is recorded."""
-    history = [rejection(f"only-{n}", *([label] if n >= 4 else []), attempt=n, dispatch=review_id(n)) for n in range(1, 6)]
-    return {"status": "running", "accepted": {}, "attempts": {task: 6}, "review_history": {task: history},
+def sixth_attempt_ledger(task="t2", process_state="starting"):
+    """The sixth worker call of a task recorded, for the ledger stage it projects."""
+    return {"status": "running", "accepted": {}, "attempts": {task: 6},
             "dispatches": [{"id": WORKER, "role": "worker", "kind": "implement", "task_id": task, "status": "running",
                             "process_state": process_state, "worker_receipt": {"attempt": 6}}]}
+
+
+# Hand-written rework records in the shape rework.status_view() gives; RecordedRunTests checks they carry the fields
+# of a real run's records.
+def size(added, deleted=0, *, base="a" * 40, binary=0):
+    return {"added_lines": added, "deleted_lines": deleted, "diff_bytes": 100 * added, "binary_files": binary,
+            "base_commit": base}
+
+
+def change(since, added, deleted=0):
+    return {"from_attempt": since, "added_lines": added, "deleted_lines": deleted, "diff_bytes": 100 * added}
+
+
+def batch(attempt, number=1, approved=False, *, status=None, usable=True):
+    return {"batch": number, "review_dispatch_id": review_id(attempt, number), "approved": approved, "usable": usable,
+            "status": status}
+
+
+def decision(attempt, reason="Keep the gate; drop the extra recovery steps", action="implement"):
+    return {"dispatch_id": f"{attempt}d0c1de-5a6b-4c7d-8e9f-0a1b2c3d4e5f", "action": action, "reason": reason}
+
+
+def attempt_row(attempt, outcome="rejected", *, sized=None, changed=None, decided=None, reviews=None, exempt=False, **counts):
+    row = {"attempt": attempt, "worker_dispatch_id": f"worker-{attempt}", "exempt": exempt, "worker_outcome": "completed",
+           "outcome": outcome, "operator_choice": None, "decision": decided, "snapshot_digest": f"s{attempt}", "size": sized,
+           "change": changed, "reviews": [batch(attempt)] if reviews is None else reviews, "new_blocking": 0, "new_by_basis": {},
+           "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0, "open_after": 0}
+    return {**row, **counts}
+
+
+def finding_row(label, raised=1, index=0, *, status="open", streak=0, since=None, unobserved=0, reopened=0, latest=None,
+                judgments=(), **fields):
+    row = {"review_dispatch_id": review_id(raised), "finding_index": index, "label": label, "location": "hello.py:1",
+           "message": f"Defect {label}", "basis": {"kind": "task", "ref": "t2", "quote": "the gate holds"},
+           "artifact": f"/tmp/repo/.harness/runs/run_x/dispatches/{review_id(raised)}/returned-result.json",
+           "artifact_digest": "0" * 64, "raised_attempt": raised, "status": status, "judgments": list(judgments),
+           "open_judgments": streak, "open_streak": streak, "open_streak_since_attempt": since,
+           "unobserved_in_streak": unobserved, "reopened": reopened, "latest": latest}
+    return {**row, **fields}
+
+
+def owner_choice(choice, attempt, **fields):
+    """An operator_choice: the reference on the approval's review dispatch entry; a rejection adds its conflict and reason."""
+    return {"choice": choice, "review_dispatch_id": review_id(attempt),
+            "artifact": f"/tmp/repo/.harness/runs/run_x/review-conflicts/choices/{attempt}{'c' * 63}.json",
+            "artifact_digest": f"{attempt}{'c' * 63}", **fields}
+
+
+def latest(attempt, evidence=("still fails",), written="open"):
+    return {"attempt": attempt, "review_dispatch_id": review_id(attempt), "written": written, "evidence": list(evidence)}
+
+
+def task_record(attempts, findings=(), *, used=None, limit=5, accepted=False):
+    used = len(attempts) if used is None else used
+    return {"accepted": accepted, "work_attempts": {"used": used, "limit": limit, "remaining": max(limit - used, 0)},
+            "attempts": list(attempts), "findings": list(findings), "advisory": []}
+
+
+def final_row(attempt, outcome="rejected", **counts):
+    row = {"attempt": attempt, "head": f"{attempt}" * 40, "outcome": outcome, "operator_choice": None, "reviews": [batch(attempt)],
+           "new_blocking": 0, "new_by_basis": {}, "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0, "open_after": 0}
+    return {**row, **counts}
+
+
+def final_record(attempts, findings=()):
+    return {"attempts": list(attempts), "findings": list(findings), "advisory": []}
+
+
+def rework_view(tasks=(), final=None):
+    return {"source": "ledger", "tasks": dict(tasks), "final": final}
+
+
+def rejected_task(task="t2", count=5, **fields):
+    """``count`` rejected attempts of a task, the first finding open since the second; a sixth recorded running."""
+    rows = [attempt_row(n, sized=size(10 * n), changed=change(n - 1, 10) if n > 1 else None,
+                        decided=decision(n) if n > 1 else None, new_blocking=int(n == 1), new_by_basis={"task": 1} if n == 1 else {},
+                        still_open=int(n > 1), open_after=1) for n in range(1, count + 1)]
+    rows.append(attempt_row(count + 1, "running", reviews=[], decided=decision(count + 1)))
+    open_row = finding_row(fields.pop("label", "ds1-write-gate"), streak=count - 1, since=2, unobserved=1, latest=latest(count),
+                           judgments=[{"attempt": n, "written": "open", "counted": True} for n in range(2, count + 1)])
+    return {task: task_record(rows, [open_row], used=count + 1, **fields)}
 
 
 def detail(run_id, goal, *, status="running", summary=None, dispatches=(), events=(), stop=None, quota_view=None,
@@ -162,7 +245,7 @@ def detail(run_id, goal, *, status="running", summary=None, dispatches=(), event
     base = {"id": run_id, "status": status, "goal": goal, "branch": "harness/" + run_id, "worktree": "/tmp/wt",
             "current_task": "t2", "accepted_tasks": ["t1"],
             "budgets": {"work_attempts": {"t1": 1, "t2": 2}},
-            "convergence": {"advisory_only": True, "warnings": [], "truncated": False, "suggestion": "advisory"},
+            "rework": rework_view(),
             "worker_outcomes": {"completed": 1, "task_blocked": 0, "environment_blocked": 0, "operator_blocked": 0,
                                 "continuation_blocked": 0, "runtime_failed": 0, "unknown": 0}}
     if stop is not None:
@@ -507,10 +590,8 @@ class DashboardPresentationTests(unittest.TestCase):
 
     def test_actionable_problems_lead_the_detail_and_vanish_when_none(self):
         question = "是否允许扩大到 config 目录？" + "背景说明" * 200 + "QUESTION-END-MARKER"
-        # Two rejected attempts that both newly report F-17; a third work attempt has started since. The hint is the
-        # same for a blocked ledger, which status_summary() accepts only with a stop record.
-        ledger = {"status": "running", "accepted": {}, "attempts": {"t2": 3}, "review_history": {"t2": [
-            rejection("F-17", attempt=1, dispatch=REVIEWER), rejection("F-17", attempt=2, dispatch=LATER)]}}
+        # Two rejected attempts, F-17 open since the second; a third work attempt has started since. The record is
+        # the same for a blocked ledger, which status_summary() accepts only with a stop record.
         problems = detail("run_bad", "Ship it", status="blocked", stop=stop_value("boom: provider failure"),
                           dispatches=[dispatch(WORKER, status="failed", outcome=None, error="worker crashed")],
                           summary={
@@ -519,15 +600,11 @@ class DashboardPresentationTests(unittest.TestCase):
                                                      "artifact_digest": "0" * 64}],
                               "last_environment_blocker": {"task_id": "t2", "dispatch_id": ENV_DISPATCH,
                                                            "blockers": ["缺少 DATABASE_URL"], "stale": False},
-                              "convergence": projected(ledger)["convergence"]})
-        hint = problems["summary"]["convergence"]["warnings"][0]
-        self.assertEqual((hint["repeated_labels"], [ref["review_dispatch_id"] for ref in hint["compared_reviews"]],
-                          hint["latest_review"]["attempt"], hint["latest_attempt"], hint["attempts_since_latest_review"]),
-                         (["F-17"], [REVIEWER, LATER], 2, 3, 1))
+                              "rework": rework_view(rejected_task(count=2, label="F-17"))})
         calm = detail("run_ok", "Ship it", summary={
             "last_environment_blocker": {"task_id": "t1", "dispatch_id": ENV_DISPATCH,
                                          "blockers": ["HISTORIC-BLOCKER"], "stale": True}})
-        data = {"problems": problems, "calm": calm, "question": question, "reviews": [REVIEWER, LATER]}
+        data = {"problems": problems, "calm": calm, "question": question, "reviews": [review_id(1), review_id(2)]}
         self.run_browser(data, r'''
   navigate("#/runs/run_bad");
   await respond("/api/runs/run_bad", D.problems);
@@ -567,32 +644,21 @@ class DashboardPresentationTests(unittest.TestCase):
   assert.ok(!visibleText(byId.main).includes("HISTORIC-BLOCKER"), "historic blocker is secondary");
 ''')
 
-    def test_rework_hint_is_a_dated_observation_outside_attention(self):
-        summary = projected(sixth_attempt_ledger())
+    def test_rework_record_is_an_observation_outside_attention(self):
+        summary = {**projected(sixth_attempt_ledger()), "rework": rework_view(rejected_task())}
         data = {"detail": detail("run_six", "Ship it", summary=summary,
-                                 dispatches=[dispatch(WORKER, status="running", outcome=None)]),
-                "reviews": [review_id(4), review_id(5)], "worker": WORKER}
+                                 dispatches=[dispatch(WORKER, status="running", outcome=None)]), "worker": WORKER}
         self.run_browser(data, r'''
   navigate("#/runs/run_six");
   await respond("/api/runs/run_six", D.detail);
-  assert.equal(all(attrIs("data-attention", "true")).length, 0, "a rework hint alone asks nothing of the operator");
+  assert.equal(all(attrIs("data-attention", "true")).length, 0, "a rework record alone asks nothing of the operator");
   one(attrIs("data-pending-count", "0"));
   const order = byId.main.childNodes;
   const rework = one(attrIs("data-rework", "true"));
   const tabsSection = order.find(function (n) { return all(attrIs("role", "tablist"), n).length; });
-  assert.equal(order.indexOf(rework), 1, "without attention items the rework history follows the run header");
+  assert.equal(order.indexOf(rework), 1, "without attention items the rework record follows the run header");
   assert.ok(order.indexOf(rework) < order.indexOf(tabsSection), "and precedes secondary detail");
-  const item = one(attrIs("data-rework-item", "task:t2"), rework);
-  assert.deepEqual(["data-compared-rounds", "data-latest-attempt", "data-since-review", "data-latest-outcome"].map(
-    function (name) { return item.getAttribute(name); }), ["4,5", "6", "1", "rejected"]);
-  const basis = one(attrIs("data-basis", "label"), item);
-  const shownBasis = visibleText(basis);
-  for (const id of D.reviews) {
-    assert.ok(shownBasis.includes(id.slice(0, 8) + "…"), "the compared review is named: " + id);
-    one(function (n) { return n.title === id; }, basis);
-  }
-  assert.ok(shownBasis.includes("ds1-write-gate"), shownBasis);
-  assert.ok(!/only-[45]/.test(shownBasis), "only the label both rounds reported");
+  one(attrIs("data-rework-item", "task:t2"), rework);
   // The run header names the recorded step on the status line, next to the run ID.
   const stage = one(attrIs("data-stage", "dispatch"));
   assert.equal(stage.parentNode.className, "hero-top");
@@ -602,39 +668,6 @@ class DashboardPresentationTests(unittest.TestCase):
     return stage.getAttribute(name); }), ["t2", "6", "starting"]);
   const marker = visibleText(stage);
   for (const value of ["t2", "6", D.worker.slice(0, 8) + "…"]) { assert.ok(marker.includes(value), value + " in " + marker); }
-''')
-
-    def test_attempts_only_hint_names_no_review_source(self):
-        # Three work attempts with no review conclusion; the whole run's later rejection was left behind by a
-        # candidate change (recorded invalid_rejected/finished) and a third whole-run attempt is being verified.
-        ledger = {"status": "running", "accepted": {}, "attempts": {"t2": 3}, "review_history": {}, "final_history": [
-            {"attempt": 1, "status": "rejected", "phase": "finished", "snapshot_digest": "f1",
-             "review_source": {"dispatch_id": REVIEWER}},
-            {"attempt": 2, "status": "invalid_rejected", "phase": "finished", "snapshot_digest": "f2",
-             "review_source": {"dispatch_id": LATER}},
-            {"attempt": 3, "status": "running", "phase": "verifying"}]}
-        summary = projected(ledger)
-        self.assertEqual([item["kind"] for item in summary["convergence"]["warnings"]], ["task_rework", "whole_run_rework"])
-        data = {"detail": detail("run_retry", "Ship it", summary=summary), "rejection": LATER}
-        self.run_browser(data, r'''
-  navigate("#/runs/run_retry");
-  await respond("/api/runs/run_retry", D.detail);
-  const rework = one(attrIs("data-rework", "true"));
-  const task = one(attrIs("data-rework-item", "task:t2"), rework);
-  assert.deepEqual(["data-compared-rounds", "data-latest-outcome", "data-latest-attempt", "data-since-review"].map(
-    function (name) { return task.getAttribute(name); }), ["", "", "3", "3"]);
-  assert.equal(all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-basis") !== null; }).length,
-    0, "a hint triggered by the attempt count alone names no review source");
-  const whole = one(attrIs("data-rework-item", "final"), rework);
-  assert.deepEqual(["data-latest-rejection-attempt", "data-latest-final-attempt"].map(function (name) {
-    return whole.getAttribute(name); }), ["2", "3"]);
-  assert.ok(visibleText(whole).includes(D.rejection.slice(0, 8) + "…"), "the latest rejection's review is named");
-  // The ledger's recorded status and phase of the latest whole-run attempt, verbatim.
-  for (const value of ["running", "verifying"]) {
-    one(function (n) { return n.className === "mono" && n.textContent === value; }, whole);
-  }
-  assert.equal(all(attrIs("data-attention", "true")).length, 0);
-  assert.equal(one(attrIs("data-stage", "final_verification")).getAttribute("data-stage-attempt"), "3");
 ''')
 
     def test_stage_marker_follows_the_recorded_step(self):
@@ -664,11 +697,13 @@ class DashboardPresentationTests(unittest.TestCase):
         self.assertIsNone(stages["blocked"])
         wait = {"source_dispatch_id": WORKER, "role": "worker", "window": "session", "until": "2026-11-09T01:00:00Z",
                 "resets_at": "2026-11-09T00:55:00Z", "recorded_at": "2026-11-09T00:10:00Z", "limit_seconds": 3600}
-        # Every page also carries a rework hint, whose note points to the marker: neither claims a live process.
-        rework = projected({"status": "running", "accepted": {}, "attempts": {"t2": 3}, "review_history": {"t2": [
-            rejection("F-1", attempt=n, dispatch=review_id(n)) for n in (1, 2, 3)]}})["convergence"]
+        # Every page also carries a rework record whose latest attempts the ledger records in their stages: neither it
+        # nor the marker claims a live process.
+        rework = rework_view({**rejected_task(), **{task: task_record([attempt_row(1), attempt_row(2, stage, reviews=[])])
+                                                    for task, stage in (("t3", "verifying"), ("t4", "reviewing"))}},
+                             final_record([final_row(1), final_row(2, "running", reviews=[])]))
         details = {name: detail("run_" + name, "Ship it", status="blocked" if name == "blocked" else "running",
-                                summary={"ledger_stage": value, "convergence": rework,
+                                summary={"ledger_stage": value, "rework": rework,
                                          **({"quota_wait": wait} if name == "quota" else {})})
                    for name, value in stages.items()}
         self.run_browser({"stages": stages, "details": details, "wait": wait}, r'''
@@ -677,7 +712,10 @@ class DashboardPresentationTests(unittest.TestCase):
     const value = D.stages[name];
     navigate("#/runs/run_" + name);
     await respond("/api/runs/run_" + name, D.details[name]);
-    const history = visibleText(one(attrIs("data-rework", "true")));
+    const record = one(attrIs("data-rework", "true"));
+    assert.equal(all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-item") !== null; },
+      record).length, 4, name);
+    const history = visibleText(record);
     for (const word of liveness.concat(["此刻"])) {
       assert.ok(!history.includes(word), name + ": the rework section says " + word + ": " + history);
     }
@@ -745,19 +783,26 @@ class DashboardPresentationTests(unittest.TestCase):
     def test_rework_and_stage_values_are_inserted_as_text(self):
         task = 't<img src=x onerror=alert(1)>"&amp;'
         label = 'L<script>alert(2)</script>"&lt;'
-        data = {"detail": detail("run_text", "Ship it", summary=projected(sixth_attempt_ledger(task=task, label=label))),
-                "task": task, "label": label}
+        markup = '<b onclick=x()>bold</b>&nbsp;'
+        record = rejected_task(task=task, label=label)
+        record[task]["findings"][0].update(message="M" + markup, basis={"kind": "task", "ref": "R" + markup, "quote": markup},
+                                           artifact="/tmp/A" + markup, latest=latest(5, ["E" + markup]))
+        record[task]["attempts"][1]["decision"]["reason"] = "W" + markup
+        summary = {**projected(sixth_attempt_ledger(task=task)), "rework": rework_view(record)}
+        data = {"detail": detail("run_text", "Ship it", summary=summary), "task": task, "label": label, "markup": markup}
         self.run_browser(data, r'''
   navigate("#/runs/run_text");
   await respond("/api/runs/run_text", D.detail);
   const item = one(attrIs("data-rework-item", "task:" + D.task));
+  assert.ok(visibleText(one(tagIs("h3"), item)).includes(D.task));
+  one(function (n) { return n.className === "mono" && n.textContent === D.label; }, item);
+  one(function (n) { return n.className === "mono" && n.textContent === "/tmp/A" + D.markup; }, item);
   const shown = visibleText(item);
-  assert.ok(shown.includes(D.task) && shown.includes(D.label), shown);
-  one(function (n) { return n.className === "mono" && n.textContent === D.label; }, one(attrIs("data-basis", "label"), item));
+  for (const prefix of ["M", "R", "E", "W"]) { assert.ok(shown.includes(prefix + D.markup), prefix + " in " + shown); }
   const stage = one(attrIs("data-stage", "dispatch"));
   assert.equal(stage.getAttribute("data-stage-task"), D.task);
   assert.ok(visibleText(stage).includes(D.task));
-  assert.equal(all(tagIs("img")).length + all(tagIs("script")).length, 0, "no value is parsed as markup");
+  assert.equal(all(tagIs("img")).length + all(tagIs("script")).length + all(tagIs("b")).length, 0, "no value is parsed as markup");
 ''')
 
     def test_inherited_property_names_in_the_stage_are_shown_as_recorded(self):
@@ -794,36 +839,26 @@ class DashboardPresentationTests(unittest.TestCase):
   }
 ''')
 
-    def test_inherited_property_names_in_rework_hints_are_shown_as_recorded(self):
-        # The hints compare outcomes and show status and phase verbatim; no ledger value is a table key there.
+    def test_inherited_property_names_in_the_rework_record_are_shown_as_recorded(self):
+        # The page looks an outcome up in its own table; one naming an inherited member of a plain object is not an
+        # entry there and is shown as recorded, like a source kind named so.
         cases = []
         for index, name in enumerate(INHERITED):
-            ledger = {"status": "running", "accepted": {}, "attempts": {"t2": 3},
-                      "review_history": {"t2": [rejection("F-1", attempt=n, dispatch=review_id(n), verdict=name)
-                                                for n in (1, 2, 3)]},
-                      "final_history": [{"attempt": n, "status": "rejected", "phase": "finished",
-                                         "review_source": {"dispatch_id": review_id(n)}} for n in (1, 2)]
-                      + [{"attempt": 3, "status": name, "phase": name}]}
-            summary = projected(ledger)
-            task, whole = summary["convergence"]["warnings"]
-            self.assertEqual((task["latest_review"]["verdict"], whole["latest_final_attempt"]["status"],
-                              whole["latest_final_attempt"]["phase"]), (name, name, name))
-            # convergence_summary writes three outcomes; the page gets whatever the summary carries.
-            task["latest_review"]["outcome"] = name
-            cases.append({"run": f"run_hint_{index}", "name": name,
-                          "detail": detail(f"run_hint_{index}", "Ship it", summary=summary)})
+            tasks = {"t2": task_record([attempt_row(1, new_blocking=1, new_by_basis={name: 1}), attempt_row(2, name)])}
+            final = final_record([final_row(1), final_row(2, name)])
+            cases.append({"run": f"run_record_{index}", "name": name,
+                          "detail": detail(f"run_record_{index}", "Ship it", summary={"rework": rework_view(tasks, final)})})
         self.run_browser({"cases": cases}, r'''
   for (const item of D.cases) {
     navigate("#/runs/" + item.run);
     await respond("/api/runs/" + item.run, item.detail);
     const rework = one(attrIs("data-rework", "true"));
-    const task = one(attrIs("data-rework-item", "task:t2"), rework);
-    assert.equal(task.getAttribute("data-latest-outcome"), item.name);
-    const when = visibleText(task.childNodes[task.childNodes.length - 1]);
-    assert.equal(when.split(item.name).length - 1, 1, item.run + ": the outcome as recorded: " + when);
-    const whole = one(attrIs("data-rework-item", "final"), rework);
-    assert.equal(all(function (n) { return n.className === "mono" && n.textContent === item.name; }, whole).length, 2,
-      item.run + ": status and phase as recorded");
+    for (const key of ["task:t2", "final"]) {
+      const outcome = one(attrIs("data-outcome", item.name), one(attrIs("data-rework-item", key), rework));
+      assert.equal(outcome.textContent, item.name, item.run + " " + key);
+    }
+    const kinds = one(function (n) { return n.tagName === "td" && n.textContent === "1（" + item.name + " 1）"; }, rework);
+    assert.ok(attached(kinds));
     assert.ok(!/function|native code|\[object /.test(visibleText(rework)), item.run + ": " + visibleText(rework));
   }
 ''')
@@ -951,102 +986,21 @@ class DashboardPresentationTests(unittest.TestCase):
   }
 ''')
 
-    def test_rework_time_line_names_the_latest_conclusion(self):
-        # Attempt 1 has an approving intermediate batch before its rejection, so each later round is its attempt + 1.
-        def ledger(last, attempts=3, history=None, **fields):
-            records = history or [approval(1, review_id(1)), rejection("F-1", attempt=1, dispatch=review_id(1)),
-                                  rejection("F-2", attempt=2, dispatch=review_id(2)), last]
-            return {"status": "running", "accepted": {}, "attempts": {"t2": attempts}, "review_history": {"t2": records},
-                    **fields}
-        ledgers = {
-            "approve_rejected": ledger(rejection("F-3", attempt=3, dispatch=review_id(3), verdict="approve")),
-            "rejected": ledger(rejection("F-3", attempt=3, dispatch=review_id(3))),
-            "approved": ledger(approval(3, review_id(3)), pending_acceptance={
-                "task_id": "t2", "attempt": 3, "review_source": {"dispatch_id": review_id(3), "snapshot_digest": "s3"}}),
-            "invalidated": ledger(approval(3, review_id(3), status="invalidated"), attempts=4),
-            # A counter behind its review records leaves the number of attempts since unknown.
-            "unknown": ledger(None, attempts=2, history=[rejection("F-9", attempt=n, dispatch=review_id(n)) for n in (2, 3)])}
-        cases = []
-        for name, value in ledgers.items():
-            summary = projected(value)
-            hint, = summary["convergence"]["warnings"]
-            latest, since = hint["latest_review"], hint["attempts_since_latest_review"]
-            numbers = ([] if since is None else [hint["latest_attempt"], latest["round"]] if since == 0
-                       else [latest["attempt"], latest["round"], hint["latest_attempt"], since])
-            cases.append({"run": "run_" + name, "case": name, "since": since, "outcome": latest["outcome"],
-                          "numbers": [str(number) for number in numbers],
-                          "detail": detail("run_" + name, "Ship it", summary=summary)})
-        self.assertEqual({case["case"]: (case["since"], case["outcome"], case["numbers"]) for case in cases}, {
-            "approve_rejected": (0, "rejected", ["3", "4"]), "rejected": (0, "rejected", ["3", "4"]),
-            "approved": (0, "approved", ["3", "4"]), "invalidated": (1, "invalidated", ["3", "4", "4", "1"]),
-            "unknown": (None, "rejected", [])})
-        self.run_browser({"cases": cases}, r'''
-  // Rule 17's conclusions; the reviewer's verdict is named only for an approve that was rejected.
-  const CONCLUSION = {rejected: "否决", approved: "批准，待接受", invalidated: "审阅记录已失效（候选变化）"};
-  for (const item of D.cases) {
-    navigate("#/runs/" + item.run);
-    await respond("/api/runs/" + item.run, item.detail);
-    const task = one(attrIs("data-rework-item", "task:t2"));
-    assert.deepEqual([task.getAttribute("data-since-review"), task.getAttribute("data-latest-outcome")],
-      [item.since === null ? "" : String(item.since), item.outcome], item.case);
-    const when = visibleText(task.childNodes[task.childNodes.length - 1]);
-    assert.deepEqual(when.match(/\d+/g) || [], item.numbers, item.case + ": " + when);
-    if (item.since === null) { assert.ok(when.includes("尝试编号不可用"), when); continue; }
-    for (const outcome of Object.keys(CONCLUSION)) {
-      assert.equal(when.includes(CONCLUSION[outcome]), outcome === item.outcome, item.case + " / " + outcome + ": " + when);
-    }
-    assert.equal(when.includes("approve"), item.case === "approve_rejected", item.case + ": " + when);
-  }
-''')
-
-    def test_rework_time_line_counts_attempt_numbers_apart_from_work_attempts(self):
-        # Attempt 3 was rejected; the fourth worker call then failed on the usage limit and was exempted, so it took
-        # attempt number 4 without counting as a work attempt (hand-written ledger).
-        exempt = {"id": LATER, "role": "worker", "kind": "implement", "task_id": "t2", "status": "failed",
-                  "process_state": "exited", "invoked": True,
-                  "attempt_exemption": {"basis": "provider_error", "code": "usage_limit",
-                                        "artifact": "/tmp/repo/.harness/runs/run_x/dispatches/" + LATER + "/process.stdout",
-                                        "artifact_digest": "0" * 64}}
-        ledger = {"status": "running", "accepted": {}, "attempts": {"t2": 4}, "dispatches": [exempt],
-                  "review_history": {"t2": [rejection(f"F-{n}", attempt=n, dispatch=review_id(n)) for n in (1, 2, 3)]}}
-        summary = projected(ledger)
-        hint, = summary["convergence"]["warnings"]
-        self.assertEqual((hint["work_attempts"], hint["reasons"], hint["latest_review"]["attempt"],
-                          hint["latest_review"]["round"], hint["latest_attempt"], hint["attempts_since_latest_review"]),
-                         (3, ["work_attempts"], 3, 3, 4, 1))
-        self.run_browser({"detail": detail("run_exempt", "Ship it", summary=summary)}, r'''
-  navigate("#/runs/run_exempt");
-  await respond("/api/runs/run_exempt", D.detail);
-  const rework = one(attrIs("data-rework", "true"));
-  const task = one(attrIs("data-rework-item", "task:t2"), rework);
-  assert.deepEqual(["data-latest-attempt", "data-since-review"].map(function (name) { return task.getAttribute(name); }),
-    ["4", "1"]);
-  // The first line counts work attempts: the exempt call is not one.
-  const first = visibleText(task.childNodes[1]);
-  assert.ok(first.startsWith("工作尝试 3 次"), first);
-  // The time line names attempt numbers (concluded 3 in round 3, now number 4, one more) and not work attempts.
-  const when = visibleText(task.childNodes[task.childNodes.length - 1]);
-  assert.deepEqual(when.match(/\d+/g), ["3", "3", "4", "1"], when);
-  assert.ok(when.includes("第 4 次") && when.includes("尝试编号"), when);
-  assert.ok(!when.includes("工作尝试"), when);
-  for (const word of ["此刻", "正在"]) { assert.ok(!visibleText(rework).includes(word), word); }
-''')
-
-    def test_pending_count_and_order_with_a_decision_a_rework_hint_and_a_quota_wait(self):
+    def test_pending_count_and_order_with_a_decision_a_rework_record_and_a_quota_wait(self):
         wait = {"dispatch_id": WORKER, "role": "worker", "window": "session", "resets_at": 1762650000,
                 "until": 1762650300, "recorded_at": 1762640000, "limit_seconds": 3600, "sample": None}
         request = {"id": "req-7", "task_id": "t2", "kind": "scope", "question": "QUESTION-7",
                    "artifact": "/tmp/repo/.harness/request.json", "artifact_digest": "0" * 64}
         def summary(ledger):
             value = status_summary(ledger)
-            return {key: value[key] for key in ("convergence", "ledger_stage", "quota_wait", "pending_decisions")
-                    if key in value}
+            return {"rework": rework_view(rejected_task()), **{
+                key: value[key] for key in ("ledger_stage", "quota_wait", "pending_decisions") if key in value}}
         busy = summary({**sixth_attempt_ledger(), "quota_wait": wait, "decision_requests": [request]})
         quiet = summary({**sixth_attempt_ledger(), "quota_wait": wait})
         self.assertEqual((len(busy["pending_decisions"]), "pending_decisions" in quiet, busy["ledger_stage"]["step"]),
                          (1, False, "quota_wait"))
         data = {"run_busy": detail("run_busy", "Ship it", summary=busy), "run_quiet": detail("run_quiet", "Ship it",
-                summary=quiet), "suggestion": busy["convergence"]["suggestion"]}
+                summary=quiet)}
         self.run_browser(data, r'''
   for (const [runId, pending] of [["run_busy", 1], ["run_quiet", 0]]) {
     navigate("#/runs/" + runId);
@@ -1062,9 +1016,9 @@ class DashboardPresentationTests(unittest.TestCase):
     }
     const rework = one(attrIs("data-rework", "true"));
     assert.deepEqual([order.indexOf(rework), order.indexOf(one(attrIs("data-overview", "true")))], [1 + pending, 2 + pending],
-      runId + ": the rework history directly precedes the overview");
+      runId + ": the rework record directly precedes the overview");
     const closing = rework.childNodes[rework.childNodes.length - 1];
-    assert.equal(closing.textContent, D.suggestion, runId + ": the suggestion closes the rework section");
+    assert.equal(closing.className, "hint", runId + ": a note closes the rework section");
     let holder = one(attrIs("data-quota-wait", "true"));
     while (holder.parentNode !== byId.main) { holder = holder.parentNode; }
     assert.equal(holder, order[0], runId + ": the wait is in the run header");
@@ -1233,6 +1187,37 @@ class DashboardPresentationTests(unittest.TestCase):
       one(attrIs("data-attention", "true"))).textContent;
   }
 '''
+
+    def test_current_task_constraints_show_in_the_detail_with_their_full_text_on_demand(self):
+        current = "CURRENT-START " + "删去自拟的推送预检 " * 30 + "CURRENT-END"
+        record = lambda letter, sequence, task, summary: {"id": "task-constraints_" + letter * 64, "sequence": sequence,
+                                                          "task_id": task, "summary": summary}
+        rows = [record("a", 1, "t1", "ACCEPTED-CONSTRAINT"), record("b", 2, "t2", "REPLACED-CONSTRAINT"),
+                record("c", 3, "t3", "WITHDRAWN-CONSTRAINT"), record("d", 4, "t2", current), record("e", 5, "t3", None),
+                "damaged", {"task_id": 7, "summary": "UNATTRIBUTED"}]
+        ledger = {"status": "running", "accepted": {"t1": {}}, "attempts": {"t2": 1}, "task_constraints": rows}
+        summary = status_summary(ledger)
+        # Only an unaccepted task's last record, and only while it is not a withdrawal.
+        self.assertEqual(summary["task_constraints"], {"t2": {"id": rows[3]["id"], "sequence": 4, "summary": current}})
+        for damaged in ({}, "rows", None):
+            self.assertNotIn("task_constraints", status_summary({**ledger, "task_constraints": damaged}))
+        data = detail("run_tc", "Constrained", summary={"task_constraints": summary["task_constraints"]})
+        self.run_browser({"detail": data, "current": current, "record": rows[3]["id"]}, r'''
+  navigate("#/runs/run_tc");
+  await respond("/api/runs/run_tc", D.detail);
+  fire(one(attrIs("data-tab", "meta")), "click");
+  const shown = visibleText(byId.main);
+  assert.ok(shown.includes("CURRENT-START"), "the current constraint is visible: " + shown);
+  assert.ok(!shown.includes("CURRENT-END"), "its excerpt stays bounded");
+  for (const absent of ["ACCEPTED-CONSTRAINT", "REPLACED-CONSTRAINT", "WITHDRAWN-CONSTRAINT", "UNATTRIBUTED"]) {
+    assert.ok(!byId.main.textContent.includes(absent), "not shown: " + absent);
+  }
+  assert.equal(all(function (n) { return n.title === D.record; }).length, 1, "the record ID is available in full");
+  const full = one(function (n) { return n.tagName === "pre" && n.textContent === D.current; });
+  assert.ok(!full.parentNode.open, "the full text starts behind a closed disclosure");
+  toggle(full.parentNode, true);
+  assert.ok(visibleText(byId.main).includes("CURRENT-END"), "the opened disclosure shows the full text");
+''')
 
     def test_a_budget_request_without_valid_seconds_names_the_key_but_no_target(self):
         budget = {"kind": "budget", "commands": [], "reason": "long build"}
@@ -1462,12 +1447,11 @@ class DashboardPresentationTests(unittest.TestCase):
   assert.ok(!refused.includes("可稍后点击刷新重试"));
 ''')
 
-    def test_dispatch_event_meanings_review_rounds_and_lower_bound_are_projected(self):
-        rounds = {"read_only": True, "cause": "unknown", "tasks": {"t2": [
-            {"round": 1, "attempt": 1, "review_dispatch_id": REVIEWER, "snapshot_digest": "a" * 64,
-             "verdict": "request_changes", "new_blocking": ["OLD-001"]},
-            {"round": 2, "attempt": 2, "review_dispatch_id": LATER, "snapshot_digest": "b" * 64,
-             "verdict": "request_changes", "new_blocking": ["ROUND-TWO-NEW"], "status": "invalidated"}]}}
+    def test_dispatch_event_meanings_review_batches_and_lower_bound_are_projected(self):
+        tasks = {"t2": task_record([
+            attempt_row(1, reviews=[batch(1, 1, True), batch(1, 2)], snapshot_digest="a" * 64),
+            attempt_row(2, "invalidated", reviews=[batch(2, approved=None, usable=False, status="invalidated")],
+                        snapshot_digest="b" * 64)], [finding_row("OLD-001", review_dispatch_id=review_id(1, 2))])}
         remaining = {"lower_bound": 2, "tasks": {"t2": 1}, "final_review": 1,
                      "message": "如果之后全部一次通过，至少还需 2 次模型调用（下界：BOUND-TEXT）"}
         records = [event(1990.0, "dispatch_prepared", dispatch_id=WORKER),
@@ -1476,7 +1460,8 @@ class DashboardPresentationTests(unittest.TestCase):
                    event(1993.0, "dispatch_started", dispatch_id=REVIEWER, invoked=True),
                    event(1994.0, "dispatch_finished", dispatch_id=REVIEWER, invoked=True)]
         data = {"detail": detail("run_obs", "Observe", dispatches=[dispatch(WORKER)], events=records,
-                                 summary={"review_rounds": rounds, "remaining_model_calls": remaining})}
+                                 summary={"rework": rework_view(tasks), "remaining_model_calls": remaining}),
+                "reviews": [review_id(1), review_id(1, 2), review_id(2)]}
         self.run_browser(data, r'''
   navigate("#/runs/run_obs");
   await respond("/api/runs/run_obs", D.detail);
@@ -1490,9 +1475,302 @@ class DashboardPresentationTests(unittest.TestCase):
   assert.ok(visibleText(bound).includes("BOUND-TEXT"));
   fire(one(attrIs("data-tab", "meta")), "click");
   const meta = visibleText(byId.main);
-  for (const expected of ["OLD-001", "ROUND-TWO-NEW", "invalidated", "b".repeat(64)]) {
-    assert.ok(meta.includes(expected), "review round shown: " + expected);
+  for (const expected of D.reviews.concat(["invalidated", "b".repeat(64)])) {
+    assert.ok(meta.includes(expected), "review batch shown: " + expected);
   }
+''')
+
+    def test_rework_record_lists_unaccepted_tasks_with_a_rejection_until_the_run_ends(self):
+        # t2 rejected, t5 without a review record and t6 invalidated, each in its second attempt now; t3 rejected once
+        # but accepted; t4 never rejected. The whole run's attempt left a rejection behind when its candidate changed.
+        tasks = {"t2": task_record([attempt_row(1, reviews=[batch(1, 1, True), batch(1, 2)]), attempt_row(2, "reviewing")],
+                                   [finding_row("F-2", review_dispatch_id=review_id(1, 2))]),
+                 "t3": task_record([attempt_row(1), attempt_row(2, "approved")], accepted=True),
+                 "t4": task_record([attempt_row(1, "approval_not_accepted"), attempt_row(2, "verifying", reviews=[])]),
+                 "t5": task_record([attempt_row(1, "no_review", reviews=[]), attempt_row(2, "approved")]),
+                 "t6": task_record([attempt_row(1, "invalidated", reviews=[batch(1, approved=None, usable=False,
+                                                                                   status="invalidated")]),
+                                    attempt_row(2, "running", reviews=[])])}
+        final = final_record([final_row(1, "verification_failed", reviews=[]), final_row(2, "left_rejected")])
+        rework = rework_view(tasks, final)
+        calm = rework_view({"t4": tasks["t4"]}, final_record([final_row(1, "verification_failed", reviews=[]),
+                                                              final_row(2, "approved")]))
+        stop = stop_value("STOP", kind="budget", reason="task_attempts", exit_code=3)
+        data = {"runs": {status: detail("run_" + status, "Ship it", status=status, stop=stop if status == "blocked" else None,
+                                        summary={"rework": rework}) for status in ("blocked", "running", "completed", "abandoned")},
+                "calm": detail("run_calm", "Ship it", summary={"rework": calm}),
+                "batches": [[task, row["attempt"], item["batch"], item["review_dispatch_id"]] for task, record in tasks.items()
+                            for row in record["attempts"] for item in row["reviews"]]}
+        self.run_browser(data, r'''
+  function items() {
+    return all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-item") !== null; })
+      .map(function (n) { return n.getAttribute("data-rework-item"); });
+  }
+  for (const status of Object.keys(D.runs)) {
+    navigate("#/runs/run_" + status);
+    await respond("/api/runs/run_" + status, D.runs[status]);
+    const ended = status === "completed" || status === "abandoned";
+    assert.deepEqual(items(), ended ? [] : ["task:t2", "task:t5", "task:t6", "final"], status);
+    assert.equal(all(attrIs("data-rework", "true")).length, ended ? 0 : 1, status);
+    // Every batch of every task, accepted ones included, whether or not the run has ended.
+    fire(one(attrIs("data-tab", "meta")), "click");
+    const table = one(attrIs("data-scroll-key", "table:review-batches"));
+    const rows = all(tagIs("tr"), table).slice(1).map(function (row) { return row.childNodes.map(function (cell) {
+      return cell.textContent; }); });
+    assert.deepEqual(rows.map(function (cells) { return [cells[0], Number(cells[1]), Number(cells[2]), cells[5]]; }), D.batches, status);
+    // The first batch of t2's first attempt approved and raised nothing; its second raised F-2.
+    assert.deepEqual(rows.slice(0, 2).map(function (cells) { return cells[7]; }), ["0", "1"], status);
+    assert.deepEqual(all(attrIs("data-approved", "null"), table).length, 1, status);
+    assert.ok(rows.some(function (cells) { return cells[3].includes("invalidated") && cells[4] === "不可用"; }), status);
+  }
+  navigate("#/runs/run_calm");
+  await respond("/api/runs/run_calm", D.calm);
+  assert.equal(all(attrIs("data-rework", "true")).length, 0, "no rejection: no rework section");
+''')
+
+    def test_size_line_compares_first_and_latest_on_one_base_and_marks_a_changed_base(self):
+        other = "b" * 40
+        rows = [attempt_row(1, sized=size(10)), attempt_row(2, "no_review", reviews=[]),
+                attempt_row(3, sized=size(30, 2), changed=change(1, 20, 2)),
+                attempt_row(4, sized=size(5, base=other)),
+                attempt_row(5, sized=size(8, base=other, binary=1), changed=change(4, 3)),
+                attempt_row(6, sized=size(12, base=other), changed=change(5, 4))]
+        tasks = {"t2": task_record(rows), "t3": task_record([attempt_row(1), attempt_row(2)]),
+                 "t4": task_record([attempt_row(1, sized=size(7, 1))])}
+        data = {"detail": detail("run_size", "Ship it", summary={"rework": rework_view(tasks)}), "sizes": {
+            str(row["attempt"]): row["size"] for row in rows}}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_size");
+  await respond("/api/runs/run_size", D.detail);
+  function sizes(task) { return one(attrIs("data-rework-sizes", "true"), one(attrIs("data-rework-item", "task:" + task))); }
+  function text(size) { return "+" + size.added_lines + "/−" + size.deleted_lines; }
+  // The latest candidate against the earliest on its own base, which changed after attempt 3.
+  const head = one(attrIs("data-size-first", "4"), sizes("t2"));
+  assert.equal(head.getAttribute("data-size-latest"), "6");
+  const shown = visibleText(head);
+  assert.ok(shown.indexOf(text(D.sizes["4"])) >= 0 && shown.indexOf(text(D.sizes["4"])) < shown.indexOf(text(D.sizes["6"])), shown);
+  assert.ok(!shown.includes(text(D.sizes["1"])), "a candidate on another base is not compared: " + shown);
+  // The latest five attempts, one by one.
+  const recent = all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-size-attempt") !== null; }, sizes("t2"));
+  assert.deepEqual(recent.map(function (n) { return n.getAttribute("data-size-attempt"); }), ["2", "3", "4", "5", "6"]);
+  assert.deepEqual(recent.filter(function (n) { return n.getAttribute("data-base-changed") === "true"; }).map(function (n) {
+    return n.getAttribute("data-size-attempt"); }), ["4"]);
+  assert.ok(visibleText(recent[0]).includes("无候选测量") && !visibleText(recent[0]).includes("+"),
+    "attempt 2 is marked as having no measurement: " + visibleText(recent[0]));
+  assert.ok(visibleText(recent[3]).includes(text(D.sizes["5"]) + "（") && visibleText(recent[3]).includes("1"), visibleText(recent[3]));
+  for (const n of [1, 2, 4]) { assert.ok(!visibleText(recent[n]).includes("（另有"), visibleText(recent[n])); }
+  // The table shows the same facts per attempt.
+  const table = one(attrIs("data-scroll-key", "table:rework-task:t2"));
+  const cells = {};
+  all(tagIs("tr"), table).slice(1).forEach(function (row) { cells[row.childNodes[0].textContent] = row.childNodes.map(function (c) { return c.textContent; }); });
+  assert.ok(cells["3"][1].startsWith(text(D.sizes["3"])) && cells["3"][2].includes("1") && cells["3"][2].includes("+20"), cells["3"].join("|"));
+  assert.equal(cells["4"][2], visibleText(recent[2]).split("（")[1].replace("）", ""), "the table marks the changed base too");
+  assert.equal(cells["1"][2], "—");
+  // No measurement at all; one measured attempt is compared with nothing.
+  assert.equal(all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-size-first") !== null; }, sizes("t3")).length, 0);
+  const single = one(attrIs("data-size-first", "1"), sizes("t4"));
+  assert.equal(single.getAttribute("data-size-latest"), "1");
+  assert.ok(!visibleText(single).includes("→"), visibleText(single));
+''')
+
+    def test_the_latest_five_attempts_are_listed_whether_or_not_they_were_measured(self):
+        # t2's candidates all failed verification, so none was measured; only some of t3's were.
+        unmeasured = [attempt_row(n, "no_review", reviews=[]) for n in range(1, 7)]
+        mixed = [attempt_row(1, "no_review", reviews=[]), attempt_row(2, sized=size(20, 1)),
+                 attempt_row(3, "no_review", reviews=[]), attempt_row(4, "no_review", reviews=[]),
+                 attempt_row(5, sized=size(50, 2), changed=change(2, 30, 1)), attempt_row(6, "no_review", reviews=[]),
+                 attempt_row(7, sized=size(70, 3), changed=change(5, 20, 1))]
+        tasks = {"t2": task_record(unmeasured, limit=10), "t3": task_record(mixed, limit=10)}
+        data = {"detail": detail("run_unmeasured", "Ship it", summary={"rework": rework_view(tasks)}), "tasks": tasks}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_unmeasured");
+  await respond("/api/runs/run_unmeasured", D.detail);
+  function marked(name) { return function (n) { return typeof n.getAttribute === "function" && n.getAttribute(name) !== null; }; }
+  for (const task of ["t2", "t3"]) {
+    const sizes = one(attrIs("data-rework-sizes", "true"), one(attrIs("data-rework-item", "task:" + task)));
+    const rows = D.tasks[task].attempts.slice(-5), shown = all(marked("data-size-attempt"), sizes);
+    assert.deepEqual(shown.map(function (n) { return [n.getAttribute("data-size-attempt"), n.getAttribute("data-size-measured")]; }),
+      rows.map(function (row) { return [String(row.attempt), String(row.size !== null)]; }), task);
+    shown.forEach(function (n, index) {
+      const size = rows[index].size, text = visibleText(n);
+      // A measured attempt gives its lines; an unmeasured one is marked so on the page, with no lines.
+      assert.ok(size ? text.includes("+" + size.added_lines + "/−" + size.deleted_lines)
+        : text.includes("无候选测量") && !text.includes("+"), task + ": " + text);
+    });
+    assert.equal(all(marked("data-base-changed"), sizes).length, 0, task);
+  }
+  // Nothing measured, nothing compared; t3's first and latest measurement on the one base.
+  assert.equal(all(marked("data-size-first"), one(attrIs("data-rework-item", "task:t2"))).length, 0);
+  const head = one(attrIs("data-size-first", "2"), one(attrIs("data-rework-item", "task:t3")));
+  assert.equal(head.getAttribute("data-size-latest"), "7");
+''')
+
+    def test_the_owners_choice_on_a_review_conflict_is_noted_in_its_attempt_row(self):
+        # t2: rejected first; the owner returned the second attempt's approval with a reason and accepted the third's,
+        # which awaits acceptance. t3's one concluded attempt is the owner's return. t4's approval the owner accepted
+        # was voided by a candidate change before its commit. The whole run: the owner returned the first attempt's
+        # approval with a reason and accepted the second's.
+        markup = '<b onclick=x()>bold</b>&nbsp;'
+        returned = {"conflict_id": "conflict_" + "d" * 64, "reason": "R" + markup}
+        tasks = {"t2": task_record([attempt_row(1), attempt_row(2, "rejected_by_operator",
+                                                                operator_choice=owner_choice("reject", 2, **returned)),
+                                    attempt_row(3, "approved", operator_choice=owner_choice("accept", 3))]),
+                 "t3": task_record([attempt_row(1, "rejected_by_operator",
+                                                operator_choice=owner_choice("reject", 1, artifact="/tmp/C" + markup, **returned)),
+                                    attempt_row(2, "reviewing", reviews=[])]),
+                 "t4": task_record([attempt_row(1, "invalidated", operator_choice=owner_choice("accept", 1))])}
+        final = final_record([final_row(1, operator_choice=owner_choice("reject", 1, **returned)),
+                              final_row(2, "approved", operator_choice=owner_choice("accept", 2))])
+        keys = ("task:t2", "task:t3", "task:t4")
+        data = {"detail": detail("run_choice", "Ship it", summary={"rework": rework_view(tasks, final)}),
+                "rows": {**{key: tasks[key[5:]]["attempts"] for key in keys}, "final": final["attempts"]},
+                "tables": {**{key: "table:rework-" + key for key in keys}, "final": "table:rework-final"}}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_choice");
+  await respond("/api/runs/run_choice", D.detail);
+  // t3 is listed for the owner's return alone, t4 for its approval voided after the owner accepted it.
+  assert.deepEqual(all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-item") !== null; })
+    .map(function (n) { return n.getAttribute("data-rework-item"); }), Object.keys(D.rows));
+  const shown = {};
+  for (const key of Object.keys(D.rows)) {
+    const rows = all(tagIs("tr"), one(attrIs("data-scroll-key", D.tables[key]), one(attrIs("data-rework-item", key)))).slice(1);
+    assert.equal(rows.length, D.rows[key].length, key);
+    rows.forEach(function (tr, index) {
+      const row = D.rows[key][index], chosen = row.operator_choice;
+      one(attrIs("data-outcome", row.outcome), tr);
+      const notes = all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-operator-choice") !== null; }, tr);
+      assert.deepEqual(notes.map(function (n) { return n.getAttribute("data-operator-choice"); }), chosen ? [chosen.choice] : [], key + " " + row.attempt);
+      if (!chosen) { return; }
+      // The choice file by its path, and a rejection's reason in either scope, as text.
+      one(function (n) { return n.className === "mono" && n.textContent === chosen.artifact; }, notes[0]);
+      const text = visibleText(notes[0]);
+      assert.equal(text.includes(chosen.reason), chosen.choice === "reject", key + ": " + text);
+      shown[key + ":" + row.attempt] = text.replace(chosen.artifact, "");
+    });
+  }
+  assert.notEqual(shown["task:t2:2"], shown["task:t2:3"], "a return and an acceptance are told apart");
+  assert.equal(shown["task:t2:2"], shown["task:t3:1"]);
+  assert.equal(shown["task:t4:1"], shown["task:t2:3"], "an acceptance is noted as one whatever its attempt concluded");
+  assert.equal(all(tagIs("b")).length, 0, "no value is parsed as markup");
+''')
+
+    def test_open_findings_follow_their_open_streak_with_sources_and_the_pending_attempt_noted(self):
+        long = "The gate refuses a push once the remote moved " + "and then " * 40 + "MESSAGE-END-MARKER"
+        judged = [{"attempt": n, "written": "open", "counted": True} for n in (2, 3, 4, 5)]
+        findings = [finding_row("low", 1, 0, streak=1, since=4, unobserved=1, latest=latest(4)),
+                    finding_row("high", 1, 1, streak=4, since=2, reopened=1, judgments=judged, message=long,
+                                latest=latest(5, ["evidence one", "evidence two"])),
+                    finding_row("fixed", 1, 2, status="resolved", latest=latest(3, written="resolved")),
+                    finding_row("mid", 2, 0, streak=2, since=3, unobserved=1),
+                    finding_row("tie", 3, 0, streak=2, since=4, unobserved=0, judgments=judged[2:])]
+        rows = [attempt_row(n, unobserved=0) for n in (1, 2, 3, 4)] + [
+            attempt_row(5, "reviewing", reviews=[batch(5, 1, True)], unobserved=2)]
+        data = {"detail": detail("run_open", "Ship it", summary={"rework": rework_view({"t2": task_record(rows, findings)})}),
+                "findings": {row["label"]: row for row in findings}}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_open");
+  await respond("/api/runs/run_open", D.detail);
+  const item = one(attrIs("data-rework-item", "task:t2"));
+  const box = one(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-open") !== null; }, item);
+  assert.equal(box.getAttribute("data-rework-open"), "4");
+  const shown = all(tagIs("li"), box);
+  function identity(row) { return row.review_dispatch_id + "#" + row.finding_index; }
+  assert.deepEqual(shown.map(function (n) { return n.getAttribute("data-finding"); }),
+    ["high", "mid", "tie", "low"].map(function (label) { return identity(D.findings[label]); }), "by open streak, then as raised");
+  const high = shown[0], row = D.findings.high;
+  one(function (n) { return n.className === "mono" && n.textContent === "high"; }, high);
+  assert.equal(high.getAttribute("data-open-streak"), "4");
+  const text = visibleText(high);
+  assert.ok(text.includes("The gate refuses a push") && !text.includes("MESSAGE-END-MARKER"), "an excerpt: " + text);
+  assert.equal(all(tagIs("pre"), item).length + all(tagIs("details"), box).length, 0, "the page never unfolds the full text");
+  // Every excerpt with its source: the review original and the dispatch that raised it, the one that judged it last.
+  one(function (n) { return n.className === "mono" && n.textContent === row.artifact; }, high);
+  one(function (n) { return n.title === row.review_dispatch_id; }, high);
+  one(function (n) { return n.title === row.latest.review_dispatch_id; }, high);
+  assert.ok(text.includes("evidence one") && text.includes("evidence two") && text.includes(row.basis.kind) && text.includes(row.basis.ref), text);
+  for (const value of [row.raised_attempt, row.open_streak, row.open_streak_since_attempt, row.reopened, row.latest.attempt]) {
+    assert.ok(text.includes(String(value)), value + " in " + text);
+  }
+  // Attempt 5 is still in review per the ledger: where it counts among a finding's unjudged candidates, that is noted.
+  assert.deepEqual(shown.map(function (n) { return n.getAttribute("data-unobserved-pending"); }), [null, "5", null, "5"]);
+  const inStage = all(attrIs("data-pending", "true"), item);
+  assert.equal(inStage.length, 1);
+  assert.equal(inStage[0].getAttribute("data-unobserved"), "2");
+  assert.ok(!visibleText(item).includes("fixed"), "a resolved finding is not listed");
+''')
+
+    def test_the_latest_evidence_names_the_original_of_the_review_that_judged_it(self):
+        # Raised by the first attempt's review and judged open last by the third's: two originals, each beside its excerpt.
+        row = finding_row("gate", 1, streak=2, since=2, latest=latest(3, ["LATEST-EVIDENCE"]),
+                          judgments=[{"attempt": n, "written": "open", "counted": True} for n in (2, 3)])
+        rows = [attempt_row(n) for n in (1, 2, 3)]
+        data = {"detail": detail("run_sources", "Ship it", summary={"rework": rework_view({"t2": task_record(rows, [row])})}),
+                "row": row, "judged": f"dispatches/{row['latest']['review_dispatch_id']}/returned-result.json"}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_sources");
+  await respond("/api/runs/run_sources", D.detail);
+  const item = one(attrIs("data-finding", D.row.review_dispatch_id + "#" + D.row.finding_index));
+  // The line holding a source path, which also names the review dispatch that wrote that original.
+  function source(path, dispatch) {
+    const holder = one(function (n) { return n.className === "mono" && n.textContent === path; }, item).parentNode;
+    one(function (n) { return n.title === dispatch; }, holder);
+    return holder;
+  }
+  const raised = source(D.row.artifact, D.row.review_dispatch_id);
+  const judged = source(D.judged, D.row.latest.review_dispatch_id);
+  assert.notEqual(raised, judged);
+  assert.ok(!D.judged.includes(D.row.review_dispatch_id) && !D.row.artifact.includes(D.row.latest.review_dispatch_id));
+  assert.ok(visibleText(judged).includes("LATEST-EVIDENCE") && !visibleText(raised).includes("LATEST-EVIDENCE"), visibleText(judged));
+''')
+
+    def test_attempt_table_shows_the_latest_ten_rows_and_the_rest_on_demand(self):
+        rows = [attempt_row(n, sized=size(n), decided=decision(n) if n > 1 else None, exempt=n == 2) for n in range(1, 14)]
+        data = {"detail": detail("run_many", "Ship it", summary={"rework": rework_view({
+            "t2": task_record(rows, used=12, limit=30)})}), "rows": rows}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_many");
+  await respond("/api/runs/run_many", D.detail);
+  const item = one(attrIs("data-rework-item", "task:t2"));
+  assert.deepEqual(visibleText(one(tagIs("h3"), item)).match(/\d+/g), ["2", "12", "30", "18"], "task, used, limit, remaining");
+  function attempts(key) {
+    return all(tagIs("tr"), one(attrIs("data-scroll-key", "table:" + key), item)).slice(1).map(function (row) {
+      return row.childNodes[0].textContent; });
+  }
+  assert.deepEqual(attempts("rework-task:t2"), ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13"]);
+  const earlier = one(attrIs("data-ui-key", "rework-task:t2:earlier"), item);
+  assert.equal(earlier.tagName, "details");
+  assert.ok(!earlier.open);
+  assert.deepEqual(attempts("rework-task:t2:earlier"), ["1", "2（豁免）", "3"]);
+  assert.ok(!visibleText(item).includes("2（豁免）"), "the earlier rows are behind the disclosure");
+  toggle(earlier, true);
+  assert.ok(visibleText(item).includes("2（豁免）"));
+  // The commander's decision: its action, an excerpt of its reason and the decide dispatch.
+  const last = D.rows[12].decision;
+  const row = all(tagIs("tr"), one(attrIs("data-scroll-key", "table:rework-task:t2"), item)).at(-1);
+  one(function (n) { return n.title === last.dispatch_id; }, row);
+  assert.ok(visibleText(row).includes(last.reason) && visibleText(row).includes(last.action), visibleText(row));
+''')
+
+    def test_an_unavailable_item_is_shown_alone_and_the_others_as_usual(self):
+        reason = "关联字段 attempt 的类型无效"
+        tasks = {"t1": {"unavailable": "accepted 任务的记录损坏"}, "t2": {"unavailable": reason}, **rejected_task("t3")}
+        data = {"detail": detail("run_damaged", "Ship it", summary={"rework": rework_view(tasks, {"unavailable": "整体历史损坏"})}),
+                "tasks": tasks}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_damaged");
+  await respond("/api/runs/run_damaged", D.detail);
+  const rework = one(attrIs("data-rework", "true"));
+  const items = all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-item") !== null; }, rework);
+  assert.deepEqual(items.map(function (n) { return [n.getAttribute("data-rework-item"), n.getAttribute("data-unavailable")]; }),
+    [["task:t2", "true"], ["task:t3", null], ["final", "true"]], "the accepted t1 is left out");
+  assert.ok(visibleText(items[0]).includes(D.tasks.t2.unavailable));
+  assert.equal(all(tagIs("table"), items[0]).length, 0);
+  one(attrIs("data-scroll-key", "table:rework-task:t3"), items[1]);
+  fire(one(attrIs("data-tab", "meta")), "click");
+  const meta = one(attrIs("data-panel", "meta"));
+  assert.equal(all(tagIs("tr"), one(attrIs("data-scroll-key", "table:review-batches"), meta)).length - 1,
+    D.tasks.t3.attempts.reduce(function (sum, row) { return sum + row.reviews.length; }, 0));
+  for (const task of ["t1", "t2"]) { assert.ok(visibleText(meta).includes(D.tasks[task].unavailable), task); }
 ''')
 
     def test_stale_detail_and_index_responses_never_render_on_newer_views(self):
@@ -1787,6 +2065,134 @@ class DashboardPresentationTests(unittest.TestCase):
   await respond("/api/runs/run_one/files/" + D.source, D.file);
   breaksInside(one(function (n) { return n.tagName === "h2" && n.textContent.indexOf(D.source) >= 0; }));
 ''')
+
+
+
+class RecordedRunTests(RepoCase):
+    """The page over the detail observe.run_detail() serves for offline runs; the hand-written records above carry the
+    fields of these real ones."""
+    run_browser = DashboardPresentationTests.run_browser
+
+    def test_a_task_stopped_at_its_attempt_limit_shows_its_record_and_its_batches(self):
+        self.config.data["runtime"]["max_attempts"] = 3
+
+        def script(backend, kwargs, packet, result):
+            number = len(batches.calls(backend, kind="review"))
+            if kwargs["role"] == "worker":
+                batches.touch(kwargs, backend)
+            elif kwargs["kind"] == "review" and number == 1:
+                set_review(result, [finding(id="a"), finding("advisory", id="n")])
+            elif kwargs["kind"] == "review":
+                result["finding_dispositions"][finding_key(packet, "a")] = {"status": "open", "evidence": [f"review {number}: still fails"]}
+                if number == 2:
+                    set_review(result, [finding(id="b")])
+        engine = self.engine(ScriptedBackend(script))
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", batches.plan())
+        served = observe.run_detail(self.repo / ".harness", engine.run["id"])
+        self.assertEqual((served["summary"]["stop"]["kind"], served["summary"]["stop"]["reason"]), ("budget", "task_attempts"))
+        record = served["summary"]["rework"]["tasks"]["greet"]
+        rows, (a, b) = record["attempts"], record["findings"]
+        self.assertEqual(([row["outcome"] for row in rows], a["status"], a["open_streak"], b["status"]),
+                         (["rejected"] * 3, "open", 2, "resolved"))
+        for written, real in ((task_record([]), record), (attempt_row(1), rows[0]), (batch(1), rows[0]["reviews"][0]),
+                              (size(1), rows[0]["size"]), (change(1, 1), rows[1]["change"]), (decision(2), rows[1]["decision"]),
+                              (finding_row("a"), a), (latest(2), a["latest"])):
+            self.assertEqual(set(written), set(real))
+        # a was raised by the first review and judged last by the third: the page names that original by its dispatch.
+        judged = Path("dispatches", a["latest"]["review_dispatch_id"], "returned-result.json")
+        self.assertNotEqual(a["latest"]["review_dispatch_id"], a["review_dispatch_id"])
+        self.assertEqual(a["artifact"], str(engine.directory / "dispatches" / a["review_dispatch_id"] / "returned-result.json"))
+        self.assertTrue((engine.directory / judged).is_file())
+        self.run_browser({"detail": served, "record": record, "judged": judged.as_posix()}, r"""
+  navigate("#/runs/" + D.detail.id);
+  await respond("/api/runs/" + D.detail.id, D.detail);
+  const item = one(attrIs("data-rework-item", "task:greet"));
+  const budget = D.record.work_attempts, rows = D.record.attempts, a = D.record.findings[0];
+  assert.deepEqual(visibleText(one(tagIs("h3"), item)).match(/\d+/g), [budget.used, budget.limit, budget.remaining].map(String));
+  const head = one(attrIs("data-size-first", String(rows[0].attempt)), item);
+  assert.equal(head.getAttribute("data-size-latest"), String(rows[2].attempt));
+  const open = all(tagIs("li"), one(attrIs("data-rework-open", "1"), item));
+  assert.deepEqual(open.map(function (n) { return n.getAttribute("data-finding"); }), [a.review_dispatch_id + "#" + a.finding_index]);
+  assert.equal(open[0].getAttribute("data-open-streak"), String(a.open_streak));
+  for (const value of [a.label, a.artifact, D.judged]) { one(function (n) { return n.className === "mono" && n.textContent === value; }, open[0]); }
+  for (const value of [a.review_dispatch_id, a.latest.review_dispatch_id]) { one(function (n) { return n.title === value; }, open[0]); }
+  const table = all(tagIs("tr"), one(attrIs("data-scroll-key", "table:rework-task:greet"), item)).slice(1);
+  assert.deepEqual(table.map(function (row) { return row.childNodes[0].textContent; }), rows.map(function (row) { return String(row.attempt); }));
+  assert.deepEqual(table.map(function (row) {
+    return one(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-outcome") !== null; }, row)
+      .getAttribute("data-outcome"); }), rows.map(function (row) { return row.outcome; }));
+  rows.slice(1).forEach(function (row, index) { one(function (n) { return n.title === row.decision.dispatch_id; }, table[index + 1]); });
+  fire(one(attrIs("data-tab", "meta")), "click");
+  const batches = all(tagIs("tr"), one(attrIs("data-scroll-key", "table:review-batches"))).slice(1);
+  assert.deepEqual(batches.map(function (row) { return row.childNodes[5].textContent; }),
+    rows.map(function (row) { return row.reviews[0].review_dispatch_id; }));
+  // The blocking findings each batch raised: a, then b, then none (the advisory one is no blocking finding).
+  assert.deepEqual(batches.map(function (row) { return row.childNodes[7].textContent; }), ["1", "1", "0"]);
+""")
+
+    def test_a_rejected_whole_run_shows_its_record_and_no_accepted_task(self):
+        _, saved = rework_cases.stopped_run(self)
+        served = observe.run_detail(self.repo / ".harness", saved["id"])
+        final = served["summary"]["rework"]["final"]
+        for written, real in ((final_record([]), final), (final_row(1), final["attempts"][0]),
+                              (batch(1), final["attempts"][0]["reviews"][0]), (finding_row("g"), final["findings"][0])):
+            self.assertEqual(set(written), set(real))
+        self.run_browser({"detail": served, "final": final}, r"""
+  navigate("#/runs/" + D.detail.id);
+  await respond("/api/runs/" + D.detail.id, D.detail);
+  const rework = one(attrIs("data-rework", "true"));
+  assert.deepEqual(all(function (n) { return typeof n.getAttribute === "function" && n.getAttribute("data-rework-item") !== null; },
+    rework).map(function (n) { return n.getAttribute("data-rework-item"); }), ["final"], "greet and polish are accepted");
+  one(attrIs("data-outcome", D.final.attempts[0].outcome), rework);
+  const g = D.final.findings[0];
+  one(attrIs("data-finding", g.review_dispatch_id + "#" + g.finding_index), rework);
+  one(function (n) { return n.className === "mono" && n.textContent === D.final.attempts[0].head; }, rework);
+""")
+
+    def test_a_whole_run_approval_the_owner_rejected_shows_the_choice_in_its_row(self):
+        reason = "The whole-run veto stands."
+        engine, saved, source = rework_cases.owner_rejected_whole_run(self, reason)
+        served = observe.run_detail(self.repo / ".harness", saved["id"])
+        final = served["summary"]["rework"]["final"]
+        chosen = final["attempts"][0]["operator_choice"]
+        self.assertEqual((final["attempts"][0]["outcome"], chosen["choice"], chosen["reason"]), ("rejected", "reject", reason))
+        self.assertEqual(set(owner_choice("reject", 1, conflict_id=source["request_id"], reason=reason)), set(chosen))
+        self.run_browser({"detail": served, "chosen": chosen}, r"""
+  navigate("#/runs/" + D.detail.id);
+  await respond("/api/runs/" + D.detail.id, D.detail);
+  const row = one(attrIs("data-outcome", "rejected"), one(attrIs("data-rework-item", "final"))).parentNode;
+  const note = one(attrIs("data-operator-choice", "reject"), row);
+  one(function (n) { return n.className === "mono" && n.textContent === D.chosen.artifact; }, note);
+  assert.ok(visibleText(note).includes(D.chosen.reason), visibleText(note));
+""")
+
+    def test_a_task_approval_the_owner_rejected_or_accepted_shows_the_choice_in_its_row(self):
+        """The ledger saved with a task's rejection: the row gives the owner's reason, as a whole-run one does. The one
+        saved when a candidate change voided an approval the owner accepted: the row is invalidated and notes the
+        acceptance."""
+        reason = "The task veto stands."
+        fixtures = ((lambda: rework_cases.owner_rejected_task(self, reason), "rejected_by_operator", "reject", reason),
+                    (lambda: rework_cases.accepted_then_changed(self), "invalidated", "accept", None))
+        for index, (fixture, outcome, choice, written) in enumerate(fixtures):
+            with self.subTest(choice=choice):
+                if index:
+                    self.setUp()
+                engine, _, ledger, _ = fixture()
+                write_json(engine.directory / "state.json", ledger)
+                served = observe.run_detail(self.repo / ".harness", ledger["id"])
+                [row] = served["summary"]["rework"]["tasks"]["greet"]["attempts"]
+                chosen = row["operator_choice"]
+                self.assertEqual((row["outcome"], chosen["choice"], chosen.get("reason")), (outcome, choice, written))
+                self.run_browser({"detail": served, "row": row}, r"""
+  navigate("#/runs/" + D.detail.id);
+  await respond("/api/runs/" + D.detail.id, D.detail);
+  const chosen = D.row.operator_choice;
+  const row = one(attrIs("data-outcome", D.row.outcome), one(attrIs("data-rework-item", "task:greet"))).parentNode;
+  const note = one(attrIs("data-operator-choice", chosen.choice), row);
+  one(function (n) { return n.className === "mono" && n.textContent === chosen.artifact; }, note);
+  if (chosen.reason) { assert.ok(visibleText(note).includes(chosen.reason), visibleText(note)); }
+""")
 
 
 if __name__ == "__main__":

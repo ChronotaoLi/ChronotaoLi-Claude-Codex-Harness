@@ -13,7 +13,7 @@ from harness.runtime import Runtime
 from harness.util import HarnessError, read_json, write_json
 from test_final_attempt_switch import before_judgment
 from test_harness import RepoCase, crash_after_save, refused_by_cli
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 from test_stop_exits import final_failure_scenario, plan
 
 
@@ -110,7 +110,7 @@ class FinalRecordShapeTests(RepoCase):
         """The whole-run review rejects and the commander's decide fails at the provider: no answer, no preflight."""
         def reject(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         seen = {"final": False}
 
         def provider_down(backend, kwargs, packet):
@@ -148,7 +148,6 @@ class FinalRecordShapeTests(RepoCase):
             ("a finding whose evidence is a text", ".review.findings[0].evidence",
              lambda record: record["review"]["findings"][0].update(evidence="see the test")),
             ("a summary that is a number", ".review.summary", review_with(summary=7)),
-            ("an unknown verdict", ".review.verdict", review_with(verdict="maybe")),
             ("a projection's digest key", ".review", review_with(review_content_sha256="0" * 64)),
             ("dispositions as a list", ".review.finding_dispositions", review_with(finding_dispositions=[])),
             ("a review that is a list", ".review", put(review=[])),
@@ -165,20 +164,20 @@ class FinalRecordShapeTests(RepoCase):
         self.each_damage(backend, engine, 0, damages)
 
     def test_every_writer_leaves_a_record_that_loads(self):
-        """The conclusion's invalid rejection (no reason), a leave's readable invalid review, an approval whose
+        """The conclusion's rejection (no reason), a leave's readable invalid review, an approval whose
         memory approvals judge_review skips: each is saved, and the ledger loads."""
-        with self.subTest("invalid rejection at the conclusion"):
-            def invalid_veto(backend, kwargs, packet, result):
+        with self.subTest("rejection at the conclusion"):
+            def veto(backend, kwargs, packet, result):
                 if kwargs["kind"] == "final_review":
-                    result.update(verdict="request_changes", findings=[finding()], summary="x" * 4001)
-            backend = ScriptedBackend(invalid_veto)
+                    set_review(result, [finding()])
+            backend = ScriptedBackend(veto)
             engine = self.engine(backend)
-            crash, fired = crash_after_save(engine, lambda run: [r["status"] for r in run["final_history"]] == ["invalid_rejected"])
+            crash, fired = crash_after_save(engine, lambda run: [r["status"] for r in run["final_history"]] == ["rejected"])
             with crash, self.assertRaises(KeyboardInterrupt):
                 engine.start("Implement greet", plan())
             self.assertTrue(fired["fired"])
             record = read_json(engine.directory / "state.json")["final_history"][0]
-            self.assertTrue(record["validation_error"])
+            self.assertNotIn("validation_error", record)
             self.assertNotIn("reason", record)
             Runtime(self.config, self.repo, backend=backend).load_run(engine.run["id"])
         with self.subTest("a leave keeps a readable invalid review"):
@@ -195,7 +194,7 @@ class FinalRecordShapeTests(RepoCase):
             result = self.engine(backend).resume(engine.run["id"])
             self.assertEqual([r["status"] for r in result["final_history"]], ["invalidated", "approved"])
             left = result["final_history"][0]
-            self.assertEqual((left["review"]["verdict"], bool(left["validation_error"])), ("approve", True))
+            self.assertEqual((len(left["review"]["summary"]), bool(left["validation_error"])), (4001, True))
             Runtime(self.config, self.repo, backend=backend).load_run(engine.run["id"])
         with self.subTest("memory approvals judge_review skips"):
             self.setUp()

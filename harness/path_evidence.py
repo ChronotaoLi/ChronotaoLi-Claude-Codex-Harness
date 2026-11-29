@@ -45,9 +45,10 @@ def _write_index(directory, paths):
 
 @stops.reads_evidence
 def validate_indexes(directory, references):
-    """Verify durable references without recreating missing or damaged evidence."""
+    """Verify durable references without recreating missing or damaged evidence: each digest's complete list."""
     if not isinstance(references, list):
         raise HarnessError("invalid path evidence references")
+    lists = {}
     for ref in references:
         if not isinstance(ref, dict) or set(ref) != {"artifact", "artifact_digest", "count"}:
             raise HarnessError("invalid path evidence reference")
@@ -75,6 +76,8 @@ def validate_indexes(directory, references):
                 or any(not isinstance(p, str) for p in value["paths"])
                 or len(value["paths"]) != ref["count"]):
             raise HarnessError(f"path evidence index content disagrees with reference: {ascii(str(artifact))}")
+        lists[digest] = value["paths"]
+    return lists
 
 
 @stops.reads_evidence

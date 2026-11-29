@@ -7,11 +7,11 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 
-from . import interrupts, stops
+from . import interrupts, stops, task_constraints
 from .adapters import provider_usage, UndecodableOutput, _CompletedResultReadError
 from .context import compose
 from .continuation import validate_continuation_rejection
-from .receipts import ERROR_EXCERPT_CHARS, InvalidOutput, InvalidReviewRejection, judged_decide, RetainedProposal
+from .receipts import ERROR_EXCERPT_CHARS, InvalidOutput, judged_decide, RetainedProposal
 from .input_projection import validate_dispatch_indexes as validate_input_dispatch_indexes
 from .path_evidence import validate_dispatch_indexes, validate_indexes
 from .planning import attempt_limit_error
@@ -21,12 +21,20 @@ from .services import RuntimeService
 from .shared import validate_mcp
 from .state_files import StateFiles
 from .util import EvidenceError, HarnessError, group_alive, run_process, write_json
+from .worker_receipts import publish_input
 
 MODEL_ROLES = ("commander", "worker", "reviewer")
-JUDGED = ("invalid", "invalid_rejected", "invalid_asked", "invalid_blocked")
+JUDGED = ("invalid", "invalid_asked", "invalid_blocked")
 
 
 PERSISTENCE_STEPS = ("persist_outcome", "on_outcome", "persist_callback_failure", "persist_cancellation")
+
+
+class DispatchPaused(BaseException):
+    """The scheduler's pause: ``resume --no-dispatch`` reached a fresh model call, or ``--step`` accepted a task.
+
+    Not an error, so no dispatch error handler takes it.
+    """
 
 
 def process_stop(failure, dispatch_id, task_id=None):
@@ -177,12 +185,23 @@ class Dispatcher(RuntimeService):
         return redo_judgment(dispatches, key, digest)
 
     def dispatch(self, role, kind, task_id, schema, packet, task=None):
+        """Replay a returned original, else make the call (and its one redo).
+
+        A returned review is judged by what its dispatch received: its packet is projected
+        and its contract (``schema``, a function computing it) computed only for a new call,
+        while the review histories the packet carries are authenticated before its original
+        is settled, as a projection would.
+        """
         validate_dispatch_indexes(self.context.directory, self.context.run["dispatches"])
         validate_input_dispatch_indexes(self.context.directory, self.context.run["dispatches"])
         key = f"{role}:{kind}:{task_id}"
         if role == "worker" and key in self.context.run["worker_receipts"]:
             return self.services.worker_receipts.finish(key, task)
-        packet = self.services.packets.runtime_packet(packet, role=role, kind=kind, task_id=task_id)
+        if role != "reviewer":
+            packet = self.services.packets.runtime_packet(packet, role=role, kind=kind, task_id=task_id)
+        elif key in self.context.run["review_receipts"]:
+            self.services.packets.verified_histories(packet, role=role, kind=kind, task_id=task_id)
+        projected = role != "reviewer"
         while True:
             self.context.ensure_exited()
             receipts = self.context.run[{"commander": "commander_receipts", "worker": "worker_receipts"}.get(role, "review_receipts")]
@@ -195,10 +214,13 @@ class Dispatcher(RuntimeService):
                 if role == "worker" and key in receipts:
                     result = self.services.worker_receipts.finish(key, task)
                 elif role == "reviewer" and key in self.context.run["review_receipts"]:
-                    result = self.services.receipts.finish_review_receipt(key, schema)
+                    result = self.services.receipts.finish_review_receipt(key)
                 elif role == "commander" and key in receipts:
                     result = self.services.receipts.finish_commander_receipt(key)
                 else:
+                    if not projected:
+                        packet = self.services.packets.runtime_packet(packet, role=role, kind=kind, task_id=task_id)
+                        schema, projected = schema(), True
                     previous, retry_of = (None, None) if role == "worker" else self.redo_basis(key)
                     result = self.dispatch_once(role, kind, task_id, schema, packet, task,
                                                 retry_of=retry_of, previous_invalid=previous)
@@ -221,7 +243,7 @@ class Dispatcher(RuntimeService):
                     raise
                 if invalid.entry.get("retry_of"):
                     raise self.stop_invalid(role, invalid) from invalid
-            except (InvalidReviewRejection, RetainedProposal):
+            except RetainedProposal:
                 raise
             except _CompletedResultReadError:
                 # A failed local read supplies no verdict on the call's output.
@@ -294,6 +316,9 @@ class Dispatcher(RuntimeService):
                                stop=stops.make("workspace_mismatch", "candidate_changed", source=source))
 
     def dispatch_once(self, role, kind, task_id, schema, packet, task=None, *, retry_of=None, previous_invalid=None):
+        if self.context.no_dispatch_requested:
+            # Before any entry, quota probe, budget or worker preparation: those gates report on a later resume.
+            raise DispatchPaused()
         self.context.ensure_exited()
         # Before this process's first call to the provider; nothing of this dispatch is in the ledger yet.
         self.services.quota.before_use(self.context.config.role(role, self.context.commander)["cli"], role)
@@ -434,6 +459,10 @@ class Dispatcher(RuntimeService):
                 # The one check of the saved directive: after every local
                 # preparation step, before the directive or any budget is consumed.
                 self.services.planning.check_directive(task_id, before)
+            elif role == "worker" and task_constraints.decision_owed(self.context.run, task_id):
+                # The scheduler's rule, read again where the worker would be counted.
+                raise HarnessError("任务约束已作废该任务的指挥指令，派发 worker 之前须先有新的指挥决定；保留现场",
+                                   stop=stops.make("runtime_failure", "invariant"))
             self.services.budgets.validate_attempt_accounting()
             limit = self.context.config.data["runtime"]["max_agent_dispatches"]
             if self.context.run["agent_dispatches"] >= limit:
@@ -450,8 +479,9 @@ class Dispatcher(RuntimeService):
             receipts = run["review_receipts" if role == "reviewer" else f"{role}_receipts"]
             if role == "worker":
                 attempt = run["attempts"].get(task_id, 0) + 1
-                if self.services.budgets.task_budget_used(task_id) >= self.context.config.data["runtime"]["max_attempts"]:
-                    raise attempt_limit_error(task_id, self.context.config.data["runtime"]["max_attempts"])
+                used, attempt_limit = self.services.budgets.task_budget_used(task_id), self.context.config.data["runtime"]["max_attempts"]
+                if used >= attempt_limit:
+                    raise attempt_limit_error(task_id, attempt_limit, used)
                 # Publish and verify the immutable packet and contract before any
                 # budget, receipt or invoked mutation; a failed write charges nothing.
                 inputs = self.services.worker_receipts.publish_inputs(entry, contract, required["packet"])
@@ -469,15 +499,23 @@ class Dispatcher(RuntimeService):
                 if role == "commander":
                     request = {"schema": deepcopy(schema), "packet": deepcopy(packet)}
                     receipt.update(request=request, request_digest=snapshot_digest(request), request_id=dispatch_id)
+                else:
+                    # Every judgment of this review reads the request it receives, published before any accounting.
+                    receipt["review_request"] = publish_input(self.context, dispatch_id, "request.json",
+                                                              {"schema": contract, "input": required}, "review request")
             invoked_at = time.time()
             interrupts.deliver()
             with self.context.publish():
                 entry["snapshot_digest"] = digest
                 if role == "worker":
                     run["attempts"][task_id] = attempt
-                    # Retrying local preparation keeps the saved selection.
-                    run.pop("pending_directive", None)
+                    # Retrying local preparation keeps the saved selection; the dispatch keeps the decide it came from.
+                    directive = run.pop("pending_directive", None) or {}
+                    if "source" in directive:
+                        entry["directive_source"] = directive["source"]
                     entry["worker_receipt"] = receipt_copy
+                elif role == "reviewer":
+                    entry["review_request"] = deepcopy(receipt["review_request"])
                 run["agent_dispatches"] += 1
                 receipts[receipt_key] = receipt
                 if retry_of is not None:
@@ -533,9 +571,10 @@ class Dispatcher(RuntimeService):
                 key = f"{role}:{kind}:{task_id}"
                 self.context.run["review_receipts"][key] = {
                     "artifact": str(artifact), "artifact_digest": hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                    "dispatch_id": dispatch_id, "snapshot_digest": entry["snapshot_digest"]}
+                    "dispatch_id": dispatch_id, "snapshot_digest": entry["snapshot_digest"],
+                    "review_request": deepcopy(entry["review_request"])}
                 self.context.save()
-                return self.services.receipts.finish_review_receipt(key, schema)
+                return self.services.receipts.finish_review_receipt(key)
             if role == "commander":
                 return self.services.receipts.finish_commander_receipt(f"{role}:{kind}:{task_id}")
         except BaseException as error:
@@ -545,7 +584,7 @@ class Dispatcher(RuntimeService):
                     # keeps the original error in the refusal's context.
                     self.context.save()
                 raise
-            if isinstance(error, (InvalidReviewRejection, InvalidOutput, RetainedProposal)):
+            if isinstance(error, (InvalidOutput, RetainedProposal)):
                 # Already judged: the entry carries its verdict, never "failed".
                 raise
             startup_interrupted = (isinstance(error, (KeyboardInterrupt, SystemExit))

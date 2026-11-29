@@ -93,6 +93,7 @@ _command_list = _bounded(_command_list_shape)
 _command_map = _bounded(_command_map_shape)
 _strings_map = _bounded(_map_shape)
 _quota_windows = _bounded(lambda v: type(v) is list and all(_quota_window(x) for x in v), 4096, items=16)
+_ids = _bounded(lambda v: type(v) is list and all(_id(x) for x in v), items=32)
 
 
 SOURCE_TYPES = {"task_id": _id, "dispatch_id": _id, "request_id": _id, "continuation_id": _id,
@@ -139,24 +140,26 @@ _row("scope_extension", "supplied_plan", 3, "供给的首版计划越出启动�
 for _r, _t, _extra in (("commands_required", "续作需要授权精确命令", {"missing_commands": _command_list}),
                        ("timeout_required", "续作需要更长的单次时限",
                         {"config_key": _key, "minimum_timeout_seconds": _int, "agent_timeout_seconds": _int})):
-    _row("continuation", _r, 3, _t, ("resume {run}", "resume {run} --reject-request FILE"),
+    _row("continuation", _r, 3, _t, ("resume {run}", "resume {run} --reject-request FILE", "constrain {run} FILE"),
          ("continuation_id", "task_id", "dispatch_id"), **_extra)
 _row("missing_commands", "selected_task", 3, "选中任务所需命令尚未授权", ("resume {run}",), ("task_id",),
      config_key=_key, missing=_command_map)
 _row("missing_commands", "all_ready_tasks", 3, "全部就绪任务所需命令尚未授权", ("resume {run}",), (),
      config_key=_key, missing=_command_map)
-_row("environment", "worker_blocked", 3, "worker 报告环境受阻", ("resume {run}", "resume {run} --environment-update FILE"),
+_row("environment", "worker_blocked", 3, "worker 报告环境受阻",
+     ("resume {run}", "resume {run} --environment-update FILE", "constrain {run} FILE"),
      ("task_id", "dispatch_id", "artifact", "artifact_digest"), invalid_output=_bool)
 _row("environment", "checks_failed", 3, "环境前置检查未通过", ("resume {run}",), ("task_id", "artifact"))
-_row("budget", "task_attempts", 3, "任务工作尝试达到上限", ("resume {run}", "abandon {run}"), ("task_id",),
-     config_key=_key, limit=_int)
+_row("budget", "task_attempts", 3, "任务工作尝试达到上限",
+     ("status {run}", "resume {run}", "constrain {run} FILE", "abandon {run}"), ("task_id",),
+     config_key=_key, limit=_int, used=_int)
 _row("budget", "agent_dispatches", 3, "模型派发次数达到上限", ("resume {run}", "abandon {run}"), (),
      config_key=_key, used=_int, limit=_int, minimum_remaining_calls=_int)
 _row("budget", "context_capacity", 3, "必要上下文超过预算", ("resume {run}", "abandon {run}"), ("artifact",),
      config_key=_key, required_chars=_int, budget_chars=_int, scope=_enum("dispatch", "final_review"))
 _row("budget", "proposal_capacity", 3, "已判定合格的提案在当前条件下超过整体审阅容量（提案保留）",
      ("resume {run}", "resume {run} --reject-request FILE"), _PROPOSAL_SOURCE,
-     config_key=_key, required_chars=_int, budget_chars=_int)
+     config_key=_key, required_chars=_int, budget_chars=_int, registered_plan_chars=_int)
 _row("budget", "agent_timeout", 3, "调用超过单次时限", ("resume {run}",),
      ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE, config_key=_key, limit_seconds=_int,
      **_CALL_FACTS)
@@ -207,6 +210,13 @@ _row("provider_failure", "authentication", 3, "账号认证或权限失败", ("d
      role=ROLE, provider=_enum("claude", "codex"), http_status=_int, **_CALL_FACTS)
 _row("invalid_output", "redo_exhausted", 3, "输出连续两次无效", ("resume {run}", "abandon {run}"),
      ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE)
+# The release gate (review_conflicts): request_id is the conflict identity, dispatch_id the approval, the artifact
+# the report that lists every veto in full; vetoes only names their dispatches and may be shortened.
+_row("review_conflict", "unresolved_veto", 3, "合格批准与候选上未解除的否决并存，等待所有者选择",
+     ("status {run}", "resume {run} --accept-review {request_id}", "resume {run} --reject-request FILE", "abandon {run}"),
+     ("request_id", "task_id", "dispatch_id", "artifact", "artifact_digest"),
+     scope=_enum("task", "final"), outcome=_enum("commit_task", "complete_run"),
+     vetoes=_ids)
 _row("workspace_mismatch", "head_changed", 1, "工作树 HEAD 与检查点不同",
      ("resume {run}", "abandon {run}", ("resume {run} --operator-decision FILE", "question_registered")),
      ("task_id", "request_id"), expected_head=_id, accept_commit=_id, question_registered=_bool)
@@ -237,9 +247,10 @@ _row("unclassified", "untyped_harness_error", 1, "未分类的停止；不推测
 _row("unclassified", "unexpected_exception", 1, "未预期的异常；不推测恢复动作", (), (), error_type=_id)
 # Abandon is listed only when the stop knows every started process's exit was confirmed;
 # an interrupt reported without a ledger (or with an unconfirmed exit) lists resume only,
-# which reports the exact dispatch IDs to confirm.
-_row("interrupted", "signal", 130, "运行被中断", ("resume {run}", ("abandon {run}", "exits_confirmed")),
-     exits_confirmed=_bool)
+# which reports the exact dispatch IDs to confirm. An interrupt usually leaves a receipt, so the
+# settle-only resume is listed whatever the stage.
+_row("interrupted", "signal", 130, "运行被中断",
+     ("resume {run}", "resume {run} --no-dispatch", ("abandon {run}", "exits_confirmed")), exits_confirmed=_bool)
 for _r, _t in (("cli_arguments", "命令参数无效"), ("input_schema", "输入文件不合格"), ("conflicting_retry", "重试与已写的不可变文件冲突")):
     _row("invalid_input", _r, 2, _t, (), (), option=_key)
 _row("invalid_input", "incompatible_options", 2, "选项不能同用", (), (), options=_strings)
@@ -250,7 +261,9 @@ _row("invalid_input", "plan_unpublished", 2, "首版计划尚未发布，不能�
      option=_key, status=_key)
 _row("invalid_input", "stale_request", 2, "输入针对的请求或来源已失效", ("status {run}",),
      ("request_id", "continuation_id", "dispatch_id"), option=_key)
-_row("invalid_input", "run_state", 2, "该命令或选项不适用于 run 的当前状态", ("status {run}",), (), status=_key)
+# ``stage``: where a constrain was refused (terminal, unsettled, unknown_task, task_accepted, pending_acceptance).
+_row("invalid_input", "run_state", 2, "该命令或选项不适用于 run 的当前状态", ("status {run}",), ("task_id",),
+     status=_key, stage=_key)
 # ``file`` only where one file's own check refused; the merged validation cannot tell which file it came from.
 _row("invalid_input", "config_file", 2, "配置文件不合格", (), ("artifact",),
      file=_enum("operator", "project"), config_key=_key)

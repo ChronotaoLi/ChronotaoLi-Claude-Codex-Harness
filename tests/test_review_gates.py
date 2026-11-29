@@ -10,16 +10,18 @@ from unittest.mock import patch
 
 import harness.finalization as finalization
 import harness.packets as packets
+import harness.review_progress as review_progress
 from harness import git
+from harness.contracts import Judgment, envelope, review_approved, review_schema
 from harness.state_files import StateFiles
 from harness.finalization import FinalAcceptance
 from harness.receipts import ResultReceipts
-from harness.review_progress import repair_findings, required_findings
+from harness.review_progress import frozen_judgment, repair_findings, required_findings
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import EvidenceError, HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, crash_after_save
 import test_review_finding_identity  # by module: a TestCase imported by name is collected again here
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, frozen_review_input, review_output, revised, set_review, trigger_kind
 
 
 def plan():
@@ -54,19 +56,26 @@ def final_history_fixture(tmp):
     """A whole-run history whose review originals are real files (review_progress only reads these)."""
     run = {"id": "run_final", "dispatches": [], "final_history": []}
 
-    def original(ident, review, snapshot):
+    def original(ident, review, snapshot, required):
         path = Path(tmp).resolve() / "runs/run_final/dispatches" / ident / "returned-result.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(dict(task_id="final", dispatch_id=ident, **review)))
+        # The request the dispatch froze: the contract and mapping every later judgment of the original reads.
+        request = path.parent / "request.json"
+        write_json(request, {"schema": envelope(review_schema(required), "final", ident),
+                             "input": frozen_review_input("final", required)})
         run["dispatches"].append(dict(id=ident, role="reviewer", kind="final_review", task_id="final",
-                                      snapshot_digest=snapshot))
+                                      snapshot_digest=snapshot, review_request={
+                                          "artifact": str(request),
+                                          "artifact_digest": hashlib.sha256(request.read_bytes()).hexdigest()}))
         return dict(dispatch_id=ident, artifact=str(path),
                     artifact_digest=hashlib.sha256(path.read_bytes()).hexdigest(), snapshot_digest=snapshot)
 
     def attempt(ident, review, snapshot, status, required=()):
         run["final_history"].append(dict(attempt=len(run["final_history"]) + 1, head="h", snapshot_digest=snapshot,
                                          status=status, required_findings=list(required), review=review,
-                                         review_source=original(ident, review, snapshot), approved_batches=[]))
+                                         review_source=original(ident, review, snapshot, list(required)),
+                                         approved_batches=[]))
     return run, attempt
 
 
@@ -76,8 +85,7 @@ def two_findings_backend():
         if kwargs["role"] == "worker":
             touch(kwargs, backend)
         elif kwargs["kind"] == "review" and len(calls(backend, kind="review")) == 1:
-            result.update(verdict="request_changes",
-                          findings=[{**finding(), "id": f"r1-{index}"} for index in range(2)])
+            set_review(result, [{**finding(), "id": f"r1-{index}"} for index in range(2)])
     return ScriptedBackend(change)
 
 
@@ -161,15 +169,17 @@ class TaskAcceptanceGateTests(RepoCase):
             if kwargs["role"] == "worker":
                 touch(kwargs, backend)
             elif kwargs["kind"] == "review" and len(calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif kwargs["kind"] == "review":
                 for row in result["finding_dispositions"].values():
                     row.update(status="open", evidence=["still wrong"])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        # The review-side gap check is bypassed, so an approve with an open key is taken as an approval,
-        # and so is the progress check with the batch sequence, so that approval reaches acceptance.
-        with patch("harness.task_lifecycle.disposition_gaps", return_value=[]), \
+        # The task lifecycle's derivation is bypassed so that a review leaving its key open is taken as an
+        # approval, and so is the progress check with the batch sequence, so that approval reaches acceptance.
+        def no_blocking(review):
+            return not any(item["severity"] == "blocking" for item in review["findings"])
+        with patch("harness.task_lifecycle.review_approved", side_effect=no_blocking), \
                 patch("harness.task_lifecycle.batch_after", return_value=[]), \
                 self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
@@ -187,8 +197,7 @@ class FinalSavedMappingTests(RepoCase):
         """Rule 7(c)."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and len(calls(backend, kind="final_review")) == 1:
-                result.update(verdict="request_changes",
-                              findings=[{**finding(), "id": f"g1-{index}"} for index in range(2)])
+                set_review(result, [{**finding(), "id": f"g1-{index}"} for index in range(2)])
             elif trigger_kind(kwargs, packet) == "final":
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", depends_on=["greet"])
@@ -224,7 +233,7 @@ class FinalCompletionGateTests(RepoCase):
     def rejected_once_backend(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and len(calls(backend, kind="final_review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", depends_on=["greet"])
@@ -240,7 +249,7 @@ class FinalCompletionGateTests(RepoCase):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and phase["b_rejects"]:
                 phase["b_rejects"] = False
-                result.update(verdict="request_changes", findings=[{**finding(), "id": "only-on-b"}])
+                set_review(result, [{**finding(), "id": "only-on-b"}])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         original = FinalAcceptance.final_review
@@ -328,11 +337,20 @@ class FinalCompletionGateTests(RepoCase):
         final = engine.services.finalization
         self.assertTrue(final.final_review())
         approved = engine.run["final_history"][1]
-        with patch("harness.review_progress.disposition_gaps", return_value=[{"code": "finding_not_independently_resolved"}]), \
-                self.assertRaises(HarnessError) as caught:
-            final.final_review()
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
-        self.assertIn("批准条目不满足批准契约", str(caught.exception))
+        # The approval entry is judged again on every traversal: it must pass the whole contract under its
+        # frozen request and derive approval.
+        ident, judge = approved["review_source"]["dispatch_id"], review_progress.judge_review
+
+        def unqualified(original, request, sources):
+            if isinstance(original, dict) and original.get("dispatch_id") == ident:
+                return Judgment("invalid", HarnessError("damaged"))
+            return judge(original, request, sources)
+        for target, fake in (("judge_review", {"side_effect": unqualified}), ("review_approved", {"return_value": False})):
+            with self.subTest(fails=target):
+                with patch(f"harness.review_progress.{target}", **fake), self.assertRaises(HarnessError) as caught:
+                    final.final_review()
+                self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
+        self.assertTrue(final.final_review())
         label = approved["required_findings"][0]["label"]
         approved["required_findings"][0]["label"] = "rebound"
         with self.assertRaisesRegex(HarnessError, "整体批准") as caught:
@@ -452,19 +470,18 @@ class RunLevelPacketTests(RepoCase):
             elif kwargs["kind"] == "review":
                 number = len(calls(backend, kind="review"))
                 if number == 1:
-                    result.update(verdict="request_changes", findings=[{**finding(), "id": "r1-0"}])
+                    set_review(result, [{**finding(), "id": "r1-0"}])
                 elif number == 2:
-                    result.update(verdict="request_changes")
                     for row in result["finding_dispositions"].values():
                         row.update(status="open", evidence=["still wrong"])
+                    set_review(result)
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         original = packets.verify_history
         before = []
 
         def indexes():
-            return {path: path.read_bytes() for folder in ("finding-progress/indexes", "input-indexes")
-                    for path in (engine.directory / folder).glob("*.json")}
+            return {path: path.read_bytes() for path in (engine.directory / "input-indexes").glob("*.json")}
 
         def verify_bad_copy(run, task_id, *, files, whole_run=False):
             if (task_id == "greet" and not whole_run and run["final_history"]
@@ -511,10 +528,9 @@ class DamagedHistoryTests(unittest.TestCase):
         for value in (0, {}, "resolved", {"evidence": ["checked"]}):
             with self.subTest(value=value), TemporaryDirectory() as tmp:
                 run, record = self.history(tmp)
-                record("R1", dict(verdict="request_changes", findings=[finding()]))
+                record("R1", review_output([finding()], summary="s"))
                 rows = required_findings(run, "t", "candidate", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
-                record("R2", dict(verdict="request_changes", findings=[], finding_dispositions={"f1": value}),
-                       required_findings=rows)
+                record("R2", review_output(summary="s", finding_dispositions={"f1": value}), required_findings=rows)
                 self.assert_evidence_stop(lambda: required_findings(run, "t", "candidate", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])))
                 self.assert_evidence_stop(lambda: repair_findings(run, "t", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])))
 
@@ -522,76 +538,96 @@ class DamagedHistoryTests(unittest.TestCase):
         for damaged in ([], None, "record"):
             with self.subTest(damaged=damaged), TemporaryDirectory() as tmp:
                 run, record = self.history(tmp)
-                record("R1", dict(verdict="request_changes", findings=[finding()]))
+                record("R1", review_output([finding()], summary="s"))
                 run["review_history"]["t"].insert(0, damaged)
                 self.assert_evidence_stop(lambda: required_findings(run, "t", "candidate", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])))
                 self.assert_evidence_stop(lambda: repair_findings(run, "t", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])))
             with self.subTest(damaged=damaged, history="final"), TemporaryDirectory() as tmp:
                 run, attempt = final_history_fixture(tmp)
-                attempt("R1", dict(verdict="request_changes", findings=[finding()], summary="s"), "S0", "rejected")
+                attempt("R1", review_output([finding()], summary="s"), "S0", "rejected")
                 run["final_history"].append(damaged)
                 self.assert_evidence_stop(lambda: required_findings(run, "final", "S0", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True))
 
-    def test_whether_a_record_may_lack_a_review_is_decided_by_its_state(self):
-        """A state whose writer leaves no review is skipped; any other record without one is damaged evidence."""
-        rejection = dict(verdict="request_changes", findings=[{**finding(), "id": "X"}], summary="s")
-        cases = [  # (history, state of a record without a review, whether that is legal)
-            ("final", dict(status="running", phase="verifying"), True),
-            ("final", dict(status="running", phase="reviewing", required_findings=[]), True),
-            ("final", dict(status="verification_failed", phase="finished", failure_kind="exit_code"), True),
-            ("final", dict(status="approved", phase="finished"), False),
-            ("final", dict(status="rejected", phase="finished"), False),
-            ("final", dict(status="invalid_rejected", phase="finished", validation_error="veto"), False),
-            # A left attempt keeps its readable review; only an unreadable original is kept without one.
-            ("final", dict(status="invalidated", phase="finished"), False),
-            ("final", dict(status="invalidated", phase="finished", validation_error="review result is not a JSON object"), True),
-            # An unreadable original kept when the task candidate changed.
-            ("task", dict(status="invalidated", validation_error="review result is not a JSON object"), True),
-            ("task", dict(status="invalidated"), False),        # an approval invalidated at acceptance keeps its review
-            ("task", dict(status="invalid_rejected", validation_error="veto"), False),
-            ("task", dict(), False),                             # a registered review
+    def test_whether_a_record_may_lack_a_review_is_decided_by_its_state_and_its_original(self):
+        """A state whose writer leaves no review is skipped. An invalidated record may keep only its source, when
+        that original fails the whole contract under its frozen request; a validation_error never decides. Any
+        other record without a review is damaged evidence."""
+        rejection = review_output([{**finding(), "id": "X"}], summary="s")
+        unqualified = {"findings": [{**finding(), "id": "Y"}]}        # no summary: the original fails its structure
+        qualified = review_output([{**finding(), "id": "Y"}], summary="s")
+        note = {"validation_error": "review result is not a JSON object"}
+        cases = [  # (history, state of a record without a review, its kept original or None, whether that is legal)
+            ("final", dict(status="running", phase="verifying"), None, True),
+            ("final", dict(status="running", phase="reviewing", required_findings=[]), None, True),
+            ("final", dict(status="verification_failed", phase="finished", failure_kind="exit_code"), None, True),
+            ("final", dict(status="approved", phase="finished"), None, False),
+            ("final", dict(status="rejected", phase="finished"), None, False),
+            ("final", dict(status="left_rejected", phase="finished"), None, False),
+            # A left attempt kept with only its source: its original decides, not the description.
+            ("final", dict(status="invalidated", phase="finished", **note), None, False),
+            ("final", dict(status="invalidated", phase="finished"), unqualified, True),
+            ("final", dict(status="invalidated", phase="finished", **note), unqualified, True),
+            ("final", dict(status="invalidated", phase="finished", **note), qualified, False),
+            # An original kept when the task candidate changed.
+            ("task", dict(status="invalidated", **note), None, False),
+            ("task", dict(status="invalidated"), unqualified, True),
+            ("task", dict(status="invalidated", **note), unqualified, True),
+            ("task", dict(status="invalidated", **note), qualified, False),
+            ("task", dict(), qualified, False),                 # a registered review
         ]
-        for history, fields, legal in cases:
-            with self.subTest(history=history, fields=fields), TemporaryDirectory() as tmp:
+        for history, fields, kept, legal in cases:
+            with self.subTest(history=history, fields=fields, kept=kept), TemporaryDirectory() as tmp:
+                files = StateFiles(Path(tmp).resolve()).under("runs", "run_final" if history == "final" else "run_identity")
                 if history == "final":
                     run, attempt = final_history_fixture(tmp)
                     attempt("R1", rejection, "S0", "rejected")
-                    run["final_history"].append(dict(attempt=2, head="h", snapshot_digest="A", approved_batches=[], **fields))
-                    reads = [lambda: required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True)]
+                    if kept is None:
+                        run["final_history"].append(dict(attempt=2, head="h", snapshot_digest="A", approved_batches=[], **fields))
+                    else:
+                        attempt("R2", kept, "A", fields["status"])
+                        run["final_history"][-1].pop("review")
+                        run["final_history"][-1].update(fields)
+                    reads = [lambda: required_findings(run, "final", "A", files=files, whole_run=True)]
                 else:
                     run, record = self.history(tmp)
                     record("R1", rejection)
-                    run["review_history"]["t"].append(dict(snapshot_digest="candidate", **fields))
-                    reads = [lambda: required_findings(run, "t", "candidate", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])), lambda: repair_findings(run, "t", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))]
+                    if kept is None:
+                        run["review_history"]["t"].append(dict(snapshot_digest="candidate", **fields))
+                    else:
+                        record("R2", kept, **fields).pop("review")
+                    reads = [lambda: required_findings(run, "t", "candidate", files=files),
+                             lambda: repair_findings(run, "t", files=files)]
                 for read in reads:
                     if legal:
                         self.assertEqual([row["label"] for row in read()], ["X"])
                     else:
-                        self.assertIn("要求审阅原文", str(self.assert_evidence_stop(read)))
+                        self.assert_evidence_stop(read)
 
     def test_an_approval_entry_must_pass_the_review_contract_under_its_own_mapping(self):
         """Rule 7: an approved record contributes only if the contract it was judged by still holds."""
         resolved = {"f1": {"status": "resolved", "evidence": ["checked on A"]}}
         cases = {
-            "holds": dict(verdict="approve", findings=[], summary="s", finding_dispositions=resolved),
-            # Approve, no blocking finding, every key resolved, but no evidence: the contract rejects it.
-            "no_evidence": dict(verdict="approve", findings=[], summary="s",
-                                finding_dispositions={"f1": {"status": "resolved", "evidence": []}}),
-            # A real request_changes original recorded as an approval.
-            "rejection": dict(verdict="request_changes", findings=[], summary="s", finding_dispositions=resolved),
+            "holds": review_output(summary="s", finding_dispositions=resolved),
+            # No blocking finding, every key resolved, but no evidence: the contract rejects it.
+            "no_evidence": review_output(summary="s", finding_dispositions={"f1": {"status": "resolved", "evidence": []}}),
+            # Valid rejections recorded as approvals: the runtime derives no approval from them.
+            "blocking": review_output([{**finding(), "id": "Z"}], summary="s", finding_dispositions=resolved),
+            "open": review_output(summary="s", finding_dispositions={"f1": {"status": "open", "evidence": ["fails on A"]}}),
         }
         for name, review in cases.items():
             with self.subTest(case=name), TemporaryDirectory() as tmp:
                 run, attempt = final_history_fixture(tmp)
-                attempt("R1", dict(verdict="request_changes", findings=[{**finding(), "id": "X"}], summary="s"),
-                        "S0", "rejected")
+                attempt("R1", review_output([{**finding(), "id": "X"}], summary="s"), "S0", "rejected")
                 rows = required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True)
                 attempt("R2", review, "A", "approved", rows)
                 if name == "holds":
                     self.assertEqual(required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True), [])
                     continue
-                error = self.assert_evidence_stop(lambda: required_findings(run, "final", "A", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]), whole_run=True))
-                self.assertIn("批准条目不满足批准契约", str(error))
+                files = StateFiles(Path(tmp).resolve()).under("runs", run["id"])
+                original = read_json(Path(run["final_history"][-1]["review_source"]["artifact"]))
+                self.assertEqual((frozen_judgment(run, "R2", original, files=files).state, review_approved(review)),
+                                 ("invalid", True) if name == "no_evidence" else ("valid", False))
+                self.assert_evidence_stop(lambda: required_findings(run, "final", "A", files=files, whole_run=True))
 
 
 class DamagedHistoryLoadTests(RepoCase):
@@ -656,7 +692,7 @@ class DamagedHistoryLoadTests(RepoCase):
 
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and reject["on"]:
-                result.update(verdict="request_changes", findings=[{**finding(), "id": "omitted-blocker"}])
+                set_review(result, [{**finding(), "id": "omitted-blocker"}])
         backend = ScriptedBackend(change)
         engine, saved = self.interrupted(backend, lambda run: any(item["status"] == "rejected" for item in run["final_history"]))
         record = saved["final_history"][0]
@@ -681,7 +717,7 @@ class DamagedHistoryLifecycleTests(RepoCase):
             if kwargs["role"] == "worker":
                 touch(kwargs, backend)
             elif kwargs["kind"] == "review" and len(calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         engine = self.engine(ScriptedBackend(change))
         self.assertEqual(engine.start("Implement greet", plan())["status"], "completed")
         packets = engine.services.packets

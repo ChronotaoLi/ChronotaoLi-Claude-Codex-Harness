@@ -51,9 +51,11 @@ TASK["properties"]["evidence_requirements"] = {
         kind=EVIDENCE_KIND, path={"type": "string", "minLength": 1, "maxLength": 4096})}
 PLAN = obj(tasks={"type": "array", "items": TASK, "minItems": 1})
 # Append-only refinements of one unaccepted task; every field is required.
-TASK_UPDATE = obj(id=TASK_ID, description=NONBLANK, add_depends_on=DEPENDENCIES,
+TASK_UPDATE = obj(id=TASK_ID, add_depends_on=DEPENDENCIES,
                   add_allowed_paths={"type": "array", "items": NONBLANK},
                   add_required_commands=REQUIRED_COMMANDS)
+# The only task fields a later plan may change, and only by appending; the plan that created a task fixes the rest.
+APPENDABLE = ("depends_on", "allowed_paths", "required_commands")
 # The one commander call. Every field is required; a field the action does not
 # use is an empty string or array. Branch rules are local (validate_decision),
 # never a provider-side union.
@@ -92,12 +94,18 @@ WORK["properties"].update(
 # Lines Git would read as the runtime's own trailers, in any case or spacing.
 TRAILER_LINE = re.compile(r"^[ \t]*harness-(run|task)[ \t]*:", re.IGNORECASE | re.MULTILINE)
 REPAIR_CLAIM = obj(summary=DETAIL, evidence_paths={"type": "array", "items": NONBLANK, "maxItems": 20})
+# Where a failed obligation comes from (basis_error checks a blocking finding's); only candidate is the candidate's own claim.
+BASIS_KINDS = ["task", "goal", "repository", "protocol", "baseline", "operator", "candidate"]
+# The two protocol documents a review receives: its request's rules and role_skill.
+PROTOCOL_DOCUMENTS = ("RULES", "harness-reviewer")
+BASIS = obj(kind={"type": "string", "enum": BASIS_KINDS}, ref={"type": "string", "maxLength": 300},
+            quote={"type": "string", "maxLength": 300})
 FINDING = obj(id=SAFE_ID,
               severity={"type": "string", "enum": ["blocking", "advisory"]},
-              category={"type": "string", "enum": ["defect", "evidence", "scope", "preference"]},
-              location=DETAIL, message=DETAIL, evidence=EVIDENCE)
-REVIEW = obj(verdict={"type": "string", "enum": ["approve", "request_changes"]},
-             summary=DETAIL, findings={"type": "array", "items": FINDING, "maxItems": 30},
+              location={"type": "string", "minLength": 1, "maxLength": 300},
+              message={"type": "string", "minLength": 1, "maxLength": 500},
+              evidence=EVIDENCE, basis=BASIS, suggestion={"type": "string", "maxLength": 600})
+REVIEW = obj(summary=DETAIL, findings={"type": "array", "items": FINDING, "maxItems": 30},
              approved_memory_keys={"type": "array", "items": SAFE_ID, "maxItems": 8, "uniqueItems": True})
 DISPOSITION = obj(status={"type": "string", "enum": ["resolved", "open", "not_checked"]}, evidence=EVIDENCE)
 # Runtime-keyed fields: one runtime-generated key per required finding of this
@@ -195,12 +203,33 @@ def output_constraints(schema, path="response"):
     return result
 
 
-def review_output_constraints(schema, proposed_keys=()):
+def quotable_tasks(kind, packet):
+    """The task definitions a review may quote (basis task): the reviewed task, or for final_review every task of its
+    plan, each as the plan that created it defined it."""
+    if kind != "final_review":
+        return [packet["task"]]
+    return [*packet["original_tasks"], *packet.get("tasks_delta", {}).get("new_tasks", [])]
+
+
+def received_constraints(kind, packet):
+    """The operator constraint records a review received (basis operator), text by record id: a task review's
+    task_constraint for its task, or for final_review each task's task_constraints entry as of its acceptance."""
+    records = (packet.get("task_constraints", {}).values() if kind == "final_review"
+               else [packet["task_constraint"]] if "task_constraint" in packet else [])
+    return {record["id"]: record["summary"] for record in records}
+
+
+def review_output_constraints(schema, proposed_keys, task_ids, constraint_ids):
     """Expose review semantics alongside the schema's ordinary format bounds.
 
-    ``subsetOf`` lists all permitted array values. The conditional rule applies
-    independently to every finding, using JSON Schema's if/then structure.
-    These input constraints do not extend either provider's wire schema.
+    ``subsetOf`` lists all permitted array values. The conditional rules apply
+    independently to every finding and disposition, using JSON Schema's if/then
+    structure: a blocking finding needs evidence, a basis names its source as
+    basis_error requires (``task_ids`` are the quotable tasks, ``constraint_ids``
+    the constraint records received, none when the review received none), and resolved
+    and open need evidence. Whether a quote is in its source or a ref in
+    changed_files cannot be written as a constraint. These input constraints do
+    not extend either provider's wire schema.
     """
     result = output_constraints(schema)
     by_path = {constraint["path"]: constraint for constraint in result}
@@ -208,15 +237,16 @@ def review_output_constraints(schema, proposed_keys=()):
     approved["subsetOf"] = list(dict.fromkeys(proposed_keys))
     if not approved["subsetOf"]:
         approved["maxItems"] = 0
-    categories = schema["properties"]["findings"]["items"]["properties"]["category"]["enum"]
-    result.append({
-        "path": "response.findings[]",
-        "if": {"properties": {"severity": {"enum": ["blocking"]}}},
-        "then": {"properties": {
-            "evidence": {"minItems": 1},
-            "category": {"enum": [category for category in categories if category != "preference"]},
-        }},
-    })
+    result.append({"path": "response.findings[]", "if": {"properties": {"severity": {"enum": ["blocking"]}}},
+                   "then": {"properties": {"evidence": {"minItems": 1}}}})
+    for kind, ref in (("task", {"enum": list(task_ids)}), ("goal", {"maxLength": 0}),
+                      ("protocol", {"enum": list(PROTOCOL_DOCUMENTS)}), ("operator", {"enum": list(constraint_ids)})):
+        result.append({"path": "response.findings[].basis", "if": {"properties": {"kind": {"enum": [kind]}}},
+                       "then": {"properties": {"ref": ref}}})
+    if "finding_dispositions" in schema["properties"]:
+        result.append({"path": "response.finding_dispositions.*",
+                       "if": {"properties": {"status": {"enum": ["resolved", "open"]}}},
+                       "then": {"properties": {"evidence": {"minItems": 1}}}})
     return result
 
 
@@ -309,38 +339,171 @@ def validate_work_semantics(result, state_root):
             raise HarnessError("worker decision_requests 的 id 必须唯一")
 
 
-def validate_review_semantics(result):
-    """Blocking findings need evidence; resolved dispositions need verification evidence."""
-    for finding in result["findings"]:
+# A quote shorter than this, once normalized, is found in almost any text.
+QUOTE_MIN_CHARS = 4
+# The largest file at a base commit a repository basis quotes.
+BASE_TEXT_LIMIT = 4 * 1024 * 1024
+
+
+def _normalized(text):
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def quote_matches(quote, text):
+    """Whether ``quote`` is one contiguous excerpt of ``text``: the one match rule. A quote of at least QUOTE_MIN_CHARS
+    characters may be any part of ``text``; a shorter one holds only when it is the whole of a nonempty ``text``, the
+    one excerpt a source that short has.
+
+    Both sides are NFC with every run of whitespace folded to one space; punctuation and Markdown stay as written.
+    """
+    needle, source = _normalized(quote), _normalized(text)
+    return needle in source if len(needle) >= QUOTE_MIN_CHARS else bool(needle) and needle == source
+
+
+def basis_path_error(path):
+    """Why ``path`` is not a canonical repository-relative path a basis may name, or None.
+
+    The rule of evidence_requirements, plus no NUL; checked before any Git process starts. A Git file name that is
+    not UTF-8 keeps its bytes as escaped surrogates (os.fsdecode), and a path is taken only in the one spelling
+    os.fsdecode gives its bytes: an escaped spelling of decodable bytes names the same tree entry while the rules
+    below, which compare characters, would not see the name it decodes to.
+    """
+    try:
+        canonical = os.fsdecode(os.fsencode(path)) == path
+    except UnicodeEncodeError:
+        canonical = False
+    if not canonical:
+        return f"basis.ref {path!r} 不是文件名字节的规范写法（能按 UTF-8 解码的字节必须写成解码后的字符）"
+    parts = PurePosixPath(path).parts
+    if (not parts or "\0" in path or PurePosixPath(path).is_absolute() or ".." in parts
+            or path != str(PurePosixPath(path)) or "\\" in path or any(git.protected_name(part) for part in parts)):
+        return f"basis.ref {path!r} 不是规范的仓库相对路径（相对、无 ..、无反斜杠、无受保护段、无 NUL）"
+    return None
+
+
+def review_sources(request, base):
+    """What one review's bases are checked against, all from the request its dispatch froze ({schema, input}).
+
+    ``base(commit, path, text=...)`` reads a path at the frozen base_commit, the
+    only source read anywhere else: (text, why none) when ``text``, else whether
+    the path exists. A request without these fields raises KeyError or TypeError.
+    """
+    data = request["input"]
+    packet = data["packet"]
+    whole_run = data["kind"] == "final_review"
+    return {"tasks": {task["id"]: [task["title"], task["description"], *task["acceptance"]]
+                      for task in quotable_tasks(data["kind"], packet)},
+            "goal": packet["goal"], "documents": {"RULES": data["rules"], "harness-reviewer": data["role_skill"]},
+            "constraints": received_constraints(data["kind"], packet),
+            "candidate": {*packet["changed_files"], *(() if whole_run else ("commit_message",))},
+            "whole_run": whole_run, "base_commit": packet["base_commit"], "base": base}
+
+
+def basis_error(basis, sources):
+    """Why a blocking finding's basis does not hold under its review's ``sources`` (review_sources), or None.
+
+    The runtime checks only that the source exists and the quote is in it;
+    whether the quote supports the finding is the review's judgment.
+    """
+    kind, ref, quote = basis["kind"], basis["ref"], basis["quote"]
+    excerpt = f"basis.quote 不是{{}}中的连续原文（不足 {QUOTE_MIN_CHARS} 个字符时须等于整段原文；只允许空白不同）"
+    if kind == "task":
+        if ref not in sources["tasks"]:
+            return (f"basis.ref {ref!r} 不是冻结计划里的任务" if sources["whole_run"]
+                    else f"basis.ref {ref!r} 不是被审的任务 {next(iter(sources['tasks']))}")
+        if not any(quote_matches(quote, text) for text in sources["tasks"][ref]):
+            return excerpt.format(f"任务 {ref} 的标题、说明或验收")
+    elif kind == "goal":
+        if ref:
+            return "basis.ref 必须为空串（goal）"
+        if not quote_matches(quote, sources["goal"]):
+            return excerpt.format("目标")
+    elif kind == "protocol":
+        if ref not in PROTOCOL_DOCUMENTS:
+            return f"basis.ref 必须是 {'、'.join(PROTOCOL_DOCUMENTS)} 之一（protocol）"
+        if not quote_matches(quote, sources["documents"][ref]):
+            return excerpt.format(f"送达的 {ref}")
+    elif kind == "operator":
+        # Only the records this dispatch received: a later replacement or withdrawal changes no judgment of it.
+        if ref not in sources["constraints"]:
+            return (f"basis.ref {ref!r} 不是这次审阅收到的任务约束记录"
+                    + ("" if sources["constraints"] else "（这次审阅没有收到任务约束）"))
+        if not quote_matches(quote, sources["constraints"][ref]):
+            return excerpt.format(f"任务约束 {ref} 的正文")
+    elif kind == "candidate":
+        if ref not in sources["candidate"]:
+            return (f"basis.ref {ref!r} 不是 changed_files 里的路径" if sources["whole_run"]
+                    else f"basis.ref {ref!r} 既不是 commit_message 也不是 changed_files 里的路径")
+        if ref != "commit_message" and (error := basis_path_error(ref)):
+            return error
+    else:
+        if error := basis_path_error(ref):
+            return error
+        commit = sources["base_commit"]
+        if kind == "baseline":
+            if not sources["base"](commit, ref, text=False):
+                return f"basis.ref {ref} 不在基线提交 {commit} 中"
+        else:
+            text, problem = sources["base"](commit, ref, text=True)
+            if problem:
+                return f"basis.ref {ref} {problem}（基线提交 {commit}）"
+            if not quote_matches(quote, text):
+                return excerpt.format(f"基线提交里的 {ref}")
+    return None
+
+
+def review_output_errors(result):
+    """What a review's output alone violates, read from no source: every blocking finding has evidence, resolved and
+    open dispositions have evidence, and not_checked stands only beside a reason to rework (a blocking finding or an
+    open row). Each violation is named with its path and reason."""
+    errors, blocking = [], False
+    for index, finding in enumerate(result["findings"]):
         if finding["severity"] == "blocking":
-            if finding["category"] == "preference" or not finding["evidence"]:
-                raise HarnessError("阻断 finding 必须有证据，且不能仅为偏好")
-    validate_finding_dispositions(result)
+            blocking = True
+            if not finding["evidence"]:
+                errors.append(f"response.findings[{index}].evidence：阻断 finding 必须有证据")
+    dispositions = result.get("finding_dispositions") or {}
+    for key, row in dispositions.items():
+        if row["status"] in ("resolved", "open") and not row["evidence"]:
+            errors.append(f"response.finding_dispositions.{key}：{row['status']} 处置必须包含核验依据")
+    statuses = {row["status"] for row in dispositions.values()}
+    if "not_checked" in statuses and not blocking and "open" not in statuses:
+        errors.append("response.finding_dispositions：not_checked 只能与至少一条阻断 finding 或一个 open 处置同时出现")
+    return errors
 
 
-def validate_finding_dispositions(result):
-    if any(r["status"] == "resolved" and not r["evidence"] for r in (result.get("finding_dispositions") or {}).values()):
-        raise HarnessError("解决问题的审阅处置必须包含核验依据")
+def review_basis_errors(result, sources):
+    """Every blocking finding whose basis does not hold under ``sources``, named with its path and reason (an advisory
+    basis has only its schema shape). A basis may read Git."""
+    return [f"response.findings[{index}].{error}" for index, finding in enumerate(result["findings"])
+            if finding["severity"] == "blocking" and (error := basis_error(finding["basis"], sources))]
 
 
-def validate_review(result, schema=REVIEW):
-    """The whole review contract except the optional memory approvals."""
+def validate_review(result, schema, sources):
+    """The whole review contract except the optional memory approvals; ``sources`` are its bases' (review_sources).
+
+    The output's own checks are reported with its first bound error, so one redo can fix both; the bases are read
+    only within the bounds, so no unbounded field reaches a process.
+    """
     core, contract = core_value(result, REVIEW_OPTIONAL), core_schema(schema, REVIEW_OPTIONAL)
     validate_structure(core, contract)
-    validate_review_semantics(core)
-    _validate_format(core, contract, "response")
+    try:
+        _validate_format(core, contract, "response")
+    except HarnessError as error:
+        errors = [str(error), *review_output_errors(core)]
+    else:
+        errors = [*review_output_errors(core), *review_basis_errors(core, sources)]
+    if errors:
+        raise HarnessError("；".join(errors))
     return result
 
 
 def review_approved(result):
-    return result["verdict"] == "approve" and not any(
-        finding["severity"] == "blocking" for finding in result["findings"])
+    """The runtime's verdict on a review: no blocking finding, and every required finding resolved.
 
-
-def review_veto(result):
-    """A structurally valid review vetoes when it rejects, blocks or leaves a required finding unresolved."""
-    return (not review_approved(result)
-            or any(item["status"] != "resolved" for item in (result.get("finding_dispositions") or {}).values()))
+    The fixed keys of the contract (``fixed_keys``) make the dispositions complete."""
+    return (not any(finding["severity"] == "blocking" for finding in result["findings"])
+            and all(item["status"] == "resolved" for item in (result.get("finding_dispositions") or {}).values()))
 
 
 def validate_work_core(result, schema, state_root):
@@ -356,10 +519,10 @@ def validate_work_bounds(result, schema):
 
 
 class Judgment:
-    """One delivery's verdict: valid, veto (binding despite the invalid output) or invalid.
+    """One delivery's verdict: valid, veto (a worker's blocker, binding despite the invalid output) or invalid.
 
-    ``readable`` says whether the core structure and semantics held, so the
-    original output can still be routed as written.
+    ``readable`` says whether the core held (a worker's structure and semantics,
+    a review's structure), so the original output can still be routed or kept as written.
     """
 
     def __init__(self, state, error=None, route=None, readable=True):
@@ -373,17 +536,27 @@ def _envelope_matches(result, schema):
                for field in ("task_id", "dispatch_id"))
 
 
-def judge_review(result, schema):
-    """Classify a returned review. A veto needs a structurally valid core review."""
+def judge_review(result, request, sources):
+    """Classify a returned review under the request its dispatch froze ({schema, input}): valid or invalid.
+
+    A review has no veto state: an output that fails the whole contract is
+    invalid output, readable when only its semantics or bounds failed.
+    ``sources`` are the request's (review_sources). A failed source read
+    carries its stop (damaged evidence, a changed binding) and leaves as it
+    is: it is never a verdict on the review.
+    """
+    schema = request["schema"]
     core, contract = core_value(result, REVIEW_OPTIONAL), core_schema(schema, REVIEW_OPTIONAL)
     try:
         validate_structure(core, contract)
     except HarnessError as error:
         return Judgment("invalid", error, readable=False)
     try:
-        validate_review(result, schema)
+        validate_review(result, schema, sources)
     except HarnessError as error:
-        return Judgment("veto" if review_veto(result) else "invalid", error)
+        if error.stop is not None:
+            raise
+        return Judgment("invalid", error)
     return Judgment("valid")
 
 
@@ -505,7 +678,6 @@ def apply_revision(current_tasks, result, accepted_ids, *, scope=(), gaps=None):
             raise HarnessError("修订只能更新未接受的既有任务，且每个任务仅更新一次")
         updated.add(ident)
         task = by_id[ident]
-        task["description"] = update["description"]
         for dependency in update["add_depends_on"]:
             if dependency not in task["depends_on"]:
                 task["depends_on"].append(dependency)
@@ -522,6 +694,27 @@ def apply_revision(current_tasks, result, accepted_ids, *, scope=(), gaps=None):
     return validate_revision(current_tasks, proposed, accepted, scope=scope, gaps=gaps)
 
 
+def task_revision_error(old_tasks, new_tasks):
+    """Why ``new_tasks`` is not ``old_tasks`` under the append-only rule, or None.
+
+    Old tasks keep their order as a prefix; each keeps every field but APPENDABLE exactly, and an
+    APPENDABLE value it has (an empty list included) stays a prefix of the new one. Admission, the
+    reread of adjacent published plans and the plan delta all apply this one rule.
+    """
+    if [task.get("id") for task in new_tasks[:len(old_tasks)]] != [task.get("id") for task in old_tasks]:
+        return "既有任务被移除或重排"
+    for old, new in zip(old_tasks, new_tasks):
+        changed = sorted(key for key in old.keys() | new.keys()
+                         if key not in APPENDABLE and (key not in old or key not in new or old[key] != new[key]))
+        if changed:
+            return f"既有任务 {old.get('id')} 的 {'、'.join(changed)} 不得改变（只能追加 {'、'.join(APPENDABLE)}）"
+        for key in APPENDABLE:
+            if key in old and not (isinstance(old[key], list) and isinstance(new.get(key), list)
+                                   and new[key][:len(old[key])] == old[key]):
+                return f"既有任务 {old.get('id')} 的 {key} 只能在原有条目之后追加，不得改变、删除或去掉这个字段"
+    return None
+
+
 def validate_revision(current_tasks, proposed_tasks, accepted_ids, *, scope=(), gaps=None):
     """Allow bounded, append-only refinement while retaining every original obligation."""
     from .scope import gaps as scope_gaps, reusable_patterns
@@ -530,34 +723,23 @@ def validate_revision(current_tasks, proposed_tasks, accepted_ids, *, scope=(), 
     current = {task["id"]: task for task in current_tasks}
     proposed = {task["id"]: task for task in tasks}
     accepted = set(accepted_ids)
-    if not accepted <= current.keys() or not current.keys() <= proposed.keys():
-        raise HarnessError("修订不得移除既有任务或引用未知已接受任务")
+    if not accepted <= current.keys():
+        raise HarnessError("修订引用未知已接受任务")
     for pattern in scope:
         if not isinstance(pattern, str):
             raise HarnessError("范围边界必须是字符串")
         git.validate_scope_pattern(pattern)
-    added = {}
-    for ident, old in current.items():
-        new = proposed[ident]
-        if ident in accepted and new != old:
-            raise HarnessError("修订不得修改已接受任务")
-        if old["acceptance"] != new["acceptance"]:
-            raise HarnessError("修订不得改变既有验收条件")
-        old_paths, new_paths = old["allowed_paths"], new["allowed_paths"]
-        if new_paths[:len(old_paths)] != old_paths:
-            raise HarnessError("修订只能在既有文件范围之后追加，不得改变或删除")
-        if new_paths[len(old_paths):]:
-            added[ident] = new_paths[len(old_paths):]
-        old_commands, new_commands = old.get("required_commands", []), new.get("required_commands", [])
-        if new_commands[:len(old_commands)] != old_commands:
-            raise HarnessError("修订只能在既有 required_commands 之后追加，不得改变或删除")
-        for field in ("self_checks", "evidence_requirements"):
-            if old.get(field, []) != new.get(field, []):
-                raise HarnessError(f"修订不得改变既有任务的 {field}")
-        if not set(old["depends_on"]) <= set(new["depends_on"]):
-            raise HarnessError("修订不得移除既有依赖")
+    error = task_revision_error(current_tasks, tasks)
+    if error:
+        raise HarnessError(f"修订不符合追加规则：{error}")
+    if any(proposed[ident] != current[ident] for ident in accepted):
+        raise HarnessError("修订不得修改已接受任务")
     if proposed == current:
         raise HarnessError("修订没有产生有效变更")
+    added = {}
+    for ident, old in current.items():
+        if extra := proposed[ident]["allowed_paths"][len(old["allowed_paths"]):]:
+            added[ident] = extra
     for task in tasks:
         if task["id"] not in current:
             added[task["id"]] = list(task["allowed_paths"])
@@ -573,7 +755,7 @@ def _blank(value):
     return not isinstance(value, str) or not value.strip() or "\0" in value
 
 
-def validate_decision(result, *, tasks, accepted, ready, gated=(), scope=(), validate_tasks=None):
+def validate_decision(result, *, tasks, accepted, ready, gated=(), scope=(), validate_tasks=None, after_rejection=False):
     """The original's contract (it and its baseline only) plus its boundary gaps.
 
     Returns (action, proposed_tasks, gaps). A contract violation raises; gaps
@@ -597,6 +779,8 @@ def validate_decision(result, *, tasks, accepted, ready, gated=(), scope=(), val
             raise HarnessError("implement 必须给出非空 instruction")
         if result["selected_task"] not in list(ready):
             raise HarnessError("implement 的 selected_task 必须是当前就绪任务")
+        if after_rejection and _blank(result["reason"]):
+            raise HarnessError("审阅退回后的 implement 必须给出非空 reason：写明失败的出处，以及下一步为何保留、删除或重写相关内容")
         return action, None, {}
     if _blank(result["reason"]):
         raise HarnessError("revise 必须给出非空 reason")

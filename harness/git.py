@@ -1226,6 +1226,28 @@ def diff_bytes(repo: Path, *, binding=None):
     return value
 
 
+def diff_stats(raw: bytes):
+    """The size of diff_bytes output: lines added and deleted inside hunks, and files given as binary patches.
+
+    File headers precede the first hunk and binary data is never inside one, so
+    neither is counted as a line; a binary file has no lines and is counted apart.
+    """
+    added = deleted = binary = 0
+    hunk = False
+    for line in raw.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            hunk = False
+        elif line.startswith(b"@@ "):
+            hunk = True
+        elif not hunk:
+            binary += line == b"GIT binary patch" or line.startswith(b"Binary files ")
+        elif line.startswith(b"+"):
+            added += 1
+        elif line.startswith(b"-"):
+            deleted += 1
+    return {"diff_bytes": len(raw), "added_lines": added, "deleted_lines": deleted, "binary_files": binary}
+
+
 # Git's defaults for what diff-tree still reads from configuration that would reshape the whole-run comparison:
 # blank context lines, hunk boundaries, abbreviated and quoted names, the binary patch's deflate level, and the
 # binary guess for a path without a diff attribute; only _range_diff passes them (R1). Still applied, as they were
@@ -1268,6 +1290,49 @@ def range_diff_bytes(repo: Path, base: str, commit: str, *, binding=None):
 def range_paths(repo: Path, base: str, commit: str, *, binding=None) -> str:
     """The paths of the whole committed result, NUL-terminated as Git lists them."""
     return os.fsdecode(_range_diff(repo, base, commit, "--name-only", "-z", binding=binding))
+
+
+def _base_entry(repo: Path, commit: str, path: str, *, binding):
+    """The tree entry (mode, type, object) ``path`` names at ``commit``, None when it names none.
+
+    A missing commit object or a failed call raises: the commit is a base the runtime recorded.
+    The trees are listed by object name and each name compared as bytes here: a path passed to Git is
+    rewritten by core.precomposeunicode, so only entries whose bytes equal the path's name it. No entry has an
+    empty name, so an empty segment (a leading, trailing or doubled slash) names none, whoever checked the path.
+    """
+    git_bytes(repo, "cat-file", "-e", f"{commit}^{{commit}}", effect=READ, binding=binding)
+    entry = (None, "tree", commit)
+    for part in os.fsencode(path).split(b"/"):
+        if not part or entry is None or entry[1] != "tree":
+            return None
+        rows = (item.partition(b"\t") for item in git_bytes(repo, "ls-tree", "-z", entry[2], effect=READ,
+                                                             binding=binding).split(b"\0") if item)
+        entry = next((tuple(header.decode("ascii").split(" ")) for header, _, name in rows if name == part), None)
+    return entry
+
+
+def base_path_exists(repo: Path, commit: str, path: str, *, binding) -> bool:
+    """Whether ``path`` names an object of any type at ``commit``; read only."""
+    return _base_entry(repo, commit, path, binding=binding) is not None
+
+
+def base_file_text(repo: Path, commit: str, path: str, *, binding, limit):
+    """(text, None) when ``path`` at ``commit`` is a regular file of at most ``limit`` bytes in UTF-8, else (None, why not).
+
+    Why not is a fact about the path; a missing commit object or a failed call raises. Read only.
+    """
+    entry = _base_entry(repo, commit, path, binding=binding)
+    if entry is None:
+        return None, "不在基线提交中"
+    mode, _, ident = entry
+    if mode not in ("100644", "100755"):
+        return None, f"在基线提交中不是普通文件（模式 {mode}）"
+    if int(git(repo, "cat-file", "-s", ident, effect=READ, binding=binding)) > limit:
+        return None, f"在基线提交中超过 {limit} 字节"
+    try:
+        return git_bytes(repo, "cat-file", "blob", ident, effect=READ, binding=binding).decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "在基线提交中不是 UTF-8 文本"
 
 
 def archive_and_reset(repo: Path, expected_head: str, archive: Path, owned_root: Path, *, binding=None):

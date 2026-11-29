@@ -14,10 +14,8 @@ from pathlib import Path, PurePosixPath
 from . import git, stops
 from .context import prompt_json
 from .recovery import bound_bytes, snapshot_digest
-from .review_progress import dispositions_usable, entries
-from .runtime_evidence import read_or_write
 from .state_files import StateFiles, StateReadError
-from .util import EvidenceError, HarnessError, dump
+from .util import EvidenceError, HarnessError
 
 
 def recent_costs(context, *, limit=64):
@@ -198,96 +196,6 @@ def candidate_preflight(task, worker_result, *, worktree, candidate_snapshot, cu
             "worker_source": {"artifact": str(source), "sha256": worker_artifact_digest},
             "evidence": checked, "failures": failures,
             "semantic_coverage": "requires independent review"}
-
-
-def finding_progress(run, task_ids, *, whole_run=False, limit=60):
-    """History projection only; a worker claim or an absent finding never closes it.
-
-    Explicit reviewer dispositions remain scoped to their recorded candidate.
-    Missing source identity stays unknown rather than inventing a global ID.
-    It indexes each finding's latest status, entry by entry as review_progress
-    walks them, over exactly the histories its caller verified: the named tasks'
-    and, for a run-level view, the whole-run entries, approved batches included,
-    after every task's. No task name widens it.
-    """
-    task_ids = list(task_ids)
-    scopes = [(tid, run.get("review_history", {}).get(tid, []), False) for tid in task_ids]
-    if whole_run and run.get("final_history"):
-        scopes.append(("final", run["final_history"], True))
-        task_ids.append("final")
-    rows = {}
-    for tid, records, whole in scopes:
-        for record, _ in entries(records, whole):
-            review = record.get("review") or {}
-            source = record.get("review_source") or {}
-            dispatch = source.get("dispatch_id") or record.get("dispatch_id") or review.get("dispatch_id")
-            artifact = source.get("artifact") or record.get("artifact")
-            candidate = source.get("snapshot_digest") or record.get("snapshot_digest")
-            for index, finding in enumerate(review.get("findings", [])):
-                key = (tid, dispatch, index, artifact if dispatch is None else None)
-                rows[key] = {"task_id": tid, "review_dispatch_id": dispatch, "finding_index": index,
-                    "label": finding.get("id"),
-                    "severity": finding["severity"], "message": finding.get("message", ""),
-                    "artifact": artifact, "source_artifact_digest": source.get("artifact_digest"),
-                    "snapshot_digest": candidate,
-                    "status": "open" if dispatch else "unknown", "disposition_source": None}
-            usable = dispositions_usable(record)
-            mapping = {item.get("key"): (item.get("review_dispatch_id"), item.get("finding_index"))
-                       for item in record.get("required_findings") or [] if isinstance(item, dict)}
-            for name, disposition in (review.get("finding_dispositions") or {}).items():
-                # The repair status rule of review_progress: not_checked records no judgment,
-                # open from any review is a kept veto, only a usable review resolves.
-                if (name not in mapping or disposition.get("status") == "not_checked"
-                        or (disposition.get("status") == "resolved" and not usable)):
-                    continue
-                row = rows.get((tid, *mapping[name], None))
-                if row is not None:
-                    row["status"] = disposition["status"]
-                    row["disposition_source"] = {"review_dispatch_id": dispatch, "artifact": artifact,
-                        "source_artifact_digest": source.get("artifact_digest"),
-                        "snapshot_digest": candidate,
-                        "evidence": deepcopy(disposition.get("evidence", []))}
-    items = list(rows.values())
-    selected = items if limit is None else items[-limit:] if limit > 0 else []
-    return {"findings": selected,
-            "omitted_count": len(items) - len(selected),
-            "history_task_ids": task_ids}
-
-
-def finding_progress_packet(run, task_ids, directory, *, whole_run=False, files=None):
-    """Retrieve the complete progress matrix through immutable private evidence.
-
-    Callers authenticate original review sources before projecting this index,
-    and name the histories they authenticated. This summary is input context,
-    never authority to close a finding.
-    """
-    progress = finding_progress(run, task_ids, whole_run=whole_run, limit=None)
-    if not progress["findings"]:
-        return None
-    value = {"version": 1, "progress": progress}
-    raw = (dump(value) + "\n").encode("utf-8")
-    digest = hashlib.sha256(raw).hexdigest()
-    folder = Path(directory) / "finding-progress" / "indexes"
-    artifact = folder / (digest + ".json")
-    if files is None:
-        if not folder.is_absolute():
-            raise HarnessError("finding progress index path is not absolute")
-        files = StateFiles.nofollow_directory(directory)
-    try:
-        actual = read_or_write(files, ("finding-progress", "indexes", artifact.name), artifact, value)
-    except OSError as error:
-        raise HarnessError("cannot write finding progress index",
-                           stop=stops.make("runtime_failure", "io", data={"error_type": type(error).__name__})) from error
-    with stops.evidence_reads(source={"artifact": str(artifact)}):
-        if actual != raw:
-            raise HarnessError("finding progress index changed; preserve original evidence")
-    status_counts, severity_counts = {}, {}
-    for row in progress["findings"]:
-        status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
-        severity_counts[row["severity"]] = severity_counts.get(row["severity"], 0) + 1
-    return {"count": len(progress["findings"]), "status_counts": status_counts,
-            "severity_counts": severity_counts, "history_task_ids": progress["history_task_ids"],
-            "index": {"artifact": str(artifact), "artifact_digest": digest}}
 
 
 def project_finding_sources(packet):

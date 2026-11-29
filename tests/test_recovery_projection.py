@@ -1,11 +1,12 @@
 from copy import deepcopy
 from pathlib import Path
 from harness import stops
+from harness.contracts import review_approved
 from harness.recovery import worker_recovery_context
 from harness.util import HarnessError, ProcessTimeout, dump, read_json
 from test_engine_repairs import RecordingBackend
 from test_harness import RepoCase, ROOT, crash_after_save
-from test_runtime_changes import finding, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, finding, revised, set_review, trigger_kind, update
 
 
 def recovery_of(call):
@@ -30,7 +31,7 @@ class RecoveryProjectionTests(RepoCase):
 
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and sum(call["kind"] == "review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
 
         backend = RecordingBackend(change)
         backend.before_result = interrupt
@@ -144,8 +145,7 @@ class RecoveryProjectionTests(RepoCase):
             if replan and trigger_kind(kwargs, packet) == "task" and (packet["trigger"]["feedback"] or {}).get("acceptance"):
                 revised(result, packet, "Clarify implementation details", selected="greet",
                         instruction="Clarify implementation details before retrying",
-                        updates=[{"id": "greet", "description": "Implement and independently verify the greeting",
-                                  "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
 
         backend = RecordingBackend(change)
         backend.before_result = interrupt
@@ -163,7 +163,7 @@ class RecoveryProjectionTests(RepoCase):
         engine.load_run(run_id)
         record = deepcopy(engine.run["review_history"]["greet"][-1])
         review_bytes = Path(record["artifact"]).read_bytes()
-        self.assertEqual(record["review"]["verdict"], "approve")
+        self.assertTrue(review_approved(record["review"]))
         self.assertIn("pending_acceptance", engine.run)
         unchanged = worker_recovery_context(engine.run, engine.directory, "greet")["latest"]
         self.assertEqual(unchanged["verification"]["status"], "passed")
@@ -186,7 +186,7 @@ class RecoveryProjectionTests(RepoCase):
             self.assertEqual(latest["verification"]["status"], "invalidated")
             self.assertEqual(latest["verification"]["artifact"], record["verification"])
             self.assertEqual(latest["review"]["status"], "invalidated")
-            self.assertEqual(latest["review"]["verdict"], "approve")
+            self.assertNotIn("verdict", latest["review"])
             self.assertEqual(latest["review"]["artifact"], record["artifact"])
             if not replan:
                 self.assertEqual(latest["review"]["invalidation_source"], "feedback.acceptance")

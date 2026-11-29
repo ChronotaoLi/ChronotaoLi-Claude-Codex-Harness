@@ -23,13 +23,15 @@ class TaskPhaseHandoffTests(RepoCase):
         acceptance = deepcopy(saved["pending_acceptance"])
         review_bytes = (engine.directory / "verification/tasks/greet/1/review.json").read_bytes()
         calls = len(backend.calls)
-        # Both records are individually well-shaped task references. Their
-        # combination must be rejected before it can consume the approval.
-        saved["pending_task"] = {"task_id": "greet", "stage": "reviewing"}
+        # Both records are individually well-shaped task references, the reviewing one with the size the load
+        # requires. Their combination must be rejected by the phase gate before it can consume the approval.
+        size = deepcopy(saved["review_history"]["greet"][-1]["candidate_size"])
+        saved["pending_task"] = {"task_id": "greet", "stage": "reviewing", "candidate_size": size}
         write_json(path, saved)
         with patch("harness.task_lifecycle.git.build_commit", wraps=git.build_commit) as accept:
-            with self.assertRaises(HarnessError):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(saved["id"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("runtime_failure", "invariant"))
         accept.assert_not_called()
         blocked = read_json(path)
         self.assertEqual(blocked["pending_acceptance"], acceptance)

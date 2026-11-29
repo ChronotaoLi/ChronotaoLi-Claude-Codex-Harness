@@ -6,7 +6,7 @@ from unittest.mock import patch
 from harness.process_runtime import ProcessOutcome
 from harness.util import HarnessError, read_json, run_process
 from test_harness import ROOT, RepoCase
-from test_runtime_changes import ScriptedBackend, decided, finding, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, revised, trigger_kind, update
 
 
 class ReviewRecoveryRegressionTests(RepoCase):
@@ -86,8 +86,7 @@ class ReviewRecoveryRegressionTests(RepoCase):
                     decided(result, "ask", reason=" ")
                 else:
                     revised(result, packet, "Use the clarified implementation approach",
-                            updates=[{"id": "greet", "description": "Implement the clarified greeting behavior",
-                                      "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                            updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
 
         backend = ScriptedBackend(ask_once)
         engine = self.engine(backend)

@@ -1,5 +1,7 @@
 import copy
+import hashlib
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -7,18 +9,76 @@ from pathlib import Path
 from acceptance_support import accept_now, acceptance_checkout
 from harness import git, stops
 from harness.adapters import DemoBackend
-from harness.contracts import WORK, validate_work_bounds, validate_work_core
-from harness.util import HarnessError, read_json
+from harness.contracts import (REVIEW, WORK, envelope, review_approved, review_schema, review_sources, validate_review,
+                               validate_work_bounds, validate_work_core)
+from harness.util import HarnessError, read_json, write_json
 from test_harness import RepoCase, ROOT, interrupt_started_agent
 
 
 ACCEPT_MESSAGE = {"subject": "Accept reviewed change", "body": ""}
 
 
-def finding(severity="blocking", category="defect"):
-    return {"id": "edge-case", "severity": severity, "category": category,
+def finding(severity="blocking", **fields):
+    """One review finding from the defaults the test modules share; fields replace them.
+
+    Its basis is a claim of the candidate's hello.py, a changed file of these fixtures' candidates."""
+    return {"id": "edge-case", "severity": severity,
             "location": "hello.py:1", "message": "Inspect the acceptance edge case",
-            "evidence": ["test_hello.py requires the greeting"]}
+            "evidence": ["test_hello.py requires the greeting"],
+            "basis": {"kind": "candidate", "ref": "hello.py", "quote": ""}, "suggestion": "", **fields}
+
+
+# A basis no source holds: a blocking finding with it is invalid output, an advisory one keeps only its shape checked.
+UNHELD_BASIS = {"kind": "task", "ref": "no-such-task", "quote": "an obligation no task states"}
+
+
+def frozen_review_input(task_id, rows, *, changed_files=("hello.py",)):
+    """The input a hand-written review dispatch froze: the mapping it delivered and the sources its bases are
+    checked against, with the default finding's candidate file among the changed files."""
+    packet = {"required_findings": copy.deepcopy(list(rows)), "goal": "", "changed_files": list(changed_files),
+              "base_commit": "0" * 40}
+    if task_id == "final":
+        packet["original_tasks"] = []
+    else:
+        packet["task"] = {"id": task_id, "title": "", "description": "", "acceptance": []}
+    return {"kind": "final_review" if task_id == "final" else "review", "rules": "", "role_skill": "",
+            "packet": packet}
+
+
+def validated_review(result, schema=REVIEW, **sources):
+    """contracts.validate_review under a hand-written task review request (frozen_review_input): no base reads."""
+    return validate_review(result, schema, review_sources({"input": frozen_review_input("t", [], **sources)}, None))
+
+
+def error_paths(error):
+    """The field path of each violation a review judgment's error names: they are joined by "；", each led by its path."""
+    return re.findall(r"(?:^|；)(response(?:\.\w+|\[\d+\])*)", str(error))
+
+
+def set_review(result, findings=None, **fields):
+    """Give a reviewer output these findings (None keeps its own) and fields. A review has no verdict field:
+    the runtime derives approval (no blocking finding and every finding_dispositions row resolved)."""
+    if findings is not None:
+        fields["findings"] = list(findings)
+    result.update(fields)
+
+
+def review_output(findings=(), **fields):
+    """A reviewer output of only these findings and fields."""
+    result = {}
+    set_review(result, findings, **fields)
+    return result
+
+
+def frozen_review_request(job, task_id, rows):
+    """Freeze a hand-written review dispatch's request as the dispatcher does; returns the entry's review_request.
+
+    Every judgment of the dispatch's original reads this contract and mapping (review_progress.frozen_judgment).
+    """
+    request = Path(job) / "request.json"
+    write_json(request, {"schema": envelope(review_schema(rows), task_id, Path(job).name),
+                         "input": frozen_review_input(task_id, rows)})
+    return {"artifact": str(request), "artifact_digest": hashlib.sha256(request.read_bytes()).hexdigest()}
 
 
 def finding_key(packet, label, index=None):
@@ -31,7 +91,7 @@ def finding_key(packet, label, index=None):
 
 def invalid_rejection(result):
     """An attributable but semantically invalid rejection: a blocking finding without evidence."""
-    result.update(verdict="request_changes", findings=[{**finding(), "evidence": []}])
+    set_review(result, [finding(evidence=[])])
 
 
 def validate_work_contract(result, schema=WORK, state_root=Path("/harness-test-state/.harness")):
@@ -69,10 +129,14 @@ def revised(result, packet, reason, new_tasks=(), updates=(), selected=None, ins
                    selected_task=selected, instruction=instruction)
 
 
-def update(task, description=None, deps=(), paths=(), commands=()):
+# A read-only prerequisite the built-in git query covers: a revision appending it needs no worker grant.
+READ_ONLY = {"cwd": ".", "argv": ["git", "rev-parse", "HEAD"]}
+
+
+def update(task, *, deps=(), paths=(), commands=()):
     """One revision update row: every field present (the contract requires them), unused ones empty."""
-    return {"id": task["id"], "description": description or task["description"], "add_depends_on": list(deps),
-            "add_allowed_paths": list(paths), "add_required_commands": [copy.deepcopy(command) for command in commands]}
+    return {"id": task["id"], "add_depends_on": list(deps), "add_allowed_paths": list(paths),
+            "add_required_commands": [copy.deepcopy(command) for command in commands]}
 
 
 def current_tasks(packet):
@@ -81,8 +145,6 @@ def current_tasks(packet):
     by_id = {task["id"]: task for task in tasks}
     for row in packet.get("tasks_delta", {}).get("updates", []):
         task = by_id[row["id"]]
-        if "description" in row:
-            task["description"] = row["description"]
         task["depends_on"].extend(row.get("add_depends_on", []))
         task["allowed_paths"].extend(row.get("add_allowed_paths", []))
         if row.get("add_required_commands"):
@@ -136,7 +198,7 @@ class RuntimeChangesTests(RepoCase):
     def test_final_rejection_cannot_reroll_same_snapshot_or_accept_dirty_fix(self):
         def reject_final(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         backend = ScriptedBackend(reject_final)
         engine = self.engine(backend)
         # The demo commander asks after a whole-run rejection; the rejection is never re-reviewed.
@@ -158,7 +220,7 @@ class RuntimeChangesTests(RepoCase):
         dirty_path = engine.worktree / "hello.py"
         dirty_contents = dirty_path.read_bytes()
         accepted_commit = run["accepted"]["greet"]["commit"]
-        self.assertEqual(run["review_history"]["greet"][-1]["review"]["verdict"], "approve")
+        self.assertTrue(review_approved(run["review_history"]["greet"][-1]["review"]))
         rejected, = run["final_history"]
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(rejected["head"], accepted_commit)
@@ -191,7 +253,7 @@ class RuntimeChangesTests(RepoCase):
     def test_final_rejection_adds_corrective_task_without_weakening_original(self):
         def corrective(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             if trigger_kind(kwargs, packet) == "final":
                 task = copy.deepcopy(current_tasks(packet)[0])
                 task.update(id="correct", title="Correct edge case", description="Correct the final finding", depends_on=["greet"])
@@ -214,7 +276,7 @@ class RuntimeChangesTests(RepoCase):
     def test_noop_corrective_task_does_not_get_fresh_final_verdict(self):
         def no_change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final" and not packet["trigger"]["accepted_since"]:
                 task = copy.deepcopy(current_tasks(packet)[0])
                 task.update(id="correct", depends_on=["greet"])
@@ -243,7 +305,7 @@ class RuntimeChangesTests(RepoCase):
         def repair(backend, kwargs, packet, result):
             worker_count = sum(call["role"] == "worker" for call in backend.calls)
             if kwargs["kind"] == "review" and worker_count == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             if kwargs["role"] == "worker" and worker_count == 2:
                 (kwargs["cwd"] / "hello.py").write_text('def greet(name):\n    return "wrong"\n')
         backend = ScriptedBackend(repair)
@@ -256,21 +318,25 @@ class RuntimeChangesTests(RepoCase):
         self.assertTrue(Path(artifact).exists())
         self.assertEqual(len(result["review_history"]["greet"]), 2)
 
-    def test_advisory_findings_can_approve_but_request_changes_still_blocks(self):
+    def test_advisory_findings_can_approve_but_a_blocking_finding_still_blocks(self):
         def advisory(backend, kwargs, packet, result):
             if kwargs["role"] == "reviewer":
-                result["findings"] = [finding("advisory", "preference")]
+                result["findings"] = [finding("advisory", basis=UNHELD_BASIS)]
         result = self.engine(ScriptedBackend(advisory)).start("Implement greet", self.plan())
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["attempts"]["greet"], 1)
         def reject(backend, kwargs, packet, result):
             if kwargs["kind"] == "review":
-                result.update(verdict="request_changes", findings=[])
+                set_review(result, [finding("advisory", basis=UNHELD_BASIS, id="style"), finding()])
         self.config.data["runtime"]["max_attempts"] = 1
         engine = self.engine(ScriptedBackend(reject))
-        with self.assertRaisesRegex(HarnessError, "尝试次数"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        self.assertEqual((stops.of(caught.exception)["kind"], stops.of(caught.exception)["reason"]),
+                         ("budget", "task_attempts"))
         self.assertEqual(engine.run["accepted"], {})
+        self.assertEqual([record["review"]["findings"][1]["severity"] for record in engine.run["review_history"]["greet"]],
+                         ["blocking"])
 
     def test_task_blocker_replans_and_archives_partial_edits_before_prerequisite(self):
         def prerequisite(backend, kwargs, packet, result):
@@ -282,7 +348,7 @@ class RuntimeChangesTests(RepoCase):
                 prerequisite_task = copy.deepcopy(original)
                 prerequisite_task.update(id="prepare", title="Prepare prerequisite")
                 revised(result, packet, "Prepare prerequisite before original task", new_tasks=[prerequisite_task],
-                        updates=[{"id": original["id"], "description": original["description"], "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(original, deps=["prepare"])])
             elif kwargs["role"] == "worker" and kwargs["task"]["id"] == "prepare":
                 # DemoBackend already generated a valid file; inspect the archived original separately.
                 with (kwargs["cwd"] / "hello.py").open("a") as file:
@@ -393,7 +459,7 @@ class RuntimeChangesTests(RepoCase):
     def test_resume_continues_interrupted_decide_without_rerolling_final_review(self):
         def reject(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         def interrupt_decide(backend, kwargs, packet):
             if kwargs["role"] == "commander":
                 interrupt_started_agent(kwargs)
@@ -428,7 +494,7 @@ class RuntimeChangesTests(RepoCase):
                 prerequisite = copy.deepcopy(task)
                 prerequisite["id"] = "prepare"
                 revised(result, packet, "Add preparation", new_tasks=[prerequisite],
-                        updates=[{"id": task["id"], "description": task["description"], "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(task, deps=["prepare"])])
         engine = self.engine(ScriptedBackend(revise))
         save = engine.context.save
         def interrupt_after_application(**kwargs):

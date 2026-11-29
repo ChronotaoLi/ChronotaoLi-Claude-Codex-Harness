@@ -118,6 +118,14 @@ def _read(path):
         _fail(f'manifest must be a regular file: {path}')
     return json.loads(path.read_bytes())
 
+def _last_final_phase(run):
+    """None without a whole-run attempt; a history this gate cannot read is a corrupt ledger, not a run state."""
+    history = run.get('final_history', [])
+    if not isinstance(history, list) or (history and not (isinstance(history[-1], dict)
+                                                         and isinstance(history[-1].get('phase'), str))):
+        _fail('whole-run history is corrupt', stops.make('evidence', 'load_integrity'))
+    return history[-1]['phase'] if history else None
+
 def _gate(run, directory, *, terminal=False):
     repo, checkout = Path(run['repo']), Path(run['worktree'])
     for p in (repo, checkout, directory):
@@ -130,7 +138,9 @@ def _gate(run, directory, *, terminal=False):
             _fail('cleanup requires terminal run',
                   stops.make('invalid_input', 'run_state', data={'status': str(run.get('status'))}))
     elif (run.get('status') not in ('awaiting_approval', 'paused')
-          or any(run.get(k) for k in _PENDING)):
+          or any(run.get(k) for k in _PENDING)
+          # A --no-dispatch pause inside a whole-run attempt: an ignored input would not change its snapshot.
+          or _last_final_phase(run) not in (None, 'finished')):
         _fail('prepare requires paused/awaiting_approval with no pending stage',
               stops.make('invalid_input', 'run_state', data={'status': str(run.get('status'))}))
     validate_command_directories(run['dispatches'], directory)

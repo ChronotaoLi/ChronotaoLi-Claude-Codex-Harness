@@ -10,7 +10,7 @@ from harness.context import ContextCapacityError
 from harness.packets import PacketBuilder
 from harness.util import HarnessError, read_json
 from test_harness import RepoCase, ROOT, walk_exit
-from test_runtime_changes import ScriptedBackend, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, revised, trigger_kind, update
 
 
 class ContextProjectionLifecycleTests(RepoCase):
@@ -18,10 +18,10 @@ class ContextProjectionLifecycleTests(RepoCase):
         def change(backend, kwargs, packet, result):
             if kwargs['role'] == 'worker' and sum(c['role'] == 'worker' for c in backend.calls) == 1:
                 result.update(status='blocked', blocker_kind='task', blockers=['Clarify implementation'],
-                              summary='Retain this candidate and refine its description')
+                              summary='Retain this candidate and add a prerequisite check')
             elif trigger_kind(kwargs, packet) == 'task' and packet['trigger']['feedback']:
                 revised(result, packet, 'Clarify implementation',
-                    updates=[{'id': 'greet', 'description': 'Implement the same greeting with clarified detail', 'add_depends_on': [], 'add_allowed_paths': [], 'add_required_commands': []}])
+                    updates=[update(packet['original_tasks'][0], commands=[READ_ONLY])])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         original = PacketBuilder.role_input

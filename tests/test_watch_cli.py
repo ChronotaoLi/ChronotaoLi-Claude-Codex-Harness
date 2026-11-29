@@ -52,17 +52,11 @@ class WatchCliTests(unittest.TestCase):
                                             "exit_code": 1})
         self.assertNotIn("error", rows[-1])
 
-    def test_a_registered_review_conclusion_is_one_more_line(self):
-        def rejected(attempt):
-            return {"attempt": attempt, "snapshot_digest": f"s{attempt}", "review_source": {"dispatch_id": f"d{attempt}"},
-                    "review": {"verdict": "request_changes", "findings": [{"id": "gate", "severity": "blocking"}]}}
-
-        five = {**self.run, "attempts": {"t": 6}, "review_history": {"t": [rejected(n) for n in range(1, 6)]}}
-        six = {**five, "review_history": {"t": [rejected(n) for n in range(1, 7)]}}
-        ledgers = [six, {**six, "goal": "not projected"},
-                   {**six, "status": "blocked", "stop": stops.make("unclassified", "untyped_harness_error",
-                                                                   data={"error_type": "HarnessError", "detail": "x"})}]
-        write_json(self.path, five)
+    def test_registering_only_a_task_constraint_is_one_more_line(self):
+        row = {"id": "task-constraints_" + "a" * 64, "sequence": 1, "task_id": "t", "summary": "Keep it minimal."}
+        constrained = {**self.run, "task_constraints": [row]}
+        ledgers = [constrained, {**constrained, "status": "blocked", "stop": stops.make(
+            "unclassified", "untyped_harness_error", data={"error_type": "HarnessError", "detail": "x"})}]
         path = self.path
         class Watcher:
             backend = "fixture"
@@ -76,15 +70,24 @@ class WatchCliTests(unittest.TestCase):
             self.assertEqual(watch_run(self.state, "run_test", stdout=output), 0)
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([row["status"] for row in rows], ["running", "running", "blocked"])
-        first, second = rows[0], rows[1]
-        self.assertEqual({key: value for key, value in first.items() if key != "convergence"},
-                         {key: value for key, value in second.items() if key != "convergence"})
-        before, after = first["convergence"]["warnings"][0], second["convergence"]["warnings"][0]
-        self.assertEqual((before["latest_review"]["attempt"], before["attempts_since_latest_review"],
-                          [item["round"] for item in before["compared_reviews"]]), (5, 1, [4, 5]))
-        self.assertEqual((after["latest_review"]["attempt"], after["attempts_since_latest_review"],
-                          [item["round"] for item in after["compared_reviews"]]), (6, 0, [5, 6]))
-        self.assertEqual(rows[2]["convergence"], second["convergence"])
+        self.assertEqual({key: value for key, value in rows[0].items() if key != "task_constraints"},
+                         {key: value for key, value in rows[1].items() if key != "task_constraints"})
+        # The same projection status shows.
+        self.assertEqual((rows[0]["task_constraints"], rows[1]["task_constraints"]),
+                         (None, cli.status_summary(constrained)["task_constraints"]))
+
+    def test_a_constraint_with_a_lone_surrogate_reaches_a_utf8_byte_stream(self):
+        row = {"id": "task-constraints_" + "a" * 64, "sequence": 1, "task_id": "t", "summary": "Keep it short \ud800"}
+        constrained = {**self.run, "status": "completed", "task_constraints": [row]}
+        write_json(self.path, constrained)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="utf-8", newline="\n")
+        self.assertEqual(watch_run(self.state, "run_test", stdout=stream), 0)
+        stream.flush()
+        lines = raw.getvalue().decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["task_constraints"], cli.status_summary(constrained)["task_constraints"])
+        self.assertEqual(json.loads(lines[0])["task_constraints"]["t"]["summary"], "Keep it short \ud800")
 
     def test_explicit_state_command_needs_no_git_repository_or_config(self):
         write_json(self.path, {**self.run, "status": "completed"})

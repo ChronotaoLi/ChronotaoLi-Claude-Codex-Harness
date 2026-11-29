@@ -6,9 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from harness.continuation import (apply_continuation, continuation_gate, packet, prepare_continuation,
-                                  record_execution_guidance, resolve_continuation)
-from harness.recovery import snapshot_digest
+from harness.continuation import apply_continuation, continuation_gate, packet, prepare_continuation, resolve_continuation
 from harness.util import HarnessError, write_json
 from test_harness import add_worker_dispatch
 
@@ -128,47 +126,6 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(self.context.run['attempts']['task'], 2)
         self.assertTrue(Path(first['artifact']).exists())
 
-    def guidance(self):
-        path = self.root / 'guidance.json'
-        write_json(path, {'task_id': 'task', 'source_dispatch_id': 'worker1',
-            'source_snapshot_digest': snapshot_digest(self.candidate), 'summary': 'Check the rollback path before expensive verification.'})
-        return path
-
-    def test_guidance_is_bound_and_permission_neutral(self):
-        self.record()
-        config = deepcopy(self.context.config)
-        row = record_execution_guidance(self.context, self.guidance())
-        self.assertEqual(packet(self.context, 'task')['execution_guidance'][0]['id'], row['id'])
-        self.assertEqual(self.context.config, config)
-        self.assertIsNotNone(continuation_gate(self.context))
-        Path(row['artifact']).write_text('{}')
-        with self.assertRaises(HarnessError):
-            packet(self.context)
-
-    def test_guidance_rejects_live_dispatch_or_stale_candidate(self):
-        self.record()
-        path = self.guidance()
-        self.context.run['status'] = 'running'
-        with self.assertRaisesRegex(HarnessError, 'safe'):
-            record_execution_guidance(self.context, path)
-        self.context.run['status'] = 'blocked'
-        self.candidate['files']['code'] = 'changed'
-        with self.assertRaisesRegex(HarnessError, 'candidate'):
-            record_execution_guidance(self.context, path)
-
-    def test_guidance_feedback_requires_recorded_source_snapshot(self):
-        self.record()
-        self.context.run['continuation_history'] = []
-        self.context.run['pending_continuation'] = None
-        self.context.run['feedback'] = {'task_id': 'task',
-            'worker_artifact': self.source['artifact'],
-            'worker_artifact_digest': self.source['artifact_digest']}
-        path = self.guidance()
-        with self.assertRaisesRegex(HarnessError, 'candidate lacks authoritative'):
-            record_execution_guidance(self.context, path)
-        self.context.run['feedback']['snapshot_digest'] = snapshot_digest(self.candidate)
-        self.assertIsNotNone(record_execution_guidance(self.context, path))
-
     def test_invalid_pending_pointer_and_symlink_source_block_projection(self):
         row = self.record()
         self.context.run['pending_continuation'] = 'missing'
@@ -182,13 +139,6 @@ class ContinuationTests(unittest.TestCase):
         source.symlink_to(other)
         with self.assertRaisesRegex(HarnessError, 'symlink'):
             continuation_gate(self.context)
-
-    def test_guidance_does_not_trust_unbound_original_bytes(self):
-        self.record()
-        self.context.run['continuation_history'] = []
-        self.context.run['pending_continuation'] = None
-        with self.assertRaisesRegex(HarnessError, 'authoritative'):
-            record_execution_guidance(self.context, self.guidance())
 
 
 if __name__ == '__main__':

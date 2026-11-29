@@ -655,6 +655,8 @@ class RuntimeTests(RepoCase):
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_failed_review_uses_new_worker_and_reviewer(self):
+        from test_runtime_changes import finding, set_review   # test_runtime_changes imports this module
+
         class RejectOnce(DemoBackend):
             count = 0
             def invoke(self, **kwargs):
@@ -662,10 +664,8 @@ class RuntimeTests(RepoCase):
                 if kwargs["role"] == "reviewer" and kwargs["kind"] == "review":
                     self.count += 1
                     if self.count == 1:
-                        value.update(verdict="request_changes", findings=[{
-                            "id": "edge-case", "severity": "blocking", "category": "evidence",
-                            "location": "hello.py", "message": "Please inspect edge case",
-                            "evidence": ["The first review requests an additional check."]}])
+                        set_review(value, [finding(location="hello.py", message="Please inspect edge case",
+                                                   evidence=["The first review requests an additional check."])])
                 return value
         engine = self.engine(RejectOnce())
         result = engine.start("Implement greet")

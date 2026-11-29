@@ -11,6 +11,7 @@ from harness.config import Config, RESUME_INCREASES
 from harness.contracts import REVIEW, WORK, envelope, validate
 from harness.shared import toml_value
 from harness.util import HarnessError, read_json, write_json
+from test_runtime_changes import review_output
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,8 +391,7 @@ class ConfigChangesTests(unittest.TestCase):
                 self.assertEqual(read_json(job / "provider-schema.json"), wire)
                 self.assertEqual(schema, original)
         duplicate_keys = {"task_id": "task-exact", "dispatch_id": "dispatch-exact",
-                          "verdict": "approve", "summary": "Checked sources", "findings": [],
-                          "approved_memory_keys": ["same", "same"]}
+                          **review_output(summary="Checked sources", approved_memory_keys=["same", "same"])}
         with self.assertRaisesRegex(HarnessError, "duplicate entries"):
             validate(duplicate_keys, schema)
         proposal = {"key": "storage", "abstract": "Storage", "content": "SQLite", "source_paths": ["store.py"]}
@@ -407,8 +407,7 @@ class ConfigChangesTests(unittest.TestCase):
         job.mkdir(parents=True)
         schema = envelope(REVIEW, "task-exact", "dispatch-exact")
         response = {"task_id": "task-exact", "dispatch_id": "dispatch-exact",
-                    "verdict": "approve", "summary": "Offline adapter test", "findings": [],
-                    "approved_memory_keys": []}
+                    **review_output(summary="Offline adapter test", approved_memory_keys=[])}
 
         def simulated_process(*args, **kwargs):
             write_json(job / "response.json", response)

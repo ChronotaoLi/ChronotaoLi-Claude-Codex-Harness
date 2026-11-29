@@ -1,5 +1,6 @@
 from harness.adapters import DemoBackend
 from test_harness import RepoCase
+from test_runtime_changes import finding, set_review
 
 
 class ProposedKnowledge(DemoBackend):
@@ -50,11 +51,8 @@ class MemoryPipelineTests(RepoCase):
                 result = super().invoke(**kwargs)
                 if kwargs["kind"] == "review":
                     if backend.attempts == 1:
-                        result.update(verdict="request_changes", findings=[{
-                            "id": "coverage", "severity": "blocking", "category": "evidence",
-                            "location": "hello.py", "message": "Check greeting behavior again",
-                            "evidence": ["First review requires an additional independent check."],
-                        }])
+                        set_review(result, [finding(id="coverage", location="hello.py", message="Check greeting behavior again",
+                                                    evidence=["First review requires an additional independent check."])])
                     else:
                         result["approved_memory_keys"] = []
                 return result

@@ -24,11 +24,12 @@ from harness.budgets import work_attempts
 from harness.process_runtime import ProcessOutcome
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json, write_json
+from harness.versions import RUN_SCHEMA_VERSION
 from test_state_files import held_lock
 from test_decide import DecideCase, Script, ask, block_first, blocked_by_task, implement, task
 from test_harness import (ROOT, RepoCase, cli_notice, continues_without_stop, no_command_exit, refused_by_cli, scratch,
                           run_cli, walk_exit, walk_notice_exit, write_operator_config, write_project_config)
-from test_runtime_changes import ScriptedBackend, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
 def plan():
@@ -142,6 +143,7 @@ ROW_COVERAGE = {
                         "test_candidate_special_files.CandidateSpecialFileTests."
                         "test_tracked_fifo_recovers_with_a_fresh_worker"),
     "redo-exhausted": Row(("invalid_output", "redo_exhausted"), RUN, "test_stop_exits.ExitRowTests.test_redo_exhausted"),
+    "review-conflict": Row(("review_conflict", "unresolved_veto"), RUN, "test_stop_exits.ExitRowTests.test_review_conflict"),
     "invalid-original-changed": Row(("evidence", "runtime_integrity"), RUN,
                                     "test_stop_exits.ExitRowTests.test_invalid_original_changed"),
     "head-changed": Row(("workspace_mismatch", "head_changed"), OPERATION, "test_stop_exits.WorkspaceRowTests.test_head_changed"),
@@ -212,6 +214,12 @@ def saved(directory):
     return read_json(Path(directory) / "state.json")
 
 
+def constraint_file(case, task_id="greet"):
+    path = scratch(case) / "constraint.json"
+    write_json(path, {"task_id": task_id, "summary": "Keep greet to one line."})
+    return path
+
+
 class PlanRowTests(RepoCase):
     def test_plan_file(self):
         bad = plan()
@@ -259,7 +267,7 @@ class PlanRowTests(RepoCase):
                 original = copy.deepcopy(packet["original_tasks"][0])
                 revised(result, packet, "Add a prerequisite with its own command",
                         new_tasks=[{**original, "id": "prep", "required_commands": [command]}],
-                        updates=[{"id": "greet", "description": original["description"], "add_depends_on": ["prep"], "add_allowed_paths": [], "add_required_commands": []}],
+                        updates=[update(original, deps=["prep"])],
                         selected="prep", instruction="Prepare first")
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
@@ -323,21 +331,32 @@ class ExitRowTests(RepoCase):
         return backend, engine, worker
 
     def test_environment_blocked(self):
-        for exit_number in (0, 1):
-            with self.subTest(exit=["plain resume", "--environment-update"][exit_number]):
-                if exit_number:
+        for number, command in enumerate(("resume {run}", "resume {run} --environment-update FILE", "constrain {run} FILE")):
+            with self.subTest(exit=command):
+                if number:
                     self.setUp()
                 backend, engine, worker = self.blocked_by_environment()
                 update = scratch(self) / "update.json"
                 write_json(update, {"schema_version": 1, "task_id": "greet", "blocker_dispatch_id": worker["id"],
                                     "summary": "Docker restarted"})
+                before = saved(engine.directory)
+                registers = command.startswith("constrain")
                 after = walk_exit(self, engine.directory, ("environment", "worker_blocked"), backend=backend,
-                                  choose=exit_number, fill={"FILE": update} if exit_number else None,
-                                  expect_status="completed")
+                                  choose=stops.project_ledger(before)["exits"].index(command.format(run=before["id"])),
+                                  fill={"FILE": constraint_file(self) if registers else update} if "FILE" in command else None,
+                                  expect_status="blocked" if registers else "completed")
+                if registers:
+                    # It only registers: the same stop, one more record, no new dispatch.
+                    self.assertEqual((after["stop"], len(after["task_constraints"]), after["dispatches"]),
+                                     (before["stop"], 1, before["dispatches"]))
+                    # Its audit scene counts work attempts as the budget does: the exempted blocker spent none.
+                    self.assertEqual((after["task_constraints"][0]["scene"]["work_attempts"], work_attempts(before)["greet"],
+                                      after["attempts"]["greet"]), (0, 0, 1))
+                    continue
                 workers = [d for d in after["dispatches"] if d["role"] == "worker"]
                 # Same task, a fresh worker; the exempted blocker spent no work attempt.
                 self.assertEqual((len(workers), work_attempts(after)), (2, {"greet": 1}))
-                self.assertEqual(len(after["environment_updates"]), exit_number)
+                self.assertEqual(len(after["environment_updates"]), number)
 
     def test_command_exit(self):
         import uuid
@@ -373,21 +392,50 @@ class ExitRowTests(RepoCase):
         walk_exit(self, engine.directory, ("invalid_output", "redo_exhausted"), backend=backend,
                   expect_status="completed")
 
+    def test_review_conflict(self):
+        """The accept exit is the full command: the stop's request_id is the conflict identity."""
+        def unqualified_veto_first(backend, kwargs, packet, result):
+            if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
+                set_review(result, [finding(evidence=[])])
+        backend, engine = self.blocked(change=unqualified_veto_first)
+        exits = stops.project_ledger(saved(engine.directory))["exits"]
+        after = walk_exit(self, engine.directory, ("review_conflict", "unresolved_veto"), backend=backend,
+                          expect_status="completed", choose=next(i for i, text in enumerate(exits) if "--accept-review" in text))
+        self.assertIn("greet", after["accepted"])
+
     def test_interrupted(self):
         def interrupt_once(backend, kwargs, packet):
             if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
                 raise KeyboardInterrupt
         backend, engine = self.blocked(before=interrupt_once)
         state = saved(engine.directory)
+        exits = stops.project_ledger(state)["exits"]
         # A simulated call leaves its exit unconfirmed: abandon is not listed until resume confirms it.
-        self.assertEqual(stops.project_ledger(state)["exits"], [f"resume {state['id']}"])
+        self.assertEqual(exits, [f"resume {state['id']}", f"resume {state['id']} --no-dispatch"])
         # Resume reports the exact dispatch to confirm; that exit then completes the run.
         walk_exit(self, engine.directory, ("interrupted", "signal"), backend=backend, expect_code=3,
-                  expect_status="interrupted")
+                  expect_status="interrupted", choose=exits.index(f"resume {state['id']}"))
         code, errors = run_cli(self, backend, ["resume", state["id"]])
         notice = cli_notice(errors)
         self.assertEqual((code, notice["kind"]), (3, "process_unconfirmed"))
         self.assertEqual(run_cli(self, backend, shlex.split(notice["exits"][0]))[0], 0)
+        self.assertEqual(saved(engine.directory)["status"], "completed")
+
+    def test_interrupted_settles_without_dispatch(self):
+        from harness.finalization import FinalAcceptance
+        backend = ScriptedBackend()
+        engine = self.engine(backend)
+        with patch.object(FinalAcceptance, "final_review", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            engine.start("Implement greet", plan())
+        state = saved(engine.directory)
+        self.assertIs(state["stop"]["data"]["exits_confirmed"], True)
+        exits, calls = stops.project_ledger(state)["exits"], len(backend.calls)
+        # The settle-only exit verifies the whole run, then pauses before the review it would dispatch.
+        after = walk_exit(self, engine.directory, ("interrupted", "signal"), backend=backend, expect_status="paused",
+                          choose=exits.index(f"resume {state['id']} --no-dispatch"))
+        self.assertEqual((len(backend.calls), "stop" in after, after["final_history"][-1]["phase"]), (calls, False, "reviewing"))
+        self.assertEqual(run_cli(self, backend, ["resume", state["id"]])[0], 0)
         self.assertEqual(saved(engine.directory)["status"], "completed")
 
     def test_invalid_original_changed(self):
@@ -617,10 +665,10 @@ class WorkspaceRowTests(RepoCase):
 
         def revise_once(backend, kwargs, packet, result):
             if kwargs["role"] == "worker" and sum(c["role"] == "worker" for c in backend.calls) == 1:
-                result.update(status="blocked", blocker_kind="task", blockers=["The description is ambiguous"])
+                result.update(status="blocked", blocker_kind="task", blockers=["A prerequisite check is missing"])
             elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"]:
                 revised(result, packet, "Clarify", selected="greet",
-                        updates=[{"id": "greet", "description": "Implement greet(name) precisely", "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
         backend = ScriptedBackend(revise_once)
         engine = self.engine(backend)
         change, fired = after_save(engine, lambda run: "pending_revision" in run, lambda: self.commit_in(engine.worktree))
@@ -633,7 +681,7 @@ class WorkspaceRowTests(RepoCase):
         after = walk_exit(self, engine.directory, ("workspace_mismatch", "head_changed"), backend=backend,
                           expect_status="completed")
         self.assertEqual(len(after["plan_history"]), 2)  # the revision was published
-        self.assertEqual(after["tasks"][0]["description"], "Implement greet(name) precisely")
+        self.assertEqual(after["tasks"][0]["required_commands"], [READ_ONLY])
 
     def test_directive_mismatch(self):
         from test_description_replan import DescriptionReplanTests as Fixture
@@ -690,7 +738,7 @@ class WorkspaceRowTests(RepoCase):
 
         def reject_final(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         backend = ScriptedBackend(reject_final)
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):
@@ -809,7 +857,7 @@ class OperationRowTests(RepoCase):
         before = path.read_bytes()
         notice = refused_by_cli(self, backend, ["resume", engine.run["id"]], ("unsupported_ledger", "ledger_version"), 2)
         no_command_exit(self, notice, ("unsupported_ledger", "ledger_version"))
-        self.assertEqual((notice["data"]["schema_version"], notice["data"]["supported"]), (19, 20))
+        self.assertEqual((notice["data"]["schema_version"], notice["data"]["supported"]), (19, RUN_SCHEMA_VERSION))
         for argv in (["abandon", engine.run["id"]], ["status", engine.run["id"]]):
             self.assertEqual(run_cli(self, backend, argv)[0], 2, argv)
         self.assertEqual(run_cli(self, backend, ["cleanup-run", engine.run["id"]])[0], 1)
@@ -1068,6 +1116,67 @@ class NonStopRowTests(RepoCase):
         self.assertEqual(result["decision_requests"], [])
 
 
+class ConstrainExitTests(RepoCase):
+    """The constrain exit of each row that lists it, chosen by its command: it only registers.
+
+    The next state is the same stop with one more task-constraint record and no model call;
+    environment-blocked walks it in its row test above.
+    """
+
+    def stopped(self, change, **runtime):
+        self.config.data["runtime"].update(runtime)
+        backend = ScriptedBackend(change)
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", plan())
+        return backend, engine
+
+    def registers(self, backend, engine, row):
+        before, calls = saved(engine.directory), len(backend.calls)
+        after = walk_exit(self, engine.directory, row, backend=backend, expect_status="blocked",
+                          choose=stops.project_ledger(before)["exits"].index(f"constrain {before['id']} FILE"),
+                          fill={"FILE": constraint_file(self)})
+        self.assertEqual((after["stop"], len(after["task_constraints"]), after["attempts"], len(backend.calls)),
+                         (before["stop"], len(before["task_constraints"]) + 1, before["attempts"], calls))
+        return after
+
+    @staticmethod
+    def worker_once(**fields):
+        def change(backend, kwargs, packet, result):
+            if kwargs["role"] == "worker" and sum(c["role"] == "worker" for c in backend.calls) == 1:
+                result.update(fields)
+        return change
+
+    def test_task_attempts(self):
+        def reject(backend, kwargs, packet, result):
+            if kwargs["kind"] == "review":
+                set_review(result, [finding()])
+        backend, engine = self.stopped(reject, max_attempts=1)
+        self.registers(backend, engine, ("budget", "task_attempts"))
+
+    def test_continuation_commands(self):
+        command = {"cwd": ".", "argv": [sys.executable, "-c", "print('focused fixture')"]}
+        backend, engine = self.stopped(self.worker_once(
+            status="blocked", blocker_kind="continuation", blockers=["Need execution prerequisites"],
+            continuation_request={"kind": "commands", "commands": [command], "minimum_timeout_seconds": 0,
+                                  "reason": "Finish the retained candidate"}))
+        self.registers(backend, engine, ("continuation", "commands_required"))
+
+    def test_continuation_timeout(self):
+        minimum = self.config.data["runtime"]["agent_timeout_seconds"] + 60
+        backend, engine = self.stopped(self.worker_once(
+            status="blocked", blocker_kind="continuation", blockers=["Need more time"],
+            continuation_request={"kind": "budget", "commands": [], "minimum_timeout_seconds": minimum,
+                                  "reason": "Finish the retained candidate"}))
+        self.registers(backend, engine, ("continuation", "timeout_required"))
+
+    def test_invalid_blocker_environment(self):
+        backend, engine = self.stopped(self.worker_once(
+            status="blocked", blocker_kind="environment", blockers=["Need a choice"], summary="x" * 32001))
+        self.assertIs(saved(engine.directory)["stop"]["data"]["invalid_output"], True)
+        self.registers(backend, engine, ("environment", "worker_blocked"))
+
+
 class RefusalRowTests(RepoCase):
     def blocked(self):
         self.config.data["runtime"]["max_agent_dispatches"] = 1
@@ -1090,6 +1199,11 @@ class RefusalRowTests(RepoCase):
         backend, engine = self.blocked()
         self.assertEqual(run_cli(self, backend, ["abandon", engine.run["id"]])[0], 0)
         before = (engine.directory / "state.json").read_bytes()
+        # A constrain refusal names the stage it met and the task it was for.
+        refusal = refused_by_cli(self, backend, ["constrain", engine.run["id"], str(constraint_file(self))],
+                                 ("invalid_input", "run_state"), 2)
+        self.assertEqual((refusal["data"], refusal["source"]), ({"status": "abandoned", "stage": "terminal"}, {"task_id": "greet"}))
+        self.assertEqual((engine.directory / "state.json").read_bytes(), before)
         notice = refused_by_cli(self, backend, ["resume", engine.run["id"]], ("invalid_input", "run_state"), 2)
         self.assertEqual(notice["data"]["status"], "abandoned")
         # The listed exit only reads the run's state.

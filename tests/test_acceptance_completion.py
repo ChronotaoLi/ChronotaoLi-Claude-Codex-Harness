@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from test_harness import ROOT, RepoCase, after_save, crash_point
 from test_memory_pipeline import ProposedKnowledge
+from test_runtime_changes import finding
 
 
 class AcceptanceCompletionTests(RepoCase):
@@ -89,12 +90,12 @@ class AcceptanceCompletionTests(RepoCase):
                 result = super().invoke(**kwargs)
                 if kwargs["kind"] == "review":
                     result["summary"] = "s" * 4000
-                    result["findings"] = [{
-                        "id": str(index) + "f" * (96 - len(str(index))),
-                        "severity": "advisory", "category": "evidence",
-                        "location": "l" * 4000, "message": "m" * 4000,
-                        "evidence": ["e" * 4000 for _ in range(20)],
-                    } for index in range(30)]
+                    result["findings"] = [finding("advisory", id=str(index) + "f" * (96 - len(str(index))),
+                                                  location="l" * 300, message="m" * 500,
+                                                  evidence=["e" * 4000 for _ in range(20)],
+                                                  basis={"kind": "candidate", "ref": "r" * 300, "quote": "q" * 300},
+                                                  suggestion="s" * 600)
+                                          for index in range(30)]
                 return result
 
         engine = self.engine(MaximumReview())

@@ -12,10 +12,12 @@ from unittest.mock import patch
 
 from harness import git, state_files, stops
 from harness.adapters import CLIBackend, DemoBackend
+from harness.contracts import review_approved
 from harness.planning import DECIDE_KEY
 from harness.util import HarnessError, ProcessTimeout, json_bytes, read_json, write_json
 from test_harness import ROOT, RepoCase
 from test_readonly_settlement import TerminalCLI, stop_pair, tree_bytes
+from test_runtime_changes import finding, set_review
 from test_state_files import FakeOs
 
 
@@ -49,8 +51,8 @@ class LocalProvider(DemoBackend):
             value = super().invoke(**{**kwargs, "job": Path(temp)})
         if output == "ask":
             value.update(action="ask", reason="Which interface should the task keep?", new_tasks=[])
-        if output == "request_changes":
-            value.update(verdict="request_changes")
+        if output == "reject":
+            set_review(value, [finding()])
         if self.change_head:
             git.git(kwargs["cwd"], "-c", "user.name=Test", "-c", "user.email=test@localhost",
                     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Unexpected change")
@@ -131,17 +133,17 @@ class ReturnSettlementTests(RepoCase):
         cases = [
             ("decide", "codex", "ask", False, ("operator_decision", "answer_required")),
             ("decide", "claude", "revise", True, None),
-            ("review", "codex", "request_changes", False, ("budget", "agent_dispatches")),
+            ("review", "codex", "reject", False, ("budget", "agent_dispatches")),
             ("final_review", "codex", "approve", False, None),
         ]
-        for kind, provider, verdict, pause, stop in cases:
-            with self.subTest(kind=kind, provider=provider, verdict=verdict):
+        for kind, provider, output, pause, stop in cases:
+            with self.subTest(kind=kind, provider=provider, output=output):
                 self.config.data["runtime"]["max_agent_dispatches"] = 2 if kind == "review" else 8
-                baseline = self.provider(kind, provider, [verdict])
+                baseline = self.provider(kind, provider, [output])
                 self.settled(lambda: self.start(baseline, pause=pause), stop)
                 baseline_job = baseline.calls(kind)[0]
                 original = (baseline_job / "returned-result.json").read_bytes()
-                backend = self.provider(kind, provider, [verdict])
+                backend = self.provider(kind, provider, [output])
                 runtime, job = self.kill_before_result(backend, pause=pause)
                 calls = backend.calls()
                 self.settled(lambda: runtime.resume(runtime.run["id"]), stop)
@@ -153,16 +155,16 @@ class ReturnSettlementTests(RepoCase):
                         expected = (baseline_job / name).read_bytes().replace(baseline_job.name.encode(), job.name.encode())
                         self.assertEqual((job / name).read_bytes(), expected)
                 saved = self.saved(runtime)
-                if verdict == "ask":
+                if output == "ask":
                     self.assertEqual(saved["decision_requests"][0]["source"]["dispatch_id"], job.name)
                     self.assertEqual(saved["commander_receipts"], {})
-                elif verdict == "revise":
+                elif output == "revise":
                     self.assertEqual(len(saved["plan_history"]), 1)
                     plan = read_json(Path(saved["plan_history"][0]["artifact"]))
                     self.assertEqual(plan["source"]["dispatch_id"], job.name)
-                elif verdict == "request_changes":
+                elif output == "reject":
                     review = saved["review_history"]["greet"][0]
-                    self.assertEqual((review["dispatch_id"], review["review"]["verdict"]), (job.name, verdict))
+                    self.assertEqual((review["dispatch_id"], review_approved(review["review"])), (job.name, False))
                 else:
                     self.assertEqual(saved["status"], "completed")
                     source = saved["final_history"][0]["review_source"]
@@ -271,7 +273,7 @@ class ReturnSettlementTests(RepoCase):
         self.assertNotIn("retry_of", new)
 
     def test_recoverable_task_review_is_retained_when_candidate_changes(self):
-        backend = self.provider("review", "codex", ["request_changes"])
+        backend = self.provider("review", "codex", ["reject"])
         runtime, job = self.kill_before_result(backend)
         candidate = runtime.worktree / "hello.py"
         candidate.write_text(candidate.read_text() + "# changed after review\n")
@@ -315,7 +317,7 @@ class ReturnSettlementTests(RepoCase):
                 if case == "marker removed":
                     (job / "terminal-capture.json").unlink()
                 if case == "terminal changed":
-                    (job / "response.json").write_bytes(b'{"verdict":"approve"}')
+                    (job / "response.json").write_bytes(b'{"summary":"changed"}')
                 expected = ("evidence", "runtime_integrity" if case == "marker present" else "process_incomplete")
                 before = tree_bytes(job)
                 loaded = self.loaded(backend, initial["id"])

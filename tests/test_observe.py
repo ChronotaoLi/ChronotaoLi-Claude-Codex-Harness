@@ -791,9 +791,7 @@ def written_summary(goal):
     return {"id": "run_same", "status": "running", "goal": goal, "branch": "harness/run_same", "worktree": "/tmp/worktree",
             "current_task": None, "accepted_tasks": ["greet"],
             "budgets": {"attempts": {"greet": 1}, "agent_dispatches": 1, "work_attempts": {"greet": 1}, "attempts_total": 1},
-            "convergence": {"advisory_only": True, "warnings": [], "truncated": False,
-                            "suggestion": "核对反复出现的问题、任务范围及方案复杂度，再决定是否继续；提示不改变预算、权限或验收。"},
-            "review_rounds": {"read_only": True, "cause": "unknown", "tasks": {}},
+            "rework": {"source": "ledger", "tasks": {}, "final": None},
             "ledger_stage": {"step": "between_steps", "task_id": None, "attempt": None, "role": None, "kind": None,
                              "dispatch_id": None, "process_state": None},
             "budget_explanation": {
@@ -1039,8 +1037,8 @@ class PathPolicyTests(unittest.TestCase):
 
 # One file in every place the runtime writes evidence at the top of a run directory.
 RUN_EVIDENCE = ("workspace-inputs.json", "workspace-inputs-manifest.json", "continuations/c1.json",
-                "continuation-rejections/r1.json", "execution-guidance/g1.json", "proposal-rejections/p1.json",
-                "input-indexes/i1.json", "finding-progress/indexes/f1.json", "preflight/greet/1/result.json",
+                "continuation-rejections/r1.json", "task-constraints/t1.json", "proposal-rejections/p1.json",
+                "input-indexes/i1.json", "preflight/greet/1/result.json",
                 "checkpoints/batches/b1.json", "checkpoints/indexes/x1.json", "environment/indexes/e1.json")
 
 

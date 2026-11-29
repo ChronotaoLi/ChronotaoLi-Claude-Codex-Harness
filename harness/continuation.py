@@ -1,4 +1,4 @@
-"""Sourced, permission-neutral continuation and operator execution constraints.
+"""Sourced, permission-neutral continuation and its operator rejection.
 
 The scheduler owns exit confirmation, budget accounting and fresh dispatches.
 These functions retain evidence and gate eligibility; they never call a model.
@@ -11,7 +11,7 @@ from pathlib import Path
 from . import git, stops
 from .worker_receipts import read_worker_source
 from .commands import available_through
-from .recovery import RECOVERY_BUSY_KEYS, bound_result, evidence_path, returned_result_files, run_files, snapshot_digest
+from .recovery import RECOVERY_BUSY_KEYS, bound_result, run_files, snapshot_digest
 from .runtime_evidence import optional_bytes
 from .util import EvidenceError, HarnessError, dump, write_json
 
@@ -95,15 +95,6 @@ def _records(context, category, key):
         if row.get('task_id') not in {t['id'] for t in context.run['tasks']}:
             raise HarnessError('evidence target task unknown')
         result = read_worker_source(context, row['task_id'], row['source'])
-        if category == 'execution-guidance':
-            value = row.get('input')
-            if (not isinstance(value, dict) or set(value) != {'task_id', 'source_dispatch_id', 'source_snapshot_digest', 'summary'}
-                    or value.get('task_id') != row['task_id']
-                    or value.get('source_dispatch_id') != row['source']['dispatch_id']
-                    or value.get('source_snapshot_digest') != row['snapshot_digest']
-                    or not isinstance(value.get('summary'), str) or not value['summary'].strip()
-                    or len(value['summary']) > 4000 or '\0' in value['summary']):
-                raise HarnessError('execution guidance source bindings invalid')
         if category == 'continuations' and (result.get('continuation_request') != row.get('request')
                 or result.get('status') != 'blocked' or result.get('blocker_kind') != 'continuation'):
             raise HarnessError('continuation source no longer matches request')
@@ -202,7 +193,7 @@ def resolve_continuation(context, current_snapshot=None):
 
 
 def _read_input(path, keys, text_key, label):
-    """Read one operator input file; its two readers classify the failures with their own option."""
+    """Read one operator input file; the reader classifies the failures with its own option."""
     def unique(pairs):
         value = {}
         for key, item in pairs:
@@ -223,16 +214,7 @@ def _read_input(path, keys, text_key, label):
     for key in keys:
         if not isinstance(value[key], str) or not value[key].strip() or '\0' in value[key] or len(value[key]) > (4000 if key == text_key else 120):
             raise HarnessError(f'{label} text invalid')
-    digest = value.get('source_snapshot_digest')
-    if digest is not None and (len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest)):
-        raise HarnessError(f'{label} snapshot digest invalid')
     return value
-
-
-@stops.classifies("invalid_input", "input_schema", data={"option": "--execution-guidance"})
-def read_execution_guidance(path):
-    return _read_input(path, {'task_id', 'source_dispatch_id', 'source_snapshot_digest', 'summary'},
-                       'summary', 'execution guidance')
 
 
 def _revision_directive(row):
@@ -313,12 +295,13 @@ def validate_continuation_rejection(context, current_snapshot=None, worker_task=
     return active
 
 
-REQUEST_PREFIXES = ('proposal', 'continuations')
+REQUEST_PREFIXES = ('proposal', 'continuations', 'conflict')
 
 
 @stops.classifies("invalid_input", "input_schema", data={"option": "--reject-request"})
 def read_request_rejection(path):
-    """``{request_id, reason}``: a returned commander proposal (``proposal_``) or the pending continuation."""
+    """``{request_id, reason}``: a returned commander proposal (``proposal_``), the pending continuation, or the
+    approval of a review conflict (``conflict_``)."""
     value = _read_input(path, {'request_id', 'reason'}, 'reason', 'request rejection')
     prefix, _, digest = value['request_id'].rpartition('_')
     if prefix not in REQUEST_PREFIXES or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
@@ -372,70 +355,18 @@ def publish_continuation_rejection(context, prepared):
     return deepcopy(rejection)
 
 
-def record_execution_guidance(context, path, current_snapshot=None, *, value=None):
-    """``value`` is the file resume already read (one read, before any write); else the file is read here."""
-    value = read_execution_guidance(path) if value is None else value
-    records = _records(context, 'execution-guidance', 'execution_guidance')
-    task_id = value['task_id']
-    if (context.run.get('status') in ('completed', 'abandoned', 'running')
-            or context.run.get('current_task') != task_id or task_id in context.run['accepted']
-            or any(context.run.get(k) for k in RECOVERY_BUSY_KEYS)):
-        raise HarnessError('execution guidance requires a safe pending task boundary', stop=stops.make('invalid_input', 'run_state', data={'status': context.run.get('status')}))
-    source = {'dispatch_id': value['source_dispatch_id'], 'artifact': str(Path(context.directory) / 'dispatches' / value['source_dispatch_id'] / 'returned-result.json')}
-    files = returned_result_files(context, source['dispatch_id'])
-    evidence_path(files, source)
-    outcome = files.digest(())
-    outcome.evidence(source)
-    source['artifact_digest'] = outcome.digest
-    # Require an existing authoritative digest; never bless edited source bytes.
-    continuation_records = _records(context, 'continuations', 'continuation_history')
-    links = [r['source'] for r in continuation_records]
-    feedback = context.run.get('feedback') or {}
-    if feedback.get('task_id') == task_id:
-        links.append({'dispatch_id': value['source_dispatch_id'], 'artifact': feedback.get('worker_artifact'), 'artifact_digest': feedback.get('worker_artifact_digest')})
-    if source not in links:
-        raise HarnessError('execution guidance source lacks authoritative binding', stop=stops.make('invalid_input', 'stale_request', data={'option': '--execution-guidance'}))
-    read_worker_source(context, task_id, source)
-    position = next(i for i, d in enumerate(context.run['dispatches']) if d['id'] == source['dispatch_id'])
-    if any(d.get('invoked', True) for d in context.run['dispatches'][position + 1:]):
-        raise HarnessError('execution guidance source superseded', stop=stops.make('invalid_input', 'stale_request', data={'option': '--execution-guidance'}))
-    snapshot = current_snapshot if current_snapshot is not None else _snapshot(context)
-    bound_digests = [r['snapshot_digest'] for r in continuation_records if r['source'] == source]
-    if feedback.get('task_id') == task_id and feedback.get('snapshot_digest'):
-        bound_digests.append(feedback['snapshot_digest'])
-    if feedback.get('task_id') == task_id and feedback.get('snapshot') is not None:
-        bound_digests.append(snapshot_digest(feedback['snapshot']))
-    if value['source_snapshot_digest'] not in bound_digests:
-        raise HarnessError('execution guidance source candidate lacks authoritative binding', stop=stops.make('invalid_input', 'stale_request', data={'option': '--execution-guidance'}))
-    if snapshot_digest(snapshot) != value['source_snapshot_digest']:
-        raise HarnessError('execution guidance candidate changed', stop=stops.make('invalid_input', 'stale_request', data={'option': '--execution-guidance'}))
-    for old in records:
-        if old['input'] == value:
-            return old
-    record = dict(run_id=context.run['id'], sequence=len(records) + 1, task_id=task_id,
-                  source=source, snapshot=deepcopy(snapshot), snapshot_digest=snapshot_digest(snapshot), input=value)
-    with stops.classify('invalid_input', 'conflicting_retry', data={'option': '--execution-guidance'}):
-        row = _write(context, 'execution-guidance', record)
-    context.run['execution_guidance'] = [*records, row]
-    context.save()
-    return deepcopy(row)
-
-
 def packet(context, task_id=None):
     continuations = _records(context, 'continuations', 'continuation_history')
     rejections, active = _rejections(context, continuations)
-    guidance = _records(context, 'execution-guidance', 'execution_guidance')
     pending = context.run.get('pending_continuation')
     if pending is not None and pending not in {r['id'] for r in continuations}:
         raise EvidenceError('pending continuation pointer invalid', stop=stops.make('evidence', 'runtime_integrity'))
     relevant = lambda row: task_id is None or row['task_id'] == task_id
     def reference(row):
         return {k: deepcopy(v) for k, v in row.items() if k != 'directive'}
-    relevant_guidance = [reference(r) for r in guidance if relevant(r)]
     resolutions = {r['continuation_id']: {'status': 'rejected', 'rejection_id': r['id']} for r in rejections}
     return {'continuation_history': [{**reference(r), **({'resolution': resolutions[r['id']]} if r['id'] in resolutions else {})}
                                     for r in continuations if relevant(r)],
             'pending_continuation': context.run.get('pending_continuation'),
             **({'continuation_rejections': [reference(r) for r in rejections if relevant(r)],
-                'active_continuation_rejection': active['id'] if active and relevant(active) else None} if rejections else {}),
-            'execution_guidance': relevant_guidance}
+                'active_continuation_rejection': active['id'] if active and relevant(active) else None} if rejections else {})}

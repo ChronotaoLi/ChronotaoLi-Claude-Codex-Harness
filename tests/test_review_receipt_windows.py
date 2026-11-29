@@ -4,7 +4,7 @@ from unittest.mock import patch
 from harness import stops
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, crash_after_save, review_bound
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 class ReviewReceiptWindowTests(RepoCase):
@@ -32,7 +32,7 @@ class ReviewReceiptWindowTests(RepoCase):
     def test_rejection_written_before_receipt_save_is_revalidated_without_reroll(self):
         def reject_first(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(call["kind"] == "final_review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
 
         backend = ScriptedBackend(reject_first)
         engine = self.engine(backend)

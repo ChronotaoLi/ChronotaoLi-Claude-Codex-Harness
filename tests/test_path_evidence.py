@@ -7,10 +7,11 @@ import unittest
 from unittest.mock import patch
 
 from harness import git
+from harness.contracts import review_approved
 from harness.path_evidence import project_paths, validate_indexes
 from harness.util import HarnessError, dump, read_json
 from test_harness import RepoCase, ROOT, after_save
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 def resolved(packet, value):
@@ -193,7 +194,7 @@ class PathEvidenceLifecycleTests(RepoCase):
                     self.assertEqual(len(packet['path_evidence_indexes']), 1)
                     diffs.append(Path(packet['diff_artifact']).read_bytes())
                     if len(diffs) == 1:
-                        result.update(verdict='request_changes', findings=[finding()])
+                        set_review(result, [finding()])
                         self.assertEqual(engine.run['accepted'], {})
                 else:
                     diff = Path(packet['diff_artifact']).read_bytes()
@@ -215,9 +216,11 @@ class PathEvidenceLifecycleTests(RepoCase):
         result = engine.resume(ident)
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(result['attempts'], {'greet': 3})
-        self.assertEqual([r['review']['verdict'] for r in result['review_history']['greet']], ['request_changes', 'approve'])
+        self.assertEqual([review_approved(r['review']) for r in result['review_history']['greet']], [False, True])
         self.assertNotEqual(diffs[0], diffs[1])
-        self.assertLess(max(sizes), 32000)
+        # The largest prompt stays small: the thousand paths stay in their index. Measured on the merged tree with a
+        # 116- and a 215-character temporary directory: 33.8K and 35.1K.
+        self.assertLess(max(sizes), 36500)
         self.assertTrue(all(model == self.config.role(role, 'astra') for role, model in models))
         ids = [d['id'] for d in result['dispatches']]
         self.assertEqual(len(ids), len(set(ids)))

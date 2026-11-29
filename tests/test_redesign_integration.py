@@ -2,10 +2,12 @@ import hashlib
 import json
 import sys
 
+from harness import stops
 from harness.cli import status_summary
+from harness.contracts import review_approved
 from harness.util import HarnessError, read_json, write_json
 from test_harness import RepoCase, ROOT, walk_exit
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 class RedesignIntegrationTests(RepoCase):
@@ -89,27 +91,30 @@ class RedesignIntegrationTests(RepoCase):
         self.assertEqual(len(result["continuation_history"]), 1)
         self.assertEqual(sum(row["role"] == "worker" for row in result["dispatches"]), 2)
 
-    def test_guidance_and_grants_are_distinct_on_resume(self):
+    def test_constraint_and_grants_are_distinct(self):
         backend, command = self.waiting_backend()
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):
             engine.start("Implement greet", self.plan())
-        source = engine.run["continuation_history"][-1]
-        guidance = self.repo / "guidance.json"
-        write_json(guidance, {"task_id": "greet", "source_dispatch_id": source["source"]["dispatch_id"],
-                             "source_snapshot_digest": source["snapshot_digest"],
-                             "summary": "Use focused checks; runtime owns complete formal gates."})
+        summary = "Use focused checks; runtime owns complete formal gates."
         calls = len(backend.calls)
-        with self.assertRaises(HarnessError):
-            self.engine(backend).resume(engine.run["id"], execution_guidance=guidance)
+        row = self.engine(backend).constrain(engine.run["id"], {"task_id": "greet", "summary": summary})["constraint"]
         self.assertEqual(len(backend.calls), calls)
         self.assertNotIn(command, self.config.data["permissions"]["worker_commands"])
+        # The constraint grants no command: the continuation still stops for its grant.
+        with self.assertRaises(HarnessError):
+            self.engine(backend).resume(engine.run["id"])
+        stopped = read_json(engine.directory / "state.json")
+        self.assertEqual((stopped["stop"]["kind"], stopped["stop"]["reason"]), ("continuation", "commands_required"))
+        self.assertEqual(len(backend.calls), calls)
+        # The grant replaces no constraint: the fresh worker gets both.
         self.config.data["permissions"]["worker_commands"].append(command)
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["task_constraints"], [row])
         worker = [call for call in backend.calls if call["role"] == "worker"][-1]
-        self.assertEqual(worker["packet"]["execution_guidance"][0]["input"]["summary"],
-                         "Use focused checks; runtime owns complete formal gates.")
+        self.assertEqual(worker["packet"]["task_constraint"], {"id": row["id"], "summary": summary})
+        self.assertIn(command, worker["packet"]["tool_constraints"]["worker_commands"])
 
     def test_missing_required_evidence_stops_before_expensive_gate(self):
         plan = self.plan()
@@ -147,19 +152,21 @@ class RedesignIntegrationTests(RepoCase):
                 return
             reviews = [call for call in backend.calls if call["kind"] == "review"]
             if len(reviews) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             else:
                 result.pop("finding_dispositions", None)
         engine = self.engine(ScriptedBackend(unresolved))
         # An approval without its required dispositions is structurally invalid: redone, never accepted.
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as raised:
             engine.start("Implement greet", self.plan())
+        self.assertEqual((stops.of(raised.exception)["kind"], stops.of(raised.exception)["reason"]),
+                         ("invalid_output", "redo_exhausted"))
         self.assertEqual(engine.run["accepted"], {})
         reviews = [d for d in engine.run["dispatches"] if d.get("kind") == "review"]
         self.assertEqual([d["status"] for d in reviews], ["completed", "invalid", "invalid"])
         self.assertEqual(reviews[2]["retry_of"], reviews[1]["id"])
-        self.assertEqual([record["review"]["verdict"] for record in engine.run["review_history"]["greet"]],
-                         ["request_changes"])
+        self.assertEqual([review_approved(record["review"]) for record in engine.run["review_history"]["greet"]],
+                         [False])
 
     def test_old_run_is_evidence_only_and_not_migrated(self):
         backend = ScriptedBackend()

@@ -15,11 +15,11 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
-from . import git, stops
+from . import git, stops, task_constraints
 from .budgets import work_attempts
 from .config import PROJECT_FILE
 from .context import compact_feedback
-from .contracts import apply_revision, DECIDE, validate_decision, validate_plan, validate_required_commands
+from .contracts import apply_revision, DECIDE, task_revision_error, validate_decision, validate_plan
 from .receipts import judged_decide, ProposalCapacityHold, ScopeHold, SuppliedPlanHold
 from .recovery import bound_result, evidence_path, returned_result_files, run_files, snapshot_digest, worker_recovery_context
 from .runtime_evidence import optional_bytes
@@ -32,9 +32,10 @@ from .util import dump, EvidenceError, HarnessError, strict_json_loads, uid, wri
 DECIDE_KEY = "commander:decide:run"
 
 
-def attempt_limit_error(task_id, limit):
-    return HarnessError(f"{task_id} 已达尝试次数上限（runtime.max_attempts 当前值 {limit}）；"
-                        "先看 status 的 convergence 与审阅轮次，必要时提高 runtime.max_attempts 后普通 resume", stop=stops.make("budget", "task_attempts", data={"config_key": "runtime.max_attempts", "limit": limit}, source={"task_id": task_id}))
+def attempt_limit_error(task_id, limit, used):
+    return HarnessError(f"{task_id} 已达尝试次数上限（已用 {used}，runtime.max_attempts 当前值 {limit}）；"
+                        f"值不值得继续先看 status RUN 的 rework.tasks.{task_id}（各次候选的规模、仍开着的问题与连续 open 的候选数、指挥每次的理由）；"
+                        "要改变做法可先 constrain RUN FILE 登记任务约束（不派发、不增加预算）；继续需提高 runtime.max_attempts 后普通 resume，或 abandon", stop=stops.make("budget", "task_attempts", data={"config_key": "runtime.max_attempts", "limit": limit, "used": used}, source={"task_id": task_id}))
 
 
 def directive_mismatch(task_id=None):
@@ -90,11 +91,28 @@ class Planner(RuntimeService):
         """A running condition (spec-6 2.3.1): the final review's required input under current configuration and records."""
         return self.services.packets.final_context_capacity(tasks, original_tasks)
 
+    def capacity_overflow(self, tasks, original_tasks=None):
+        """A plan's required overflow of the final review: (its report, the registered plan's or None), or None when it fits.
+
+        A revision's registered plan is measured on the same configuration and records and returned only when
+        it overflows too: that load is not the proposal's own and a redo of the commander's output cannot
+        remove it. A first plan has no registered plan.
+        """
+        report = self.capacity_report(tasks, original_tasks)
+        if report["status"] != "required_overflow":
+            return None
+        registered = self.capacity_report(self.context.run["tasks"]) if self.context.run["tasks"] else None
+        return report, (registered if registered and registered["status"] == "required_overflow" else None)
+
     @staticmethod
-    def capacity_error(report):
+    def largest_fields(report):
         fields = "、".join(f"{row['field']} {row['chars']}" for row in report.get("largest_fields", []))
+        return f"；最大的字段：{fields}" if fields else ""
+
+    @classmethod
+    def capacity_error(cls, report):
         return (f"计划的整体审阅必要上下文 {report['required_chars']} 字符超过预算 {report['budget_chars']}"
-                + (f"；最大的字段：{fields}" if fields else "") + "；请减少或合并任务")
+                + cls.largest_fields(report) + "；请减少或合并任务")
 
     def check_decision(self, payload, request_packet):
         """The original's contract against its frozen baseline, and its boundary gaps: (action, proposed, gaps).
@@ -102,10 +120,15 @@ class Planner(RuntimeService):
         No running condition (capacity) is consulted here; the request's own ready list is the baseline.
         """
         trigger = request_packet.get("trigger", {}) if isinstance(request_packet, dict) else {}
+        # Only a rejected review's feedback holds it under review; the commander packet has no prior_reviews to fold it into.
+        # An approval the operator rejected at a review conflict is a rejection of the same attempt.
+        feedback = trigger.get("feedback")
+        after_rejection = (trigger.get("kind") == "task" and isinstance(feedback, dict)
+                           and ("review" in feedback or "review_conflict" in feedback))
         return validate_decision(
             payload, tasks=self.context.run["tasks"], accepted=self.context.run["accepted"],
             ready=trigger.get("ready", []), gated=self.gated_tasks(),
-            scope=self.context.run["scope"], validate_tasks=self.validate_tasks)
+            scope=self.context.run["scope"], validate_tasks=self.validate_tasks, after_rejection=after_rejection)
 
     def decide_landed(self, entry):
         """Whether this decide landed: its receipt was consumed by a landing save (spec-6 2.7).
@@ -212,15 +235,26 @@ class Planner(RuntimeService):
                          + f"或拒绝：resume RUN --reject-request FILE（request_id={request_id}）；完整缺口见 status RUN",
                          stop=stop)
 
-    def capacity_hold(self, receipt, report):
-        """The stop of a judged original over the final review's capacity on a replay; the original is kept."""
+    def capacity_hold(self, receipt, report, registered):
+        """The stop of a judged original over the final review's capacity; the original is kept.
+
+        ``registered`` is the registered plan's overflowing report on the same records, or None;
+        ``registered_plan_chars`` names that load, which comes from the plan and its history, not from this proposal.
+        """
         request_id = proposal_request_id(self.context.run, receipt)
-        stop = stops.make("budget", "proposal_capacity",
-                          data={"config_key": "runtime.context_chars", "required_chars": report["required_chars"],
-                                "budget_chars": report["budget_chars"]},
+        data = {"config_key": "runtime.context_chars", "required_chars": report["required_chars"],
+                "budget_chars": report["budget_chars"]}
+        if registered is not None:
+            data["registered_plan_chars"] = registered["required_chars"]
+            cause = (f"计划的整体审阅必要上下文 {report['required_chars']} 字符超过预算 {report['budget_chars']}；"
+                     f"已登记的计划在同一历史下已需 {registered['required_chars']} 字符{self.largest_fields(registered)}；"
+                     "超出来自已登记的计划与历史，不是这次提案，重做指挥输出消除不了")
+        else:
+            cause = self.capacity_error(report)
+        stop = stops.make("budget", "proposal_capacity", data=data,
                           source={"request_id": request_id, "dispatch_id": receipt["dispatch_id"],
                                   "artifact": receipt["artifact"], "artifact_digest": receipt["artifact_digest"]})
-        return ProposalCapacityHold(self.capacity_error(report) + f"；已判定合格的提案保留（request_id={request_id}），"
+        return ProposalCapacityHold(cause + f"；已判定合格的提案保留（request_id={request_id}），"
                                     "未调用模型；提高 runtime.context_chars 后普通 resume，或 resume RUN --reject-request FILE",
                                     stop=stop)
 
@@ -244,6 +278,16 @@ class Planner(RuntimeService):
         with stops.classify("runtime_failure", "invariant"):
             gaps = proposal_gaps(run, payload)
         return receipt, payload, proposal_request_id(run, receipt), gaps
+
+    def kept_proposal(self):
+        """Whether a returned, judged, unlanded revise original is read and confirmed kept.
+
+        Any failure to tell (damaged evidence, local I/O) answers no: the order stays as it was and the replay reports it.
+        """
+        try:
+            return self.returned_proposal() is not None
+        except HarnessError:
+            return False
 
     def prepare_proposal_rejection(self, value):
         """Every check of a proposal rejection, before any write (resume step 9); returns what to publish."""
@@ -341,7 +385,9 @@ class Planner(RuntimeService):
         run["current_task"] = payload["selected_task"]
         run["pending_directive"] = {"directive": {"selected_task": payload["selected_task"], "action": "implement",
                                                   "instruction": payload["instruction"]},
-                                    "snapshot_digest": receipt["snapshot_digest"]}
+                                    "snapshot_digest": receipt["snapshot_digest"],
+                                    "source": {"dispatch_id": receipt["dispatch_id"], "action": "implement",
+                                               "reason": payload["reason"]}}
         run["commander_receipts"].pop(DECIDE_KEY)
         self.context.save()
         return False
@@ -504,12 +550,12 @@ class Planner(RuntimeService):
             print("[harness] 警告：任务范围覆盖全仓库，受保护路径仍禁止修改："
                   + json.dumps(broad, ensure_ascii=True), file=sys.stderr, flush=True)
 
-    def description_revision_task(self, previous, tasks, current):
-        """Recognize a change to the current task's description, scope or commands only (all append-only but the first)."""
+    def in_place_revision_task(self, previous, tasks, current):
+        """Recognize a revision that only appends to the current task's scope or commands."""
         if not current or current in self.context.run["accepted"] or len(previous) != len(tasks):
             return None
         changed = []
-        mutable = ("description", "allowed_paths", "required_commands")
+        mutable = ("allowed_paths", "required_commands")
         for old, new in zip(previous, tasks):
             if old != new:
                 if (old["id"] != current or new.get("id") != current
@@ -521,7 +567,7 @@ class Planner(RuntimeService):
 
     def retained(self, tasks, directive):
         current = self.context.run.get("current_task")
-        return bool(self.description_revision_task(self.context.run["tasks"], tasks, current)
+        return bool(self.in_place_revision_task(self.context.run["tasks"], tasks, current)
                     and directive["selected_task"] == current)
 
     def land_revision(self, decision):
@@ -599,7 +645,7 @@ class Planner(RuntimeService):
             run["tasks"] = deepcopy(content["tasks"])
             run["current_task"] = directive["selected_task"]
             run["pending_directive"] = {"directive": deepcopy(directive), "snapshot_digest": bound,
-                                        "revision": pending["revision"]}
+                                        "revision": pending["revision"], "source": self.revision_source(content)}
             run["feedback"] = {"revision": pending["revision"], "plan_artifact": pending["artifact"],
                                "trigger": deepcopy(content.get("trigger"))}
             if content["candidate"] != "retain":
@@ -614,6 +660,13 @@ class Planner(RuntimeService):
         return False
 
     # ---- the saved directive before a worker starts ----------------------------
+    @staticmethod
+    def revision_source(content):
+        """The decide a published revision's directive carries: its plan file's source dispatch and reason."""
+        source = content.get("source")
+        return {"dispatch_id": source.get("dispatch_id") if isinstance(source, dict) else None,
+                "action": "revise", "reason": content.get("reason")}
+
     def check_directive(self, task_id, snapshot):
         """Bind the saved directive to its task, its published plan and its candidate.
 
@@ -633,10 +686,15 @@ class Planner(RuntimeService):
             if saved["revision"] != len(history) - 1 or saved["revision"] < 1:
                 raise directive_mismatch(task_id)
             content = self.read_plan(history[saved["revision"]])
-            if content.get("directive") != directive or content.get("tasks") != run["tasks"]:
+            if (content.get("directive") != directive or content.get("tasks") != run["tasks"]
+                    or saved.get("source") != self.revision_source(content)):
                 raise directive_mismatch(task_id)
             if content.get("candidate") == "retain" and content.get("snapshot_digest") != saved["snapshot_digest"]:
                 raise directive_mismatch(task_id)
+        elif "continuation_rejection_id" not in saved and (
+                not isinstance(saved.get("source"), dict) or saved["source"].get("action") != "implement"):
+            # A continuation rejection's directive has no decide; every other one came from an implement.
+            raise directive_mismatch(task_id)
         if snapshot_digest(snapshot) != saved["snapshot_digest"]:
             raise HarnessError("待派发指令的代码快照已变化；请核对并恢复原快照", stop=stops.make("workspace_mismatch", "candidate_changed", source={"task_id": saved["directive"]["selected_task"]}))
 
@@ -652,17 +710,17 @@ class Planner(RuntimeService):
         run = self.context.run
         history = run["plan_history"]
         contents = [self.read_plan(row, f"已发布的计划文件（revision-{row['revision']}）") for row in history]
-        # Saved commands are checked again (rule 21.2): intermediate versions exist only in these files.
+        # Every version obeys the plan contract admission applied, saved commands included (rule 21.2): intermediate
+        # versions exist only in these files, and the append rule compares only well-formed, strictly typed tasks.
         for row, content in zip(history, contents):
-            label = f"已发布的计划文件（revision-{row['revision']}）"
-            tasks = content.get("tasks")
-            if not isinstance(tasks, list) or not all(isinstance(task, dict) for task in tasks):
-                raise HarnessError(f"{label}的 tasks 必须是对象数组；保留现场")
-            for task in tasks:
-                try:
-                    validate_required_commands(task)
-                except HarnessError as error:
-                    raise HarnessError(f"{label}的命令无效：{error}；保留现场") from error
+            try:
+                validate_plan({"tasks": content.get("tasks")})
+            except HarnessError as error:
+                raise HarnessError(f"已发布的计划文件（revision-{row['revision']}）不符合计划契约：{error}；保留现场") from error
+        # Admission's append-only rule, between every two adjacent versions (tasks added later included).
+        for row, before, after in zip(history[1:], contents, contents[1:]):
+            if error := task_revision_error(before["tasks"], after["tasks"]):
+                raise HarnessError(f"已发布的计划文件（revision-{row['revision']}）不符合追加规则：{error}；保留现场")
         if history and (contents[-1].get("tasks") != run["tasks"] or contents[0].get("tasks") != run["original_tasks"]):
             raise HarnessError("台账任务表与已发布的计划文件不符；保留现场，恢复计划文件或台账的原字节")
 
@@ -675,6 +733,9 @@ class Planner(RuntimeService):
                 or feedback.get("revision") != len(history) - 1 or len(history) < 2):
             return False
         content = self.read_plan(history[-1])
+        if task_constraints.revision_superseded(run, len(history) - 1, content):
+            # A task constraint voided exactly this directive; the commander decides the task again.
+            return False
         source = (content.get("source") or {}).get("dispatch_id")
         position = next((i for i, d in enumerate(run["dispatches"]) if d.get("id") == source), None)
         if position is None:

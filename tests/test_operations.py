@@ -232,9 +232,9 @@ class OperationRecordTests(OperationCase):
         self.assertEqual((record["kind"], record["status"], record["run_id"], record["exit_status"],
                           record["result_status"]), ("resume", "finished", run_id, 0, "completed"))
         self.assertEqual(record["arguments"], {
-            "run_id": run_id, "approve_plan": True, "step": False, "reverify": False,
+            "run_id": run_id, "approve_plan": True, "step": False, "no_dispatch": False, "reverify": False,
             "confirm_exited": [], "environment_update": None,
-            "operator_decision": [], "execution_guidance": None, "reject_request": None, "scope": []})
+            "operator_decision": [], "reject_request": None, "accept_review": None, "scope": []})
         self.assertIsInstance(record["run_linked_at"], float)
         self.assertEqual([event["operation_id"] for event in self.events(run_id, "run_resumed")], ["op-resume"])
         self.assertIn(notice("run_resumed", run_id, "op-resume"), errors.splitlines())

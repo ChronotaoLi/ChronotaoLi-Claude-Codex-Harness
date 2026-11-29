@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sys
 
-from . import observe, stops
+from . import observe, rework, stops
 from .util import HarnessError
 from .versions import require_current_ledger
 from .watch import RunWatcher, watching
@@ -39,12 +39,16 @@ def watch_run(state, run_id, *, follow=False, stdout=None):
                             "stop": ({key: summary["stop"][key] for key in ("kind", "reason", "title", "exit_code")}
                                      if summary.get("stop") else None),
                             "active_dispatches": active[:20],
-                            "active_dispatch_count": len(active), "convergence": summary["convergence"],
+                            "active_dispatch_count": len(active),
+                            "rework": rework.watch_view(summary),
                             # A recorded quota wait (still running): when it ends and which window, not a liveness proof.
                             "quota_wait": ({key: summary["quota_wait"][key] for key in ("window", "until", "recorded_at")}
                                            if summary.get("quota_wait") else None),
+                            "task_constraints": summary.get("task_constraints"),
                             "process_observation": "ledger_only"}
-                encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+                # Ledger strings can hold lone surrogates; escape them as util.dump does so UTF-8 stdout can write the line.
+                encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode(
+                    "utf-8", errors="backslashreplace").decode("utf-8")
                 if encoded != previous:
                     print(encoded, file=stdout, flush=True)
                     previous = encoded

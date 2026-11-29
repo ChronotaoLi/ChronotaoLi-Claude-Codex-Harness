@@ -194,14 +194,14 @@ class InterruptedCommandTests(OperationCase):
         self.assertEqual(json.loads(output)["status"], "abandoned")
         self.assertEqual(len(backend.calls), 1)
         self.assertEqual((saved["stop"]["data"]["exits_confirmed"], projection["exits"]),
-                         (False, [f"resume {run_id}"]))
+                         (False, [f"resume {run_id}", f"resume {run_id} --no-dispatch"]))
 
     def test_settled_command_confirms_interrupt_and_allows_abandon(self):
         backend, saved, projection = self.run_interrupted_worker(self.settled)
         run_id = saved["id"]
         self.assertIs(saved["stop"]["data"]["exits_confirmed"], True)
-        self.assertEqual(projection["exits"], [f"resume {run_id}", f"abandon {run_id}"])
-        code, output, errors = self.invoke(projection["exits"][-1].split(), backend)
+        self.assertEqual(projection["exits"], [f"resume {run_id}", f"resume {run_id} --no-dispatch", f"abandon {run_id}"])
+        code, output, errors = self.invoke(["abandon", run_id], backend)
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output)["status"], "abandoned")
         self.assertNotIn("stop", self.ledger(run_id))
@@ -210,7 +210,7 @@ class InterruptedCommandTests(OperationCase):
     def test_unexpected_exit_check_exception_preserves_interrupt_without_confirmation(self):
         _, saved, projection = self.run_interrupted_worker(self.settled, gate_error=OSError("exit check failed"))
         self.assertEqual((saved["stop"]["data"]["exits_confirmed"], projection["exits"]),
-                         (False, [f"resume {saved['id']}"]))
+                         (False, [f"resume {saved['id']}", f"resume {saved['id']} --no-dispatch"]))
 
     def test_interrupt_without_dispatches_confirms_exits(self):
         engine = self.engine()

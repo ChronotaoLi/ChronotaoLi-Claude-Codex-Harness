@@ -7,15 +7,13 @@ from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 
-from . import checkout_identity, cleanup, git, interrupts, stops
+from . import checkout_identity, cleanup, git, interrupts, review_conflicts, stops
 from .context import compact_checks, compact_feedback
-from .contracts import (
-    REVIEW, REVIEW_OPTIONAL, core_schema, core_value, envelope, judge_review, review_approved, review_schema, review_veto,
-    validate_structure,
-)
+from .contracts import REVIEW, REVIEW_OPTIONAL, core_schema, core_value, review_approved, validate_structure
 from .recovery import bound_bytes, decode_evidence_json, evidence_json, evidence_path, run_files, snapshot_digest
 from .review_progress import (
-    batch_after, bind_review_source, entries, validate_review_source, required_findings, disposition_gaps, require_saved_batch,
+    batch_after, bind_review_source, entries, kept_original, validate_review_source, required_findings,
+    require_saved_batch,
 )
 from .services import RuntimeService
 from .verification import checks_failed
@@ -56,7 +54,7 @@ def needs_decision(record, reverify):
     """A same-snapshot rejection, or a non-timeout failure not being re-verified, needs a decide."""
     if record is None:
         return False
-    if record["status"] in ("rejected", "invalid_rejected"):
+    if record["status"] in ("rejected", "left_rejected"):
         return True
     return record["status"] == "verification_failed" and record["failure_kind"] != "timeout" and not reverify
 
@@ -70,7 +68,7 @@ _CONCLUDED = (*_VERIFIED, "required_findings", "review", "review_source")
 FINAL_STATES = {("running", "verifying"): (), ("running", "reviewing"): (*_VERIFIED, "required_findings"),
                 ("verification_failed", "finished"): (*_VERIFIED, "failure_kind", "verification_failures"),
                 ("approved", "finished"): _CONCLUDED, ("rejected", "finished"): _CONCLUDED,
-                ("invalid_rejected", "finished"): _CONCLUDED,
+                ("left_rejected", "finished"): _CONCLUDED,
                 ("invalidated", "finished"): (*_VERIFIED, "required_findings", "review_source", "reason")}
 
 
@@ -148,6 +146,38 @@ def _matching_approvals(history, digest, commit, tree):
             and record["head"] == commit and record["tree"] == tree]
 
 
+def releasable(context, digest, commit, tree):
+    """This snapshot's approvals if they complete the run once the release gate lets the last one go, else None.
+
+    Read only: the completion gate and an operator's choice on a whole-run conflict derive the same answer. Each
+    approved record is authenticated and its mapping rechecked as the batch after everything before it, its own
+    approved batches included; then one traversal of the whole history (approval contracts and copies are checked
+    inside it) must leave nothing this snapshot lacks a resolution for. Findings reported since on another snapshot
+    are not an error: a new attempt reviews them.
+    """
+    run, files = context.run, run_files(context)
+    history = run["final_history"]
+    approved = _matching_approvals(history, digest, commit, tree)
+    if not approved:
+        return None
+    for index, item in approved:
+        if item["attempt"] != index + 1:
+            raise EvidenceError("整体批准的编号与台账位置不符；保留原证据，禁止完成 run",
+                                stop=stops.make("evidence", "runtime_integrity", source={"artifact": item["artifact"]}))
+        validate_review_source(run, "final", item, kind="final_review", files=files, candidate_digest=digest)
+        # The attempt as it was when its last batch was computed: running, with its approved batches.
+        before = {"status": "running", "snapshot_digest": digest, "approved_batches": item.get("approved_batches")}
+        if required_findings(run, "final", digest, files=files, whole_run=True,
+                             records=[*history[:index], before]) != item.get("required_findings"):
+            raise HarnessError("整体批准缺少历史阻断问题的独立解决处置；禁止完成 run", stop=stops.make("runtime_failure", "invariant"))
+    if required_findings(run, "final", digest, files=files, whole_run=True):
+        return None
+    # The release gate reads a settled history: a returned whole-run review not yet judged may veto this snapshot.
+    if FINAL_RECEIPT in run["review_receipts"]:
+        return None
+    return approved
+
+
 def _verification_mode(run):
     return "fresh_checkout" if run["config_snapshot"]["verification"]["fresh_checkout"] else "run_worktree"
 
@@ -221,30 +251,14 @@ class FinalAcceptance(RuntimeService):
                              artifact=str(artifact), worktree=result["worktree"])
 
     def completion_gate(self, digest, commit, tree):
-        """Return the result identity for this snapshot if its approvals complete the run.
+        """Return the result identity for this snapshot if its approvals complete the run (``releasable``).
 
-        Each approved record is authenticated and its mapping rechecked as the
-        batch after everything before it, its own approved batches included;
-        then one traversal of the whole history (approval contracts and copies
-        are checked inside it) must leave nothing this snapshot lacks a
-        resolution for. Findings reported
-        since on another snapshot are not an error: a new attempt reviews them.
+        The last approval of this snapshot is released only when no veto on it is unresolved, or the operator
+        accepted the conflict; an approval earlier than such a veto is reviewed again (final_review).
         """
-        history = self.context.run["final_history"]
-        approved = _matching_approvals(history, digest, commit, tree)
-        if not approved:
-            return False
-        for index, item in approved:
-            if item["attempt"] != index + 1:
-                raise EvidenceError("整体批准的编号与台账位置不符；保留原证据，禁止完成 run",
-                                    stop=stops.make("evidence", "runtime_integrity", source={"artifact": item["artifact"]}))
-            validate_review_source(self.context.run, "final", item, kind="final_review", files=run_files(self.context), candidate_digest=digest)
-            # The attempt as it was when its last batch was computed: running, with its approved batches.
-            before = {"status": "running", "snapshot_digest": digest, "approved_batches": item.get("approved_batches")}
-            if required_findings(self.context.run, "final", digest, files=run_files(self.context), whole_run=True,
-                                 records=[*history[:index], before]) != item.get("required_findings"):
-                raise HarnessError("整体批准缺少历史阻断问题的独立解决处置；禁止完成 run", stop=stops.make("runtime_failure", "invariant"))
-        if required_findings(self.context.run, "final", digest, files=run_files(self.context), whole_run=True):
+        approved = releasable(self.context, digest, commit, tree)
+        if approved is None or review_conflicts.release(self.context, "final_review", "final", digest,
+                                                        approved[-1][1]["review_source"]) == review_conflicts.HELD:
             return False
         return {"commit": commit, "tree": tree, "snapshot_digest": digest,
                 "attempts": [item["attempt"] for _, item in approved],
@@ -273,7 +287,7 @@ class FinalAcceptance(RuntimeService):
         except (ValueError, UnicodeError, RecursionError):
             shape = None
         # Only a necessary condition, so that the attempt's own record costs no further read.
-        if not isinstance(shape, dict) or shape.get("status") not in ("invalidated", "invalid_rejected"):
+        if not isinstance(shape, dict) or shape.get("status") not in ("invalidated", "left_rejected"):
             return None
         return receipt, on_disk
 
@@ -288,31 +302,26 @@ class FinalAcceptance(RuntimeService):
                            receipt, "审阅", bind=bind)
 
     def _left_record(self, record, receipt, raw, digest):
-        required = record["required_findings"]
         dispatch_id = receipt["dispatch_id"]
-        try:
-            result = json.loads(raw)
-        except (ValueError, UnicodeError):
-            result = None
+        result = kept_original(raw)
+        # Under the request the dispatch froze: a written leave's recomputation and abandon's check judge the same.
+        judgment = self.services.receipts.review_judgment(receipt, result)
         updated = {**deepcopy(record), "phase": "finished", "status": "invalidated",
                    "review_source": {"dispatch_id": dispatch_id, "artifact": receipt["artifact"],
                                      "artifact_digest": digest, "snapshot_digest": record["snapshot_digest"]},
                    "reason": "候选已离开；原结果仅作待复核证据，不构成任何快照的批准"}
-        if not isinstance(result, dict):
-            updated["validation_error"] = "review result is not a JSON object"
+        if not judgment.readable:
+            updated["validation_error"] = str(judgment.error)
         else:
-            judgment = judge_review(result, envelope(review_schema(required), "final", dispatch_id))
-            if judgment.state == "invalid" and not judgment.readable:
+            updated["review"] = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
+            if judgment.error is not None:
                 updated["validation_error"] = str(judgment.error)
-            else:
-                updated["review"] = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
-                if judgment.error is not None:
-                    updated["validation_error"] = str(judgment.error)
-                if review_veto(result):
-                    updated.update(status="invalid_rejected", reason="候选已离开；已返回的拒绝仍是对它审阅的快照的否决")
-                # Authenticated as every later traversal will: a record none would accept is never written.
-                validate_review_source(self.context.run, "final", updated, kind="final_review", files=run_files(self.context),
-                                       candidate_digest=record["snapshot_digest"])
+            elif not review_approved(result):
+                # Only a qualified rejection stays a decision on its snapshot; anything else is evidence only.
+                updated.update(status="left_rejected", reason="候选已离开；合格的拒绝仍是对它审阅的快照的否决")
+            # Authenticated as every later traversal will: a record none would accept is never written.
+            validate_review_source(self.context.run, "final", updated, kind="final_review", files=run_files(self.context),
+                                   candidate_digest=record["snapshot_digest"])
         return updated
 
     def _written_record(self, receipt, on_disk):
@@ -434,7 +443,7 @@ class FinalAcceptance(RuntimeService):
         same_snapshot = [item for item in history
                          if item["snapshot_digest"] == digest and item["head"] == snapshot["head"]]
         rejected = next((item for item in reversed(same_snapshot)
-                         if item["status"] in ("rejected", "invalid_rejected")), None)
+                         if item["status"] in ("rejected", "left_rejected")), None)
         if rejected:
             # The scheduler routes this snapshot to a decide; the review is never redrawn.
             raise HarnessError("整体审阅已拒绝同一代码快照；必须先通过修正任务，不能恢复后重复抽取审阅", stop=stops.make("runtime_failure", "invariant"))
@@ -525,34 +534,31 @@ class FinalAcceptance(RuntimeService):
         if record["phase"] == "reviewing":
             # The verdict is durable: first entry and recovery try to reclaim at this one point.
             self.reclaim_verified_checkout(record)
-            changed_paths = git.range_paths(worktree, self.context.run["base_commit"], commit, binding=binding).split("\0")
+            changed_paths = [path for path in git.range_paths(worktree, self.context.run["base_commit"], commit,
+                                                              binding=binding).split("\0") if path]
             if "required_findings" not in record:
                 raise HarnessError("整体审阅缺少必需问题对照；保留证据", stop=stops.make("runtime_failure", "invariant"))
             required = record["required_findings"]
             # The saved mapping is rechecked against the history before its review is dispatched or replayed.
             require_saved_batch(self.context.run, "final", digest, required, files=run_files(self.context), whole_run=True, records=history,
                                 receipt=self.context.run.get("review_receipts", {}).get("reviewer:final_review:final"))
-            review, diagnostics = self.services.receipts.dispatch_review("final_review", "final",
+            review = self.services.receipts.dispatch_review("final_review", "final",
                      self.services.packets.final_review_packet(
                          checks=checks, diff_artifact=record["diff_artifact"],
                          changed_paths=changed_paths, ignored_paths=self.context.ignored_inventory(),
                          history=history[:-1], required=required),
                      required=required)
             source = bind_review_source(self.context, "final_review", "final", review, digest)
-            discard_memory = not diagnostics
-            disposition_errors = disposition_gaps(review, required)
-            if disposition_errors:
-                diagnostics = {**diagnostics, "disposition_errors": disposition_errors}
             if self.context.snapshot() != snapshot:
                 raise HarnessError("整体审阅后文件发生变化；禁止完成 run", stop=stops.make("runtime_failure", "invariant"))
-            approved = not diagnostics and review_approved(review)
+            approved = review_approved(review)
             batch = {"dispatch_id": source["dispatch_id"], "required_findings": deepcopy(required),
                      "review": review, "review_source": source}
             # Computed before any record change: a failed read leaves nothing half-done.
             remaining = (batch_after(self.context.run, "final", digest, required, files=run_files(self.context), whole_run=True, records=[
                 *history[:-1], {**record, "approved_batches": [*record["approved_batches"], batch]}])
                 if approved else [])
-            if discard_memory and not remaining:
+            if not remaining:
                 # The whole-run review approves no memory; any approvals are discarded (R8).
                 self.services.tasks.approved_memory_keys("final", review, [])
             # The record file is written first; the ledger advances only after
@@ -563,7 +569,7 @@ class FinalAcceptance(RuntimeService):
                            "required_findings": remaining}
             else:
                 updated = {**deepcopy(record), "review_source": source, "review": review, "phase": "finished",
-                           "status": "approved" if approved else "rejected", **diagnostics}
+                           "status": "approved" if approved else "rejected"}
                 feedback = None if approved else {"final_review": feedback_view(updated)}
             write_json(folder / "final.json", updated)
             with self.context.publish():

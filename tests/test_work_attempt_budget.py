@@ -8,7 +8,7 @@ from harness.budgets import work_attempts
 from harness.cli import status_summary
 from harness.util import HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, after_save, prepared_entry
-from test_runtime_changes import ScriptedBackend, finding
+from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
 class WorkAttemptBudgetTests(RepoCase):
@@ -105,7 +105,7 @@ class WorkAttemptBudgetTests(RepoCase):
 
         def reject(backend, kwargs, packet, result):
             if kwargs["kind"] == "review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
 
         backend.change = reject
         with self.assertRaisesRegex(HarnessError, "尝试次数上限"):

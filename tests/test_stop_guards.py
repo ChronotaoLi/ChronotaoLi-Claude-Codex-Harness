@@ -23,7 +23,7 @@ from harness.util import EvidenceError, HarnessError, ProcessStartError, Process
 from test_decide import DecideCase, Script, ask, block_first, blocked_by_task, implement, task
 from test_harness import (ROOT, RepoCase, cli_notice, crash_after_save, no_command_exit, refused_by_cli, run_cli,
                           scratch)
-from test_runtime_changes import ScriptedBackend
+from test_runtime_changes import ScriptedBackend, set_review
 from test_stop_exits import final_answer, final_failure_scenario
 import test_checkpoint_declaration_failures as _checkpoints
 import test_decide_recovery as _ask_recovery
@@ -54,7 +54,7 @@ class RegistryGuard(unittest.TestCase):
                     "config_mismatch": 2, "unsupported_ledger": 2}
         # 53 from step 4, four provider types from step 5, six scope boundary types from step 6,
         # one transport failure type, one configuration file type, one special file type
-        self.assertEqual(len(stops.REGISTRY), 66)
+        self.assertEqual(len(stops.REGISTRY), 67)
         for (kind, reason), entry in stops.REGISTRY.items():
             with self.subTest(row=(kind, reason)):
                 self.assertEqual(entry["exit_code"], expected.get(kind, 3))
@@ -70,7 +70,7 @@ class RegistryGuard(unittest.TestCase):
 # ---- G6: no runtime code reads the ledger's stop ------------------------------------------
 WRITERS = {("workflow.py", "stop"), ("scheduler.py", "_execute_until_terminal"), ("cli.py", "status_summary")}
 DELETERS = {("scheduler.py", "_execute_until_terminal"), ("run_lifecycle.py", "abandon_locked")}
-OUTPUT_KEYS = {("cli.py", "stop_notice"), ("operations.py", "create")}
+OUTPUT_KEYS = {("cli.py", "stop_notice"), ("operations.py", "create"), ("task_constraints.py", "publish")}
 READERS = {("observe.py", "_operation_summary")}  # projections and records only
 WRITTEN_LEAVE_ERROR_ASSIGNMENT = ast.dump(ast.parse("""
 leave_error = {"stop": f"{value['kind']}/{value['reason']}",
@@ -252,9 +252,11 @@ class DegradedStops(unittest.TestCase):
 
     def test_an_interrupt_without_the_exit_fact_lists_resume_only(self):
         value = stops.of(KeyboardInterrupt())
-        self.assertEqual((value["kind"], stops.project(value, "run_x")["exits"]), ("interrupted", ["resume run_x"]))
+        self.assertEqual((value["kind"], stops.project(value, "run_x")["exits"]),
+                         ("interrupted", ["resume run_x", "resume run_x --no-dispatch"]))
         confirmed = stops.make("interrupted", "signal", data={"exits_confirmed": True})
-        self.assertEqual(stops.project(confirmed, "run_x")["exits"], ["resume run_x", "abandon run_x"])
+        self.assertEqual(stops.project(confirmed, "run_x")["exits"],
+                         ["resume run_x", "resume run_x --no-dispatch", "abandon run_x"])
 
     def test_scope_args_exits_render_operator_entries(self):
         """{field:scope_args} (spec-6 5.6): every listed --scope value is an operator entry, the suggestion unchanged."""
@@ -831,7 +833,7 @@ class PreflightRefusals(RepoCase):
                   "decision": "continue", "summary": "Use the documented greeting."}
         paths = {"continue": answer, "stop": {**answer, "decision": "stop"},
                  "stale": {**answer, "request_id": "request_" + "0" * 64},
-                 "update": {"schema_version": 1}, "guidance": {"task_id": "greet"},
+                 "update": {"schema_version": 1},
                  "rejection": {"request_id": "continuations_" + "0" * 64, "reason": "Not this request."}}
         for name, value in paths.items():
             write_json(folder / f"{name}.json", value)
@@ -904,9 +906,6 @@ class PreflightRefusals(RepoCase):
         cases = [
             # (name, setup, undo, argv, row, exit code, audited)
             ("--reverify with --environment-update", None, None, ["--reverify", "--environment-update", files["update"]],
-             ("invalid_input", "incompatible_options"), 2, False),
-            ("--execution-guidance with --operator-decision", None, None,
-             ["--execution-guidance", files["guidance"], "--operator-decision", files["continue"]],
              ("invalid_input", "incompatible_options"), 2, False),
             ("--reject-request with --reverify", None, None, ["--reject-request", files["rejection"], "--reverify"],
              ("invalid_input", "incompatible_options"), 2, False),
@@ -1097,12 +1096,18 @@ class FileInputRefusals(RepoCase):
         self.config.data["runtime"]["max_agent_dispatches"] = 50
         state = engine.directory / "state.json"
         before = state.read_bytes()
-        for option in ("--operator-decision", "--environment-update", "--execution-guidance", "--reject-request"):
+        for option in ("--operator-decision", "--environment-update", "--reject-request"):
             for name, path in self.broken_files().items():
                 with self.subTest(option=option, file=name):
                     notice = refused_by_cli(self, backend, ["resume", engine.run["id"], option, str(path)],
                                             ("invalid_input", "input_schema"), 2)
                     self.assertEqual((notice["data"]["option"], state.read_bytes()), (option, before))
+        # The constrain command's file: the same refusal, before its Runtime exists.
+        for name, path in self.broken_files().items():
+            with self.subTest(option="constrain", file=name):
+                notice = refused_by_cli(self, backend, ["constrain", engine.run["id"], str(path)],
+                                        ("invalid_input", "input_schema"), 2)
+                self.assertEqual((notice["data"]["option"], state.read_bytes()), ("constrain FILE", before))
 
     def test_plan_file_is_refused_before_a_run_exists(self):
         for name, path in self.broken_files().items():
@@ -1363,7 +1368,7 @@ class AnswerWithReverify(RepoCase):
 
         def reject_final(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
         backend = ScriptedBackend(reject_final)
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):

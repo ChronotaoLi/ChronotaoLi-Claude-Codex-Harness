@@ -8,9 +8,10 @@ from typing import Literal
 
 from . import git, stops
 from .adapters import CLIBackend, UndecodableOutput, result_kind
-from .contracts import envelope, judge_review, review_schema, validate
+from .contracts import envelope, review_schema, validate
 from .provider_failures import LIMIT
-from .recovery import bound_bytes, bound_result, evidence_path, snapshot_digest
+from .recovery import bound_bytes, bound_result, evidence_path, run_files, snapshot_digest
+from .review_progress import _frozen_judgment, frozen_request, require_frozen_rows
 from .services import RuntimeService
 from .state_files import StateFiles
 from .util import EvidenceError, HarnessError, strict_json_loads, write_json
@@ -21,7 +22,7 @@ ERROR_EXCERPT_CHARS = 2000
 
 
 class InvalidOutput(HarnessError):
-    """A returned output failed its contract and no veto can be read from it.
+    """A returned output failed its contract and is not routed: a commander's without a readable veto, any review's.
 
     Raised only after its dispatch entry is recorded invalid and its receipt is
     consumed in one save; the dispatcher then redoes it once or stops.
@@ -58,19 +59,6 @@ class Decision:
     def __init__(self, payload, proposed=None, veto=None, candidate_changed=False):
         self.payload, self.proposed, self.veto = payload, proposed, veto
         self.candidate_changed = candidate_changed
-
-
-class InvalidReviewRejection(HarnessError):
-    """An attributable rejection is evidence, never a validated approval."""
-
-    def __init__(self, review, receipt, error):
-        super().__init__(str(error))
-        self.review = {k: v for k, v in review.items() if k not in ("task_id", "dispatch_id")}
-        self.diagnostics = {"status": "invalid_rejected", "validation_error": str(error),
-                            "returned_artifact": receipt["artifact"],
-                            "artifact_digest": receipt["artifact_digest"],
-                            "dispatch_id": receipt["dispatch_id"]}
-
 
 
 def judged_decide(entry):
@@ -359,7 +347,7 @@ class ResultReceipts(RuntimeService):
         self.context.save()
 
     def record_invalid(self, key, error, *, source=None):
-        """Record an output without a readable veto and consume its receipt in one save.
+        """Record an invalid output (InvalidOutput) and consume its receipt in one save.
 
         ``source``: an undecodable provider file with the digest of the bytes the judgment read
         (``UndecodableOutput``), never read again here; otherwise the receipt's returned result.
@@ -367,6 +355,8 @@ class ResultReceipts(RuntimeService):
         field = "commander_receipts" if key.startswith("commander:") else "review_receipts"
         receipt = self.context.run[field][key]
         entry = next(d for d in self.context.run["dispatches"] if d["id"] == receipt["dispatch_id"])
+        if field == "review_receipts":
+            self.review_request(receipt)
         if source is None:
             source = {"artifact": receipt["artifact"], "artifact_digest": receipt["artifact_digest"]}
         entry.update(status="invalid", error=str(error), invalid_output=source)
@@ -398,8 +388,9 @@ class ResultReceipts(RuntimeService):
         receipt; the original's contract depends on it and its frozen baseline
         only, so it can fail only on the first judgment (then invalid output); a
         proposal missing only scope is held; the final review's capacity is a
-        running condition: invalid on the first judgment, a kept proposal on a
-        replay. A judged original's entry is ``completed`` while its receipt stays.
+        running condition: invalid on the first judgment unless a revision's
+        registered plan overflows too, else (and on a replay) a kept proposal. A
+        judged original's entry is ``completed`` while its receipt stays.
         """
         receipt = self.context.run["commander_receipts"][key]
         self.validate_terminal_capture(receipt)
@@ -447,19 +438,22 @@ class ResultReceipts(RuntimeService):
                 raise self.record_invalid(key, error) from error
             if action == "revise":
                 original = proposed if not self.context.run["tasks"] else None
-                if not judged:
-                    # First judgment: an oversized plan is invalid output, before any hold.
-                    report = planning.capacity_report(proposed, original)
-                    if report["status"] == "required_overflow":
-                        raise self.record_invalid(key, planning.capacity_error(report))
+                overflow = None if judged else planning.capacity_overflow(proposed, original)
+                if overflow and overflow[1] is None:
+                    # First judgment: a first plan, or a revision oversized beyond the registered plan, is invalid output, before any hold.
+                    raise self.record_invalid(key, planning.capacity_error(overflow[0]))
                 if gaps:
                     if not judged or "error" in entry:
                         self.judged(entry)
                     raise planning.hold_stop(receipt, payload, gaps, proposed)
                 if judged:
-                    report = planning.capacity_report(proposed, original)
-                    if report["status"] == "required_overflow":
-                        raise planning.capacity_hold(receipt, report)
+                    overflow = planning.capacity_overflow(proposed, original)
+                if overflow:
+                    # Kept on a replay, and on a first judgment when the registered plan overflows the same
+                    # records too: no redo of the commander's output removes that load.
+                    if not judged:
+                        self.judged(entry)
+                    raise planning.capacity_hold(receipt, *overflow)
         entry["status"] = "completed"
         entry.pop("error", None)
         self.context.save()
@@ -504,8 +498,8 @@ class ResultReceipts(RuntimeService):
         return (git.head(self.context.worktree, binding=self.context.run["worktree_binding"]) != self.context.run["expected_head"]
                 or snapshot_digest(self.context.snapshot()) != receipt["snapshot_digest"])
 
-    def finish_review_receipt(self, key, schema):
-        """Judge a returned review without treating unvalidated JSON as approval."""
+    def finish_review_receipt(self, key):
+        """Judge a returned review, under the contract its dispatch froze, without treating unvalidated JSON as approval."""
         receipt = self.context.run["review_receipts"][key]
         self.validate_terminal_capture(receipt)
         entry = next(d for d in self.context.run["dispatches"] if d["id"] == receipt["dispatch_id"])
@@ -515,26 +509,50 @@ class ResultReceipts(RuntimeService):
                 or snapshot_digest(self.context.snapshot()) != receipt["snapshot_digest"]):
             raise HarnessError("审阅期间或之后修改了代码/HEAD；原审阅结果不能用于当前快照", stop=stops.make("workspace_mismatch", "candidate_changed", source={"dispatch_id": entry["id"]}))
         self.context.ensure_exited()
-        judgment = judge_review(result, envelope(schema, entry["task_id"], entry["id"]))
-        if judgment.state == "invalid":
+        # Any output that fails the whole contract is invalid output: redone once, never handed to a worker.
+        judgment = self.review_judgment(receipt, result)
+        if judgment.state != "valid":
             raise self.record_invalid(key, judgment.error) from judgment.error
-        rejection = InvalidReviewRejection(result, receipt, judgment.error) if judgment.state == "veto" else None
-        entry["status"] = "invalid_rejected" if rejection else "completed"
-        if rejection:
-            entry["error"] = str(rejection)
-        else:
-            entry.pop("error", None)
+        entry["status"] = "completed"
+        entry.pop("error", None)
         self.context.save()
-        if rejection:
-            self.observe_invalid(entry)
-            self.context.ensure_exited()
-            raise rejection
         return {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
 
+    def _frozen_batch(self, receipt):
+        """A returned review's dispatch ID and the mapping its batch saved; the receipt names its entry's frozen request."""
+        run = self.context.run
+        entry = next(d for d in run["dispatches"] if d["id"] == receipt["dispatch_id"])
+        if receipt.get("review_request") != entry.get("review_request"):
+            raise EvidenceError("审阅回执与派发条目的冻结请求引用不符；保留证据",
+                                stop=stops.make("evidence", "runtime_integrity", source={"dispatch_id": entry["id"]}))
+        batch = run["final_history"][-1] if entry["kind"] == "final_review" else run["pending_task"]
+        return entry["id"], batch.get("required_findings")
+
+    def review_request(self, receipt):
+        """The request a returned review's dispatch froze, checked whatever its original holds.
+
+        The one entry before a returned review is recorded invalid or its receipt
+        consumed, and the checks of every judgment (review_judgment): undecodable
+        bytes and a non-object are checked like a review. The receipt must name its
+        dispatch entry's reference, and the batch's saved mapping the delivered rows.
+        Anything missing or different stops with the receipt kept: nothing is
+        recorded, redone or called.
+        """
+        dispatch_id, rows = self._frozen_batch(receipt)
+        request = frozen_request(self.context.run, dispatch_id, files=run_files(self.context))
+        require_frozen_rows(request, rows, dispatch_id=dispatch_id)
+        return request
+
+    def review_judgment(self, receipt, original):
+        """Judge a returned review (first judgment, replay, kept as invalidated or left) under its frozen request."""
+        dispatch_id, rows = self._frozen_batch(receipt)
+        request, judgment = _frozen_judgment(self.context.run, dispatch_id, original, files=run_files(self.context))
+        require_frozen_rows(request, rows, dispatch_id=dispatch_id)
+        return judgment
+
     def dispatch_review(self, kind, task_id, packet, task=None, *, required):
-        """Dispatch one review whose runtime-keyed dispositions follow its saved mapping."""
-        try:
-            review = self.services.dispatch.dispatch("reviewer", kind, task_id, review_schema(required), packet, task)
-        except InvalidReviewRejection as rejection:
-            return rejection.review, rejection.diagnostics
-        return review, {}
+        """Dispatch one review whose runtime-keyed dispositions follow its saved mapping.
+
+        The contract is computed only for a new call; a returned review is judged by its frozen request.
+        """
+        return self.services.dispatch.dispatch("reviewer", kind, task_id, lambda: review_schema(required), packet, task)

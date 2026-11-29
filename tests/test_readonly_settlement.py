@@ -28,7 +28,7 @@ class TerminalCLI(DemoBackend):
         result = {"action": "ask", "question": "Synthetic question",
                   "dispatch_id": job.name, "task_id": "run"}
         if role == "reviewer":
-            result = {"verdict": "request_changes", "dispatch_id": job.name, "task_id": "greet"}
+            result = {"summary": "Synthetic review", "findings": [], "dispatch_id": job.name, "task_id": "greet"}
         raw = json.dumps(result)
         if self.provider == "claude":
             raw = json.dumps({"type": "result", "structured_output": result})
@@ -221,7 +221,7 @@ class ReadonlySettlementTests(RepoCase):
         (job / "terminal-capture.json").unlink()
         calls = list(backend.calls)
         original = (job / "response.json").read_bytes()
-        for raw in (original, b'{"verdict":"approve"}'):
+        for raw in (original, b'{"summary":"changed"}'):
             with self.subTest(raw=raw):
                 (job / "response.json").write_bytes(raw)
                 before = tree_bytes(job)

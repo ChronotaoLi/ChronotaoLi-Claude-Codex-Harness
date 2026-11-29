@@ -13,7 +13,8 @@ import test_review_batches as batches  # by module: its TestCases imported by na
 from test_engine_repairs import RecordingBackend
 from test_harness import RepoCase, ROOT, crash_after_save, review_bound, walk_exit
 from test_provider_failures import FifoWatchdog
-from test_runtime_changes import finding, invalid_rejection, revised, trigger_kind
+from test_runtime_changes import finding, invalid_rejection, revised, set_review, trigger_kind
+from test_review_conflicts import accept_conflict
 
 
 class InvalidReviewRecoveryTests(RepoCase):
@@ -21,54 +22,51 @@ class InvalidReviewRecoveryTests(RepoCase):
         return read_json(ROOT / "examples" / "plan.json")
 
     def assert_raw_evidence(self, record):
-        raw = Path(record["returned_artifact"]).read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), record["artifact_digest"])
-        result = read_json(Path(record["returned_artifact"]))
-        self.assertEqual(result["dispatch_id"], record["dispatch_id"])
+        source = record["review_source"]
+        raw = Path(source["artifact"]).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), source["artifact_digest"])
+        result = read_json(Path(source["artifact"]))
+        self.assertEqual(result["dispatch_id"], source["dispatch_id"])
         self.assertEqual(result["findings"], record["review"]["findings"])
 
-    def test_invalid_final_rejection_persists_without_same_snapshot_reroll(self):
+    def assert_redo_exhausted(self, engine, error, kind):
+        """The run stopped on two invalid outputs of ``kind``: the last two dispatches, the second a redo."""
+        self.assertEqual((error.stop["kind"], error.stop["reason"]), ("invalid_output", "redo_exhausted"))
+        invalid = [entry for entry in engine.run["dispatches"] if entry.get("kind") == kind and entry.get("invoked")]
+        self.assertEqual([entry["status"] for entry in invalid[-2:]], ["invalid", "invalid"])
+        self.assertEqual(invalid[-1]["retry_of"], invalid[-2]["id"])
+        return invalid
+
+    def test_invalid_final_rejection_is_redone_and_every_resume_is_a_new_request(self):
+        """A whole-run rejection whose blocking finding has no evidence is invalid output, never a rejection of
+        its snapshot: it is redone once, the run stops, and no commander decides on it."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
                 invalid_rejection(result)
 
         backend = RecordingBackend(change)
         engine = self.engine(backend)
-        # The demo commander asks about the rejection; it is never re-reviewed.
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
-        record = engine.run["final_history"][-1]
-        self.assertEqual(record["status"], "invalid_rejected")
-        self.assertEqual(record["phase"], "finished")
-        self.assertIn("阻断 finding 必须有证据", record["validation_error"])
-        self.assert_raw_evidence(record)
-        seen = [c for c in backend.calls if c["kind"] == "decide"][-1]["packet"]["trigger"]["final_review"]
-        self.assertEqual((seen["status"], seen["attempt"]), (record["status"], record["attempt"]))
+        self.assert_redo_exhausted(engine, caught.exception, "final_review")
+        record, = engine.run["final_history"]
+        self.assertEqual((record["status"], record["phase"]), ("running", "reviewing"))
+        self.assertNotIn("review", record)
+        first = [c["kind"] for c in backend.calls].index("final_review")
+        self.assertEqual([c for c in backend.calls[first:] if c["role"] == "commander"], [])
         calls = copy.deepcopy(backend.calls)
-        for options in ({}, {"reverify": True}):
-            resumed = self.engine(backend)
-            with self.assertRaises(HarnessError):
-                resumed.resume(engine.run["id"], **options)
-            self.assertEqual(len(resumed.run["final_history"]), 1)
-            self.assertEqual(backend.calls, calls)
+        resumed = self.engine(backend)
+        with self.assertRaises(HarnessError) as caught:
+            resumed.resume(engine.run["id"])
+        invalid = self.assert_redo_exhausted(resumed, caught.exception, "final_review")
+        self.assertNotIn("retry_of", invalid[-2])
+        self.assertEqual([c["kind"] for c in backend.calls[len(calls):]], ["final_review", "final_review"])
+        self.assertEqual(len(resumed.run["final_history"]), 1)
 
-    def test_approve_with_invalid_blocking_finding_is_still_rejection(self):
-        def change(backend, kwargs, packet, result):
-            if kwargs["kind"] == "final_review":
-                result.update(verdict="approve", findings=[{**finding(), "evidence": []}],
-                              approved_memory_keys=["nonexistent"])
-
-        backend = RecordingBackend(change)
-        engine = self.engine(backend)
-        with self.assertRaises(HarnessError):
-            engine.start("Implement greet", self.plan())
-        record = engine.run["final_history"][-1]
-        self.assertEqual(record["status"], "invalid_rejected")
-        self.assertEqual(record["review"]["verdict"], "approve")
-        self.assert_raw_evidence(record)
-        self.assertNotEqual(engine.run["status"], "completed")
-
-    def test_invalid_task_rejection_reaches_worker_and_independent_review(self):
+    def test_invalid_task_rejection_is_redone_and_reaches_no_worker(self):
+        """A task rejection whose blocking finding has no evidence is invalid output: the redo, given it as
+        previous_invalid, reviews the same candidate; no worker reworks it and its memory approval is void. Its
+        veto holds the redo's approval for the operator, who accepts it here."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
                 invalid_rejection(result)
@@ -76,27 +74,27 @@ class InvalidReviewRecoveryTests(RepoCase):
 
         backend = RecordingBackend(change)
         engine = self.engine(backend)
-        result = engine.start("Implement greet", self.plan())
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", self.plan())
+        result = accept_conflict(self, backend, engine,
+                                 [next(d["id"] for d in engine.run["dispatches"] if d.get("kind") == "review")])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["attempts"], {"greet": 2})
-        record = result["review_history"]["greet"][0]
-        self.assertEqual(record["status"], "invalid_rejected")
-        self.assert_raw_evidence(record)
-        workers = [call for call in backend.calls if call["role"] == "worker"]
+        self.assertEqual(result["attempts"], {"greet": 1})
+        invalid, redo = [entry for entry in result["dispatches"] if entry.get("kind") == "review"]
+        self.assertEqual((invalid["status"], redo["retry_of"]), ("invalid", invalid["id"]))
+        self.assertEqual([record["review_source"]["dispatch_id"] for record in result["review_history"]["greet"]],
+                         [redo["id"]])
+        self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 1)
         reviews = [call for call in backend.calls if call["kind"] == "review"]
-        for call in (workers[1], reviews[1]):
-            prior = call["packet"]["prior_reviews"][0]
-            self.assertEqual(prior["review"]["findings"], record["review"]["findings"])
-            self.assertEqual(prior["returned_artifact"], record["returned_artifact"])
-            self.assertEqual(prior["status"], "invalid_rejected")
-        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[1]["packet"]["previous_invalid"]["dispatch_id"], invalid["id"])
+        self.assertEqual(reviews[1]["packet"]["prior_reviews"], [])
         self.assertEqual(result["agent_dispatches"], len(backend.requests))
         self.assertEqual(engine.memory.search("unapproved"), [])
 
-    def test_noop_final_correction_keeps_invalid_rejection_until_changed_fix(self):
+    def test_noop_final_correction_keeps_the_rejection_until_changed_fix(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                invalid_rejection(result)
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 number = sum(c["kind"] == "decide" for c in backend.calls)
                 task = copy.deepcopy(packet["original_tasks"][0])
@@ -110,7 +108,7 @@ class InvalidReviewRecoveryTests(RepoCase):
         engine = self.engine(backend)
         result = engine.start("Implement greet", self.plan())
         self.assertEqual(result["status"], "completed")
-        self.assertEqual([r["status"] for r in result["final_history"]], ["invalid_rejected", "approved"])
+        self.assertEqual([r["status"] for r in result["final_history"]], ["rejected", "approved"])
         self.assertEqual(sum(c["kind"] == "final_review" for c in backend.calls), 2)
         self.assertEqual(sum(c["kind"] == "decide" for c in backend.calls), 2)
         accepted = result["accepted"]
@@ -149,13 +147,16 @@ class InvalidReviewRecoveryTests(RepoCase):
         with patch("harness.dispatch.write_json", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", self.plan())
         calls = copy.deepcopy(backend.calls)
+        original = backend.requests[-1]["dispatch_id"]
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
-        # The returned rejection is replayed, not redrawn; only the decision is new.
-        self.assertEqual([c["kind"] for c in backend.calls[len(calls):]], ["decide"])
-        self.assertEqual(resumed.run["final_history"][-1]["status"], "invalid_rejected")
-        self.assert_raw_evidence(resumed.run["final_history"][-1])
+        # The returned output is replayed, not redrawn, and judged invalid again; only its redo is new.
+        self.assertEqual([c["kind"] for c in backend.calls[len(calls):]], ["final_review"])
+        first, _ = self.assert_redo_exhausted(resumed, caught.exception, "final_review")
+        self.assertEqual(first["id"], original)
+        self.assertEqual(read_json(Path(first["invalid_output"]["artifact"]))["findings"], [finding(evidence=[])])
+        self.assertEqual(resumed.run["final_history"][-1]["status"], "running")
 
     def pending_invalid_task_review(self):
         def change(backend, kwargs, packet, result):
@@ -175,20 +176,30 @@ class InvalidReviewRecoveryTests(RepoCase):
         self.assertEqual(engine.run["accepted"], {})
         return engine, backend
 
-    def test_bound_invalid_rejection_is_reused_before_rework(self):
+    def test_bound_invalid_rejection_is_replayed_then_redone(self):
         engine, backend = self.pending_invalid_task_review()
         resumed = self.engine(backend)
-        result = resumed.resume(engine.run["id"])
+        with self.assertRaises(HarnessError):
+            resumed.resume(engine.run["id"])
+        result = accept_conflict(self, backend, engine, [engine.run["review_receipts"]["reviewer:review:greet"]["dispatch_id"]])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(sum(c["kind"] == "review" for c in backend.calls), 2)
-        self.assertEqual(result["review_history"]["greet"][0]["status"], "invalid_rejected")
+        # The bound original is judged again, not redrawn; the second call is its redo, never a rework.
+        self.assertEqual([c["role"] for c in backend.calls if c["kind"] in ("implement", "review")],
+                         ["worker", "reviewer", "reviewer"])
+        invalid, redo = [entry for entry in result["dispatches"] if entry.get("kind") == "review"]
+        self.assertEqual((invalid["status"], redo["retry_of"]), ("invalid", invalid["id"]))
+        self.assertEqual([record["review_source"]["dispatch_id"] for record in result["review_history"]["greet"]],
+                         [redo["id"]])
 
     def test_changed_candidate_preserves_unconsumed_invalid_review_evidence(self):
         engine, backend = self.pending_invalid_task_review()
         receipt = copy.deepcopy(engine.run["review_receipts"]["reviewer:review:greet"])
         with (engine.worktree / "hello.py").open("a") as output:
             output.write("# Candidate changed while policy service was unavailable\n")
-        result = self.engine(backend).resume(engine.run["id"])
+        # The next worker rebuilds the first candidate, on which the kept original is an unresolved veto.
+        with self.assertRaises(HarnessError):
+            self.engine(backend).resume(engine.run["id"])
+        result = accept_conflict(self, backend, engine, [receipt["dispatch_id"]])
         self.assertEqual(result["status"], "completed")
         record = result["review_history"]["greet"][0]
         self.assertEqual(record["status"], "invalidated")
@@ -197,6 +208,8 @@ class InvalidReviewRecoveryTests(RepoCase):
         self.assertEqual(len(record["review"]["findings"]), 1)
         worker = [c for c in backend.calls if c["role"] == "worker"][1]
         self.assertEqual(worker["packet"]["prior_reviews"][0]["review"]["findings"], record["review"]["findings"])
+        # The kept original fails the contract: its finding is evidence only, never a row to repair.
+        self.assertEqual(worker["packet"].get("required_findings"), [])
 
     def test_changed_candidate_cannot_hide_tampered_review_evidence(self):
         engine, backend = self.pending_invalid_task_review()

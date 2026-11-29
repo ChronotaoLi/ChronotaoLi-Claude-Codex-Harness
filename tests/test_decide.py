@@ -6,20 +6,23 @@ previous_invalid), never on call counts, so redo and resume paths stay honest.
 import collections
 import copy
 import json
+import os
 import sys
 from pathlib import Path
 from unittest import mock
 
+from harness import stops
 from harness.planning import Planner
-from harness.util import HarnessError, read_json
-from test_harness import RepoCase, walk_exit
-from test_runtime_changes import ScriptedBackend
+from harness.util import HarnessError, read_json, write_json
+from test_harness import RepoCase, crash_after_save, walk_exit
+from test_runtime_changes import READ_ONLY, ScriptedBackend, set_review, update
 
 KEY = "commander:decide:run"
 EMPTY = {"selected_task": "", "instruction": "", "reason": "", "new_tasks": [], "updates": []}
 DECIDE_FIELDS = ("action", *EMPTY)
-FINDING = {"id": "gap", "severity": "blocking", "category": "defect", "location": "a.txt:1",
-           "message": "The edge case is missing", "evidence": ["a.txt lacks the edge case"]}
+FINDING = {"id": "gap", "severity": "blocking", "location": "a.txt:1",
+           "message": "The edge case is missing", "evidence": ["a.txt lacks the edge case"],
+           "basis": {"kind": "candidate", "ref": "a.txt", "quote": ""}, "suggestion": ""}
 
 
 def task(tid, deps=(), paths=None, description=None, skills=()):
@@ -41,8 +44,9 @@ def revise(reason="refine", selected="", instruction="", new_tasks=(), updates=(
             "new_tasks": list(new_tasks), "updates": list(updates)}
 
 
-def describe(tid, text=None, deps=()):
-    return {"id": tid, "description": text or f"Produce {tid}.txt (refined)", "add_depends_on": list(deps), "add_allowed_paths": [], "add_required_commands": []}
+def refine(tid, deps=()):
+    """The field run's revision: one read-only prerequisite command appended to an existing task."""
+    return update(task(tid), commands=[READ_ONLY], deps=deps)
 
 
 def blocked_by_task(feedback):
@@ -51,7 +55,8 @@ def blocked_by_task(feedback):
 
 
 def rejected(feedback):
-    return "request_changes" in json.dumps(feedback or {})
+    """A task review's rejection, by the feedback's structure: it carries the rejected review."""
+    return "review" in (feedback or {})
 
 
 class Script(ScriptedBackend):
@@ -110,7 +115,9 @@ def block_first(*tids):
 def reject_first(*tids):
     def review(script, tid, n, kwargs, result):
         if tid in tids and n == 1:
-            result.update(verdict="request_changes", findings=[copy.deepcopy(FINDING)])
+            # A claim of the reviewed candidate: the file the task's worker wrote; the whole run's diff holds task a's.
+            path = "a.txt" if tid == "final" else f"{tid}.txt"
+            set_review(result, [{**copy.deepcopy(FINDING), "basis": {"kind": "candidate", "ref": path, "quote": ""}}])
     return review
 
 
@@ -136,7 +143,7 @@ class DecideCase(RepoCase):
 
 
 class ImplementTests(DecideCase):
-    def test_implement_lands_directive_and_receipt_in_one_save_and_keeps_reason_out_of_the_ledger(self):
+    def test_implement_lands_its_sourced_directive_with_the_receipt_and_the_worker_inherits_the_source(self):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and trigger["ready"] == ["a", "b"]:
                 return implement("b", "Build b against the documented interface", reason="b unblocks review")
@@ -154,14 +161,19 @@ class ImplementTests(DecideCase):
             result = engine.start("two", {"tasks": [task("a"), task("b")]})
         self.assertEqual(result["status"], "completed")
         receipt, saved = landed[0]
+        source = {"dispatch_id": receipt["dispatch_id"], "action": "implement", "reason": "b unblocks review"}
         self.assertEqual(saved["pending_directive"], {
             "directive": {"selected_task": "b", "action": "implement",
                           "instruction": "Build b against the documented interface"},
-            "snapshot_digest": receipt["snapshot_digest"]})
+            "snapshot_digest": receipt["snapshot_digest"], "source": source})
         self.assertEqual(saved["current_task"], "b")
         self.assertNotIn(KEY, saved["commander_receipts"])
-        self.assertNotIn("b unblocks review", (engine.directory / "state.json").read_text())
         self.assertEqual(read_json(Path(receipt["artifact"]))["reason"], "b unblocks review")
+        entries = [d for d in result["dispatches"] if d["role"] == "worker"]
+        self.assertEqual([d["task_id"] for d in entries], ["b", "a"])
+        self.assertEqual(entries[0]["directive_source"], source)
+        # a's worker was dispatched without a decide.
+        self.assertNotIn("directive_source", entries[1])
         decide_calls = script.of("commander", "decide")
         self.assertEqual(len(decide_calls), 1)
         self.assertNotIn("instruction", decide_calls[0]["packet"])
@@ -209,7 +221,7 @@ class ImplementTests(DecideCase):
             if "c" not in trigger["ready"] and script.counts["gated"] == 1:
                 script.counts["gated"] += 1
                 # Otherwise valid: d is unaccepted; only the gated selection is wrong.
-                return revise(selected="c", instruction="do c", updates=[describe("d")])
+                return revise(selected="c", instruction="do c", updates=[refine("d")])
             return implement(trigger["ready"][0])
         script = Script(decide, work)
         engine = self.engine(script)
@@ -225,11 +237,155 @@ class ImplementTests(DecideCase):
         self.assertNotIn("c", run["attempts"])
 
 
+def judged_decide(run):
+    """Predicate: the returned decide original is judged while its receipt is still held."""
+    receipt = run["commander_receipts"].get(KEY) or {}
+    return any(d["id"] == receipt.get("dispatch_id") and d.get("status") == "completed" for d in run["dispatches"])
+
+
+class RejectionReasonTests(DecideCase):
+    """After a rejected review an implement must give its reason; the directive and its worker keep where it came from."""
+
+    def test_empty_reason_is_invalid_only_after_a_rejection_and_is_redone_once(self):
+        # a's first candidate fails verification, its second is rejected, its third is approved.
+        check = "import pathlib, sys; p = pathlib.Path('a.txt'); sys.exit(p.exists() and p.read_text() == 'a attempt 1\\n')"
+        self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": [sys.executable, "-c", check]}]
+        reasons = {"rejected": ""}
+
+        def decide(script, trigger, packet):
+            if trigger["kind"] != "task":
+                return None
+            if "review" in (trigger["feedback"] or {}):
+                return implement("a", "Cover the edge case", reason=reasons["rejected"])
+            return implement(trigger["ready"][0])
+        script = Script(decide, review=reject_first("a"))
+        engine = self.engine(script)
+        with self.assertRaises(HarnessError):
+            engine.start("reason", {"tasks": [task("a"), task("b")]})
+        run = self.state(engine)
+        self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("invalid_output", "redo_exhausted"))
+        entries = self.commander_entries(run)
+        self.assertEqual([d["status"] for d in entries], ["completed", "completed", "invalid", "invalid"])
+        self.assertEqual(entries[3]["retry_of"], entries[2]["id"])
+        decides = script.of("commander", "decide")
+        self.assertEqual(decides[0]["packet"]["trigger"]["feedback"], None)
+        self.assertIn("verification", decides[1]["packet"]["trigger"]["feedback"])
+        self.assertIn("review", decides[2]["packet"]["trigger"]["feedback"])
+        self.assertNotIn("previous_invalid", decides[2]["packet"])
+        self.assertEqual(decides[3]["packet"]["previous_invalid"]["dispatch_id"], entries[2]["id"])
+        # The first decide and the one after the failed verification landed with empty reasons; nothing ran after the rejection.
+        workers = [d for d in run["dispatches"] if d["role"] == "worker"]
+        self.assertEqual([d["directive_source"] for d in workers],
+                         [{"dispatch_id": entries[0]["id"], "action": "implement", "reason": ""},
+                          {"dispatch_id": entries[1]["id"], "action": "implement", "reason": ""}])
+        self.assertEqual(run["attempts"], {"a": 2})
+        self.assertNotIn("pending_directive", run)
+
+        reasons["rejected"] = "a still misses the edge case its acceptance names; rewrite that branch"
+        result = self.engine(script).resume(run["id"])
+        self.assertEqual(result["status"], "completed")
+        entries = self.commander_entries(result)
+        self.assertEqual([d["status"] for d in entries], ["completed", "completed", "invalid", "invalid", "completed"])
+        self.assertNotIn("retry_of", entries[4])
+        workers = [d for d in result["dispatches"] if d["role"] == "worker" and d["task_id"] == "a"]
+        self.assertEqual(workers[2]["directive_source"],
+                         {"dispatch_id": entries[4]["id"], "action": "implement", "reason": reasons["rejected"]})
+        self.assertEqual(result["attempts"]["a"], 3)
+
+    def test_a_judged_implement_lands_on_replay_by_its_frozen_request(self):
+        def decide(script, trigger, packet):
+            if trigger["kind"] == "task" and trigger["ready"] == ["a", "b"]:
+                return implement("a")  # a first decide: its empty reason is valid
+            return None
+        script = Script(decide)
+        engine = self.engine(script)
+        crash, state = crash_after_save(engine, judged_decide)
+        with crash, self.assertRaises(KeyboardInterrupt):
+            engine.start("replay", {"tasks": [task("a"), task("b")]})
+        self.assertTrue(state["fired"])
+        saved = self.state(engine)
+        self.assertIn(KEY, saved["commander_receipts"])
+        self.assertNotIn("pending_directive", saved)
+        check = Planner.check_decision
+
+        def under_rejection(planner, payload, packet):
+            # While the replay judges the original, the live feedback says a review was rejected.
+            run = planner.context.run
+            live = run.get("feedback")
+            run["feedback"] = {"task_id": "a", "review": {"summary": "The edge case is missing", "findings": [copy.deepcopy(FINDING)]}}
+            try:
+                return check(planner, payload, packet)
+            finally:
+                run["feedback"] = live
+        with mock.patch.object(Planner, "check_decision", under_rejection):
+            result = self.engine(script).resume(saved["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(script.of("commander", "decide")), 1)
+        [entry] = self.commander_entries(result)
+        self.assertEqual((entry["status"], "error" in entry), ("completed", False))
+        workers = [d for d in result["dispatches"] if d["role"] == "worker"]
+        self.assertEqual([d["task_id"] for d in workers], ["a", "b"])
+        self.assertEqual(workers[0]["directive_source"], {"dispatch_id": entry["id"], "action": "implement", "reason": ""})
+
+    def test_a_revision_directive_carries_its_plan_source_to_the_worker(self):
+        def decide(script, trigger, packet):
+            if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
+                return revise(reason="a needs the documented interface", selected="a", instruction="continue a",
+                              updates=[refine("a")])
+            return None
+        script = Script(decide, block_first("a"))
+        result = self.engine(script).start("revise", {"tasks": [task("a")]})
+        self.assertEqual(result["status"], "completed")
+        [entry] = self.commander_entries(result)
+        self.assertEqual(read_json(Path(result["plan_history"][1]["artifact"]))["source"]["dispatch_id"], entry["id"])
+        workers = [d for d in result["dispatches"] if d["role"] == "worker"]
+        self.assertNotIn("directive_source", workers[0])
+        self.assertEqual(workers[1]["directive_source"],
+                         {"dispatch_id": entry["id"], "action": "revise", "reason": "a needs the documented interface"})
+
+    def test_a_landed_directive_whose_source_disagrees_is_refused_before_its_worker(self):
+        def decide(script, trigger, packet):
+            if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
+                return revise(reason="a needs the documented interface", selected="a", instruction="continue a",
+                              updates=[refine("a")])
+            if trigger["kind"] == "task" and trigger["ready"] == ["a", "b"]:
+                return implement("a", reason="a first")
+            return None
+        cases = {
+            # The plan file's reason is the one this revision's directive carries.
+            "revision reason": (lambda run: "revision" in (run.get("pending_directive") or {}),
+                                [task("a")], lambda source: source.update(reason="another, well-formed reason")),
+            # A decide's own directive came from an implement.
+            "implement action": (lambda run: bool(run.get("pending_directive")),
+                                 [task("a"), task("b")], lambda source: source.update(action="revise")),
+        }
+        for name, (landed, tasks, change) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                script = Script(decide, block_first("a") if name == "revision reason" else None)
+                engine = self.engine(script)
+                crash, state = crash_after_save(engine, landed)
+                with crash, self.assertRaises(KeyboardInterrupt):
+                    engine.start("source", {"tasks": tasks})
+                self.assertTrue(state["fired"])
+                saved = self.state(engine)
+                change(saved["pending_directive"]["source"])
+                write_json(engine.directory / "state.json", saved)
+                calls = len(script.calls)
+                with self.assertRaises(HarnessError):
+                    self.engine(script).resume(saved["id"])
+                run = self.state(engine)
+                self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("workspace_mismatch", "directive_mismatch"))
+                self.assertEqual(len(script.calls), calls)
+                self.assertEqual(run["attempts"], saved["attempts"])
+                self.assertEqual(run["pending_directive"], saved["pending_directive"])
+
+
 class ReviseTests(DecideCase):
     def test_revise_without_instruction_unready_selection_or_no_change_is_invalid(self):
         variants = {
-            "no instruction": revise(selected="a", updates=[describe("a")]),
-            "unready selection": revise(selected="b", instruction="do b", updates=[describe("a")]),
+            "no instruction": revise(selected="a", updates=[refine("a")]),
+            "unready selection": revise(selected="b", instruction="do b", updates=[refine("a")]),
             "no change": revise(selected="a", instruction="do a", updates=[]),
         }
         for name, bad in variants.items():
@@ -238,7 +394,7 @@ class ReviseTests(DecideCase):
 
                 def decide(script, trigger, packet, bad=bad):
                     if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
-                        return revise(selected="a", instruction="continue a", updates=[describe("a")]) \
+                        return revise(selected="a", instruction="continue a", updates=[refine("a")]) \
                             if "previous_invalid" in packet else bad
                     return None
                 script = Script(decide, block_first("a"))
@@ -261,7 +417,7 @@ class AskTests(DecideCase):
             return None
         if "operator_answer" not in packet:
             return ask()
-        return revise(selected="a", instruction="continue a", updates=[describe("a")])
+        return revise(selected="a", instruction="continue a", updates=[refine("a")])
 
     def test_answered_question_reaches_the_next_decide_including_its_redo(self):
         summary = ("Keep the documented interface. " + "x" * 4000)[:4000]
@@ -273,8 +429,8 @@ class AskTests(DecideCase):
             if "operator_answer" not in packet:
                 return ask()
             if "previous_invalid" not in packet:
-                return revise(selected="a", updates=[describe("a")])  # no instruction: invalid, redone
-            return revise(selected="a", instruction="continue a", updates=[describe("a")])
+                return revise(selected="a", updates=[refine("a")])  # no instruction: invalid, redone
+            return revise(selected="a", instruction="continue a", updates=[refine("a")])
         script = Script(decide, block_first("a"))
         engine = self.engine(script)
         with self.assertRaisesRegex(HarnessError, r"等待操作者决定：task_id=a request_id="):
@@ -459,8 +615,8 @@ class PlanCapacityTests(DecideCase):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
                 if "previous_invalid" in packet:
-                    return revise(selected="a", instruction="continue a", updates=[describe("a")])
-                return revise(selected="a", instruction="continue a", updates=[describe("a")],
+                    return revise(selected="a", instruction="continue a", updates=[refine("a")])
+                return revise(selected="a", instruction="continue a", updates=[refine("a")],
                               new_tasks=[task("big", paths=["a.txt"], description=self.HUGE)])
             return None
         script = Script(decide, block_first("a"))
@@ -477,6 +633,50 @@ class PlanCapacityTests(DecideCase):
             engine.start("supplied", {"tasks": [task("a", description=self.HUGE)]})
         self.assertEqual(script.calls, [])
 
+    def assert_unreadable_original_leaves_the_estimate_first(self, value):
+        """A judged, unlanded original that cannot be read: telling whether it is a kept revise fails, so the
+        scheduler's estimate of the registered plan runs first, as without that check, and its stop is the run's."""
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file of mode 000")
+        script = Script(lambda script, trigger, packet: value)
+        engine = self.engine(script)
+        crash, state = crash_after_save(engine, judged_decide)
+        with crash, self.assertRaises(KeyboardInterrupt):
+            engine.start("replay", {"tasks": [task("a"), task("b")]})
+        self.assertTrue(state["fired"])
+        saved = self.state(engine)
+        self.assertEqual(saved["attempts"], {})
+        receipt = saved["commander_receipts"][KEY]
+        original = Path(receipt["artifact"])
+        content = original.read_bytes()
+        self.assertEqual(json.loads(content)["action"], value["action"])
+        # Granted worker commands make the registered plan's whole-run review input overflow the budget.
+        self.config.data["permissions"]["worker_commands"] = [
+            {"cwd": ".", "argv": ["probe", str(index), "x" * 1000]} for index in range(100)]
+        mode = original.stat().st_mode
+        original.chmod(0)
+        self.addCleanup(original.chmod, mode)
+        calls = len(script.calls)
+        resumed = self.engine(script)
+        estimate = resumed.services.packets.preflight_final_context
+        with mock.patch.object(resumed.services.packets, "preflight_final_context", wraps=estimate) as estimated:
+            with self.assertRaises(HarnessError) as caught:
+                resumed.resume(saved["id"])
+        original.chmod(mode)
+        run = self.state(engine)
+        self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("budget", "context_capacity"))
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("budget", "context_capacity"))
+        self.assertEqual((estimated.call_count, len(script.calls)), (1, calls))
+        self.assertEqual((run["commander_receipts"], run["attempts"]), (saved["commander_receipts"], {}))
+        self.assertEqual(original.read_bytes(), content)
+
+    def test_an_unreadable_judged_implement_leaves_the_estimate_first(self):
+        self.assert_unreadable_original_leaves_the_estimate_first(implement("a"))
+
+    def test_an_unreadable_judged_revise_leaves_the_estimate_first(self):
+        self.assert_unreadable_original_leaves_the_estimate_first(
+            revise(selected="a", instruction="do a", new_tasks=[task("c")]))
+
 
 class ReservedNameTests(DecideCase):
     def test_reserved_names_in_model_plans_and_revisions_are_invalid_and_redone(self):
@@ -490,7 +690,7 @@ class ReservedNameTests(DecideCase):
                         return revise(reason="plan", new_tasks=[task("a" if retry else name, paths=["a.txt"])])
                     if trigger["kind"] == "task" and stage == "revise" and blocked_by_task(trigger["feedback"]):
                         extra = [] if retry else [task(name, paths=["a.txt"])]
-                        return revise(selected="a", instruction="continue a", updates=[describe("a")], new_tasks=extra)
+                        return revise(selected="a", instruction="continue a", updates=[refine("a")], new_tasks=extra)
                     return None
                 script = Script(decide, block_first("a") if stage == "revise" else None)
                 engine = self.engine(script)
@@ -579,21 +779,24 @@ class BudgetConfigTests(DecideCase):
                 self.assertIn(f"runtime.{key}", str(raised.exception))
                 self.assertIn(str(path.resolve()), str(raised.exception))
 
-    def test_attempt_limit_names_the_key_and_its_value_before_any_decide(self):
+    def test_attempt_limit_names_the_key_its_value_and_the_used_attempts_before_any_decide(self):
         self.config.data["runtime"]["max_attempts"] = 1
         script = Script(work=block_first("a"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, r"a 已达尝试次数上限（runtime\.max_attempts 当前值 1）"):
+        with self.assertRaises(HarnessError):
             engine.start("limit", {"tasks": [task("a")]})
         self.assertEqual(script.of("commander"), [])
-        from harness.planning import attempt_limit_error
-        self.assertIn("runtime.max_attempts 当前值 7", str(attempt_limit_error("b", 7)))
+        def facts(stop):
+            return stop["kind"], stop["reason"], stop["data"]["config_key"], stop["data"]["limit"], stop["data"]["used"], stop["source"]
+        expected = ("budget", "task_attempts", "runtime.max_attempts", 1, 1, {"task_id": "a"})
+        self.assertEqual(facts(self.state(engine)["stop"]), expected)
         # The selected worker's attempt is checked again where it starts.
         resumed = self.engine(Script())
         resumed.load_run(engine.run["id"])
-        with self.assertRaisesRegex(HarnessError, r"runtime\.max_attempts 当前值 1"):
+        with self.assertRaises(HarnessError) as raised:
             resumed.services.tasks.task_attempt(resumed.run["tasks"][0], {"selected_task": "a", "action": "implement",
                                                                           "instruction": None})
+        self.assertEqual(facts(stops.of(raised.exception)), expected)
 
 
 class LedgerLinkTests(DecideCase):
@@ -603,13 +806,14 @@ class LedgerLinkTests(DecideCase):
         engine.start("links", {"tasks": [task("a"), task("b")]}, step=True)
         return engine, script
 
-    def assert_load_rejects(self, engine, state, pattern="运行台账恢复状态无效"):
+    def assert_load_rejects(self, engine, state):
         path = engine.directory / "state.json"
-        from harness.util import write_json
         write_json(path, state)
         before = path.read_bytes()
-        with self.assertRaisesRegex(HarnessError, pattern):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(Script()).resume(state["id"])
+        stop = stops.of(caught.exception)
+        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "load_integrity"))
         self.assertEqual(path.read_bytes(), before)
 
     def test_plan_references_and_directive_links_are_checked_at_load(self):
@@ -637,11 +841,61 @@ class LedgerLinkTests(DecideCase):
             with self.subTest(case=name):
                 self.assert_load_rejects(engine, {**copy.deepcopy(saved), **change})
 
+    def test_directive_sources_must_name_an_earlier_decide_at_load(self):
+        from harness.recovery import snapshot_digest
+        engine, script = self.paused()
+        saved = self.state(engine)
+        current = snapshot_digest(engine.context.snapshot())
+        decide = self.commander_entries(saved)[0]
+        worker = next(d for d in saved["dispatches"] if d["role"] == "worker")
+        reviewer = next(d for d in saved["dispatches"] if d["role"] == "reviewer")
+        self.assertEqual(worker["directive_source"], {"dispatch_id": decide["id"], "action": "implement", "reason": ""})
+        good = {"dispatch_id": decide["id"], "action": "implement", "reason": "b next"}
+
+        def pending(source):
+            state = copy.deepcopy(saved)
+            state["current_task"] = "b"
+            state["pending_directive"] = {"directive": {"selected_task": "b", "action": "implement", "instruction": "do b"},
+                                          "snapshot_digest": current, "source": source}
+            return state
+
+        def on_entry(ident, source):
+            state = copy.deepcopy(saved)
+            next(d for d in state["dispatches"] if d["id"] == ident)["directive_source"] = source
+            return state
+        cases = {
+            "pending extra key": pending({**good, "revision": 1}),
+            "pending action": pending({**good, "action": "ask"}),
+            "pending reason type": pending({**good, "reason": None}),
+            "pending reason length": pending({**good, "reason": "x" * 4001}),
+            "pending names a worker": pending({**good, "dispatch_id": worker["id"]}),
+            "worker names a review": on_entry(worker["id"], {**good, "dispatch_id": reviewer["id"]}),
+            "worker names no dispatch": on_entry(worker["id"], {**good, "dispatch_id": "missing"}),
+            "on a review": on_entry(reviewer["id"], good),
+        }
+        for name, state in cases.items():
+            with self.subTest(case=name):
+                self.assert_load_rejects(engine, state)
+        # One ledger with a later decide: only the order of the worker's source changes between the two.
+        def naming(ident):
+            state = on_entry(worker["id"], {**good, "dispatch_id": ident})
+            state["dispatches"].append({**copy.deepcopy(decide), "id": "later-decide"})
+            return state
+        write_json(engine.directory / "state.json", naming(decide["id"]))
+        self.engine(Script()).load_run(saved["id"])
+        with self.subTest(case="worker names a later decide"):
+            self.assert_load_rejects(engine, naming("later-decide"))
+        # The same shape with a decide's dispatch loads and reaches its worker.
+        write_json(engine.directory / "state.json", pending(good))
+        result = self.engine(script).resume(saved["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(next(d for d in result["dispatches"] if d["role"] == "worker" and d["task_id"] == "b")["directive_source"], good)
+
     def test_redo_link_cannot_name_a_held_proposal(self):
         def decide(script, trigger, packet):
             if trigger["kind"] == "task" and blocked_by_task(trigger["feedback"]):
                 return revise(selected="z", instruction="do z", new_tasks=[task("z")],
-                              updates=[describe("a", deps=["z"])])
+                              updates=[refine("a", deps=["z"])])
             return None
         script = Script(decide, block_first("a"))
         engine = self.engine(script)
@@ -677,10 +931,10 @@ class InterfaceTests(DecideCase):
 class FieldReplayTests(DecideCase):
     """The field run's seven commander replans, replayed as decide calls (spec 17.4).
 
-    a: review rejects -> ask -> answer -> description-only revise (R1, R2)
-    b: worker task blocker -> description-only revise (R3)
-    c: worker task blocker -> ask -> answer -> description-only revise (R4, R5)
-    d: review rejects -> ask -> answer -> description-only revise (R6, R7)
+    a: review rejects -> ask -> answer -> command-only revise (R1, R2)
+    b: worker task blocker -> command-only revise (R3)
+    c: worker task blocker -> ask -> answer -> command-only revise (R4, R5)
+    d: review rejects -> ask -> answer -> command-only revise (R6, R7)
     """
 
     def test_seven_replans_need_eight_decides_and_three_questions(self):
@@ -699,7 +953,7 @@ class FieldReplayTests(DecideCase):
                 return ask(f"question about {tid}")
             if needs:
                 revised_ids.add(tid)
-                return revise(reason=f"refine {tid}", selected=tid, instruction=f"continue {tid}", updates=[describe(tid)])
+                return revise(reason=f"refine {tid}", selected=tid, instruction=f"continue {tid}", updates=[refine(tid)])
             return implement(tid)
         script = Script(decide, block_first("b", "c"), reject_first("a", "d"))
         engine = self.engine(script)

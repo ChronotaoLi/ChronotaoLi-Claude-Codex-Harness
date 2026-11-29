@@ -8,6 +8,7 @@ from harness import stops
 from harness.adapters import CLIBackend, provider_usage
 from harness.util import HarnessError, read_json
 from test_harness import RepoCase, ROOT
+from test_runtime_changes import set_review
 
 
 # Exercise the actual synchronous adapter and engine with local subprocesses.
@@ -66,7 +67,7 @@ class FixtureCLIBackend(CLIBackend):
                           blockers=[], blocker_kind="none", proposed_memories=[],
                           commit_message={"subject": "Implement greet", "body": ""})
         else:
-            result.update(verdict="approve", summary="Checked greeting", findings=[], approved_memory_keys=[])
+            set_review(result, [], summary="Checked greeting", approved_memory_keys=[])
         return [sys.executable, "-c", FIXTURE_PROCESS, role, model["cli"], str(job),
                 json.dumps(self.options.get(role, {})), json.dumps(result)]
 

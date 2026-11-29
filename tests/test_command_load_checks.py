@@ -17,16 +17,19 @@ from unittest.mock import patch
 
 from harness import stops
 from harness.config import Config
+from harness.contracts import task_revision_error
 from harness.packets import PacketBuilder
 from harness.scheduler import Scheduler
 from harness.util import EvidenceError, HarnessError, read_json, write_json
 from test_harness import ROOT, RepoCase, crash_after_save, write_project_config
-from test_runtime_changes import ScriptedBackend, current_tasks, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, current_tasks, finding, revised, set_review, trigger_kind
 
 ARGV = [sys.executable, "-m", "unittest", "-v"]
 UNIT = {"cwd": ".", "argv": ARGV}            # granted: it is the verification command (rule 7)
 GRANT = {"cwd": "app", "argv": ["flutter", "test"]}
-VALID = [{"cwd": "app", "argv": ARGV}]       # another valid command list: the controls rewrite into it
+# Another valid command list the controls rewrite into. Published versions only append to a task's required_commands
+# and keep every other field, so the one valid change to an earlier version is a prefix of the next one's commands.
+VALID = []
 COLUMNS = ("required_commands", "self_checks")
 BAD = {"parent cwd": [{"cwd": "../x", "argv": ARGV}], "argv array": [list(ARGV)], "no cwd": [{"argv": ARGV}],
        "env key": [{"cwd": ".", "argv": ARGV, "env": {}}], "protected cwd": [{"cwd": ".harness/x", "argv": ARGV}],
@@ -66,7 +69,7 @@ def corrective(rejections, worker_hook=None):
     def change(backend, kwargs, packet, result):
         finals = sum(call["kind"] == "final_review" for call in backend.calls)
         if kwargs["kind"] == "final_review" and finals <= rejections:
-            result.update(verdict="request_changes", findings=[finding()])
+            set_review(result, [finding()])
         if trigger_kind(kwargs, packet) == "final" and finals <= 2:
             task = copy.deepcopy(current_tasks(packet)[0])
             # The fixture's commands, not the packet's: a long interpreter path reaches the packet as an exact_command_ref.
@@ -403,7 +406,9 @@ class CommandLoadCheckTests(RepoCase):
         engine, backend, saved = self.three_versions()
         for revision in (0, 2):
             ids = VERSIONS[revision]
-            changes = {"valid": column(len(ids) - 1, "self_checks", [GRANT]),   # the control: the same pointing passes
+            # The control: the same pointing passes. Only the last version's newest task has no later version to agree with.
+            changes = {"valid": column(len(ids) - 1, "self_checks", [GRANT]) if revision
+                       else column(0, "required_commands", VALID),
                        **{f"{task} {name} {shape}": column(index, name, bad) for index, task in enumerate(ids)
                           for name in COLUMNS for shape, bad in TASK_BAD.items()}, **STRUCTURE}
             for name, change in changes.items():
@@ -420,6 +425,29 @@ class CommandLoadCheckTests(RepoCase):
                             reader.services.planning.verify_plan_authority()
                         self.assert_stop(caught.exception, "runtime_integrity")
                     self.assertEqual((files(engine.directory), len(backend.calls)), (before, calls))
+
+    def test_a_bad_command_kept_from_its_middle_version_is_checked_by_the_plan_reread(self):  # 21.2, no append breach
+        """A bad command in the task revision 1 added, kept unchanged by revision 2, breaks no append rule.
+
+        The other intermediate cases change revision 1 alone, so the append rule against revision 2 stops them too. Here
+        both versions and the ledger copy of the last change together in memory after a valid load, as in
+        ``test_first_and_last_plan_versions_are_checked_by_the_plan_reread`` (resume would meet the copy at load first).
+        """
+        engine, backend, saved = self.three_versions()
+        for name in COLUMNS:
+            with self.subTest(column=name):
+                self.restore_plans()
+                reader = self.engine(backend)
+                reader.load_run(saved["id"])
+                for revision in (1, 2):
+                    rewrite(engine.directory, revision, column(1, name, BAD["parent cwd"]))(reader.run)
+                versions = [read_json(path)["tasks"] for path in self.plans]
+                self.assertEqual([task_revision_error(*pair) for pair in zip(versions, versions[1:])], [None, None])
+                before, calls = files(engine.directory), len(backend.calls)
+                with self.assertRaises(HarnessError) as caught:
+                    reader.services.planning.verify_plan_authority()
+                self.assert_stop(caught.exception, "runtime_integrity")
+                self.assertEqual((files(engine.directory), len(backend.calls)), (before, calls))
 
     def stepped(self, backend, at, revision, change, start):
         """Run ``start`` with ``revision`` changed (and followed) at the first next_step call whose ledger and options
@@ -520,7 +548,7 @@ class CommandLoadCheckTests(RepoCase):
             with self.subTest(step="pause", valid=valid):
                 backend = corrective(2)
                 engine = self.engine(backend)
-                change = column(0, "self_checks", VALID if valid else TASK_BAD["env key"])
+                change = column(0, "required_commands", VALID) if valid else column(0, "self_checks", TASK_BAD["env key"])
                 outcome, seen, steps = self.stepped(
                     backend, lambda run, options: bool(options.get("step") and options.get("accepted_this_call")
                                                        and settled(run) and pending(run)),

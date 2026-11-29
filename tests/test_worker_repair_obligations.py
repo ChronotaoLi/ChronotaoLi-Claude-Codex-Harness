@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+from harness.contracts import review_approved
 from harness.recovery import run_files
 from harness.util import HarnessError, read_json, write_json
 from harness.review_progress import claim_gaps, delivered_worker_findings, repair_findings, required_findings
 from test_engine_repairs import RecordingBackend
 from test_harness import RepoCase, ROOT, after_save
-from test_runtime_changes import finding, finding_key
+from test_runtime_changes import finding, finding_key, set_review
 
 
 def labels(rows):
@@ -37,9 +38,9 @@ class WorkerRepairObligationsTests(RepoCase):
                 candidates[count] = value
             elif kwargs["kind"] == "review":
                 if count == 1:
-                    result.update(verdict="request_changes", findings=[finding()])
+                    set_review(result, [finding()])
                 elif count == 2:
-                    result.update(verdict="request_changes", findings=[
+                    result.update(findings=[
                         {**finding(), "id": "second-defect"}] if new_finding else [])
                 elif reopen_old:
                     # The reopened finding stays open even though the worker made no claim for it.
@@ -71,15 +72,18 @@ class WorkerRepairObligationsTests(RepoCase):
         # The worker claimed only its delivered finding; the review sees it under its own key.
         self.assertEqual(set(review["packet"]["repair_claims"]), {"f2"})
 
-    def test_all_resolved_rejection_omits_claim_schema_but_new_candidate_reopens_for_reviewer(self):
+    def test_all_resolved_review_without_findings_is_an_approval(self):
+        """No blocking finding and every row resolved: the runtime derives approval, there is no verdict to
+        make it a rejection, so no worker is dispatched without a row to repair."""
         backend, schemas = self.scenario(new_finding=False)
         engine = self.engine(backend)
         result = engine.start("Implement greet", self.plan())
-        self.assert_completed(engine, result, backend)
-        self.assertEqual(schemas, [False, True, False])
-        review = [call for call in backend.calls if call["kind"] == "review"][-1]
-        self.assertEqual(labels(review["packet"]["required_findings"]), ["edge-case"])
-        self.assertEqual(review["packet"]["repair_claims"], {})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual((result["attempts"], set(result["accepted"])), ({"greet": 2}, {"greet"}))
+        self.assertEqual(schemas, [False, True])
+        record = result["review_history"]["greet"][-1]
+        self.assertTrue(review_approved(record["review"]))
+        self.assertEqual(labels(record["required_findings"]), ["edge-case"])
 
     def test_unchanged_candidate_retains_existing_independent_resolution(self):
         backend, _ = self.scenario(unchanged=True)
@@ -92,7 +96,7 @@ class WorkerRepairObligationsTests(RepoCase):
     def test_compacted_delivered_source_table_expands_to_authenticated_originals(self):
         def reject_once(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and sum(call["kind"] == "review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[
+                set_review(result, [
                     {**finding(), "id": f"issue-{index}"} for index in range(12)])
 
         backend = RecordingBackend(reject_once)
@@ -144,15 +148,21 @@ class WorkerRepairObligationsTests(RepoCase):
                          labels(packet["required_findings"]))
 
     def test_worker_claim_scope_cannot_remove_reviewer_obligation(self):
+        """The third worker is given only second-defect, yet every later review must answer edge-case on its own
+        candidate; answered open, it is a rejection and the row goes back to the next worker."""
         backend, _ = self.scenario(reopen_old=True)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "尝试次数"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("budget", "task_attempts"))
         self.assertEqual(engine.run["accepted"], {})
+        workers = [call for call in backend.calls if call["role"] == "worker"]
+        self.assertEqual([labels(call["packet"].get("required_findings", [])) for call in workers],
+                         [[], ["edge-case"], ["second-defect"], ["edge-case"], ["edge-case"]])
         record = engine.run["review_history"]["greet"][-1]
-        errors = record["disposition_errors"]
-        self.assertEqual(errors[0]["code"], "finding_not_independently_resolved")
-        row = next(item for item in record["required_findings"] if item["key"] == errors[0]["key"])
+        self.assertFalse(review_approved(record["review"]))
+        opened = [key for key, value in record["review"]["finding_dispositions"].items() if value["status"] == "open"]
+        row, = [item for item in record["required_findings"] if item["key"] in opened]
         self.assertEqual((row["label"], row["finding_index"]), ("edge-case", 0))
 
     @staticmethod
@@ -168,8 +178,7 @@ class WorkerRepairObligationsTests(RepoCase):
                 self.new_candidate(backend, kwargs)
             elif kwargs["kind"] == "review":
                 number = sum(call["kind"] == "review" for call in backend.calls)
-                result.update(verdict="request_changes",
-                              findings=[{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
+                set_review(result, [{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
                 for row in result.get("finding_dispositions", {}).values():
                     row.update(status="open", evidence=["hello.py still has the defect"])
 
@@ -205,8 +214,7 @@ class WorkerRepairObligationsTests(RepoCase):
                 for key, claim in result.get("repair_claims", {}).items():
                     claim["summary"] = f"worker's {key}"
             elif kwargs["kind"] == "review" and number < 4:
-                result.update(verdict="request_changes",
-                              findings=[{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
+                set_review(result, [{**finding(), "id": f"r{number}-{index}"} for index in range(30)])
                 if number == 3:
                     for row in result["finding_dispositions"].values():
                         row.update(status="open", evidence=["hello.py still has the defect"])
@@ -246,16 +254,16 @@ class WorkerRepairObligationsTests(RepoCase):
             elif kwargs["kind"] == "review":
                 number = sum(call["kind"] == "review" for call in backend.calls)
                 if number == 1:
-                    result.update(verdict="request_changes", findings=[{**finding(), "id": name} for name in "AB"])
+                    set_review(result, [{**finding(), "id": name} for name in "AB"])
                 elif number == 2:
                     # Resolves A and B, and reports C.
-                    result.update(verdict="request_changes", findings=[{**finding(), "id": "C"}])
+                    set_review(result, [{**finding(), "id": "C"}])
                 elif number == 3:
                     # A rejection that leaves A unchecked; B is still wrong, so it stays open on its key.
-                    result.update(verdict="request_changes")
                     result["finding_dispositions"][finding_key(packet, "A")] = {"status": "not_checked", "evidence": []}
                     result["finding_dispositions"][finding_key(packet, "B")] = {
                         "status": "open", "evidence": ["hello.py still has defect B"]}
+                    set_review(result)
 
         backend = RecordingBackend(change)
         result = self.engine(backend).start("Implement greet", self.plan())
@@ -275,12 +283,13 @@ class WorkerRepairObligationsTests(RepoCase):
         snapshot = {"files": {"hello.py": "digest"}}
         self.assertEqual(claim_gaps(result, delivered, snapshot), [])
         result["repair_claims"]["f1"]["evidence_paths"] = ["/outside/original.log"]
+        # A gap names its finding by identity: the worker's key means nothing outside its dispatch.
         self.assertEqual(claim_gaps(result, delivered, snapshot),
-                         [{"code": "repair_evidence_outside_candidate", "key": "f1", "path": "/outside/original.log"}])
+                         [{"code": "repair_evidence_outside_candidate", "review_dispatch_id": "review", "finding_index": 0,
+                           "path": "/outside/original.log"}])
         del result["repair_claims"]
         self.assertEqual(claim_gaps(result, delivered, snapshot),
-                         [{"code": "repair_claim_missing", "key": "f1", "review_dispatch_id": "review",
-                           "finding_index": 0}])
+                         [{"code": "repair_claim_missing", "review_dispatch_id": "review", "finding_index": 0}])
 
     def interrupted_preflight(self):
         backend, _ = self.scenario()
@@ -314,6 +323,28 @@ class WorkerRepairObligationsTests(RepoCase):
         self.assertEqual(review["packet"]["repair_claims"],
                          {finding_key(review["packet"], "second-defect"): read_json(
                              Path(worker["worker_receipt"]["artifact"]))["repair_claims"]["f1"]})
+
+    def test_a_damaged_ledger_copy_fails_its_preflight_without_converting_its_claims(self):
+        """The saved worker result gains a claim under a key its worker was never delivered, citing a path outside
+        the candidate: the copy differs from its original, so the preflight records that failure alone and the
+        rework completes; nothing reads the copy's claims."""
+        engine, backend = self.interrupted_preflight()
+        state_path = engine.directory / "state.json"
+        saved = read_json(state_path)
+        claims = saved["pending_task"]["worker_result"]["repair_claims"]
+        self.assertNotIn("f99", claims)
+        claims["f99"] = {"summary": "not in the delivered packet", "evidence_paths": ["missing.py"]}
+        write_json(state_path, saved)
+        before = len(backend.calls)
+        resumed = self.engine(backend)
+        result = resumed.resume(engine.run["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["attempts"], {"greet": 4})
+        self.assertEqual([call["role"] for call in backend.calls[before:] if call["role"] != "commander"],
+                         ["worker", "reviewer", "reviewer"])
+        report = read_json(resumed.directory / "preflight" / "greet" / "3" / "result.json")
+        self.assertFalse(report["passed"])
+        self.assertEqual([failure["code"] for failure in report["failures"]], ["worker_source_invalid"])
 
     def test_missing_tampered_or_rebound_delivered_evidence_blocks_recovery(self):
         engine, backend = self.interrupted_preflight()

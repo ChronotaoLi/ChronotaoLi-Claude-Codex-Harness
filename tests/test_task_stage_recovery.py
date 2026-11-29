@@ -7,7 +7,7 @@ from harness.recovery import snapshot_digest
 from harness.util import HarnessError, ProcessTimeout, read_json, run_process
 from test_engine_repairs import RecordingBackend
 from test_harness import RepoCase, ROOT, interrupt_started_agent
-from test_runtime_changes import finding, revised, trigger_kind
+from test_runtime_changes import finding, revised, set_review, trigger_kind, update
 
 
 class TaskStageRecoveryTests(RepoCase):
@@ -199,9 +199,7 @@ class TaskStageRecoveryTests(RepoCase):
                     raise HarnessError("Replanning service unavailable")
                 task = deepcopy(packet["original_tasks"][0])
                 task.update(id="prepare", skills=["missing-business-skill"])
-                revised(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare", updates=[{
-                    "id": "greet", "description": packet["original_tasks"][0]["description"],
-                    "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}])
+                revised(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare", updates=[update(packet["original_tasks"][0], deps=["prepare"])])
 
         self.config.data["runtime"]["max_agent_dispatches"] = 3
         backend = RecordingBackend(fail_replan)
@@ -237,9 +235,7 @@ class TaskStageRecoveryTests(RepoCase):
             elif trigger_kind(kwargs, packet) == "task":
                 task = deepcopy(packet["original_tasks"][0])
                 task.update(id="prepare", skills=["missing-business-skill"])
-                revised(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare", updates=[{
-                    "id": "greet", "description": packet["original_tasks"][0]["description"],
-                    "add_depends_on": ["prepare"], "add_allowed_paths": [], "add_required_commands": []}])
+                revised(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare", updates=[update(packet["original_tasks"][0], deps=["prepare"])])
 
         self.config.data["runtime"]["max_agent_dispatches"] = 3
         backend = RecordingBackend(unknown_skill)
@@ -266,7 +262,7 @@ class TaskStageRecoveryTests(RepoCase):
     def test_increasing_dispatch_budget_resumes_corrective_decision_without_rerolling_rejection(self):
         def corrective(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(call["kind"] == "final_review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 task = deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", title="Fix final review finding", depends_on=["greet"])

@@ -7,7 +7,7 @@ from harness import stops
 from harness.process_runtime import ProcessOutcome
 from harness.util import EvidenceError, HarnessError, ProcessTimeout, read_json, run_process, write_json
 from test_harness import RepoCase, ROOT, crash_after_save, decide_bound, review_bound, walk_exit
-from test_runtime_changes import ScriptedBackend, decided, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, decided, finding, revised, set_review, trigger_kind
 
 
 class FinalStageRecoveryTests(RepoCase):
@@ -242,7 +242,7 @@ class FinalStageRecoveryTests(RepoCase):
     def test_saved_rejection_derives_the_decision_after_crash_before_request(self):
         def corrective(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(call["kind"] == "final_review" for call in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 task = deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", title="Correct final finding", depends_on=["greet"])
@@ -384,7 +384,7 @@ class FinalStageRecoveryTests(RepoCase):
     def test_reverify_cannot_skip_the_decision_after_review_rejection(self):
         def rejected_and_unavailable(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif kwargs["role"] == "commander" and sum(call["kind"] == "decide" for call in backend.calls) == 1:
                 raise HarnessError("Commander service unavailable")
 
@@ -404,7 +404,7 @@ class FinalStageRecoveryTests(RepoCase):
     def test_returned_rejection_replays_validation_after_bind_interrupt_without_reroll(self):
         def reject_final(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
 
         backend = ScriptedBackend(reject_final)
         engine = self.engine(backend)

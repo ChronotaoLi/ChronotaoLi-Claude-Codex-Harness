@@ -8,7 +8,7 @@ from harness.cleanup import cleanup_run
 from harness.process_runtime import ProcessOutcome
 from harness.util import HarnessError, read_json, run_process, write_json
 from test_harness import ROOT, RepoCase, crash_after_save, decide_bound, walk_exit
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import READ_ONLY, ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
 class StoppedRecoveryTests(RepoCase):
@@ -28,8 +28,7 @@ class StoppedRecoveryTests(RepoCase):
                 result.update(status="blocked", blockers=["Task needs a revised approach"], blocker_kind="task")
             if trigger_kind(kwargs, packet) == "task" and "operator_answer" in packet:
                 revised(result, packet, "Use the clarified implementation approach",
-                        updates=[{"id": "greet", "description": "Implement greet with the revised approach",
-                                  "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                        updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
         return ScriptedBackend(change)
 
     def test_question_survives_plain_resume_and_answer_leads_to_one_decide(self):
@@ -117,7 +116,7 @@ class StoppedRecoveryTests(RepoCase):
     def corrective_backend(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final":
                 number = sum(c["kind"] == "decide" for c in backend.calls)
                 task = copy.deepcopy(packet["original_tasks"][0])
@@ -144,7 +143,7 @@ class StoppedRecoveryTests(RepoCase):
     def test_structurally_invalid_rejection_is_redone_not_preserved(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review":
-                result.update(verdict="request_changes", findings=[finding()], extra="invalid field")
+                set_review(result, [finding()], extra="invalid field")
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         # Without a valid structure the rejection cannot veto: it is redone once.
@@ -162,7 +161,7 @@ class StoppedRecoveryTests(RepoCase):
     def test_final_question_answer_revises_before_a_new_snapshot_can_be_reviewed(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(c["kind"] == "final_review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final" and "operator_answer" in packet:
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", depends_on=["greet"])

@@ -319,6 +319,15 @@ def _check_dispatch_records(dispatches, state, needs_files, check):
         return
 
 
+def exit_owed(entry):
+    """A started dispatch (a saved PGID, or past ``prepared``) whose exit the ledger has not confirmed.
+
+    ensure_dispatches_exited establishes exactly these exits; a caller that may not observe reads the same selection.
+    """
+    return entry.get("exit_confirmed") is not True and (entry.get("pgid") is not None
+                                                        or entry.get("process_state") != "prepared")
+
+
 def ensure_dispatches_exited(dispatches, *, state, directory, observe=group_alive):
     """Check exits without changing ledger or journal, using one held state root for evidence."""
     from .command_server import ensure_command_processes_exited
@@ -326,17 +335,16 @@ def ensure_dispatches_exited(dispatches, *, state, directory, observe=group_aliv
     exited = []
 
     def needs_record(entry, pgid):
-        return (entry.get("exit_confirmed") is not True and pgid is None
-                and entry.get("process_state") != "prepared")
+        return pgid is None and exit_owed(entry)
 
     def check(entry, pgid, files):
         commands = entry.get("command_directory")
         if commands is not None:
             ensure_command_processes_exited(commands, entry, state=files, observe=observe)
         verification_record = _verification_record_parts(entry)
-        if entry.get("exit_confirmed") is True:
+        if not exit_owed(entry):
             return
-        from_record = needs_record(entry, pgid)
+        from_record = pgid is None
         if from_record:
             not_started, pgid = _dispatch_process_exit(entry, directory, files, verification_record)
             if not_started:
@@ -355,7 +363,7 @@ def ensure_dispatches_exited(dispatches, *, state, directory, observe=group_aliv
                 raise HarnessError(f"旧 dispatch {entry.get('id', '<unknown>')} 的进程组仍存在；{hint}",
                                    stop=_exit_unconfirmed(entry))
             exited.append(entry)
-        elif entry.get("process_state") != "prepared":
+        else:
             raise HarnessError(f"无法确认旧 dispatch {entry.get('id', '<unknown>')} 已退出；{hint}",
                                stop=_exit_unconfirmed(entry))
 

@@ -15,7 +15,7 @@ from harness.contracts import (DECIDE, PLAN, REVIEW, WORK, envelope, output_cons
 from harness.review_progress import claims_for_review, delivered_worker_findings
 from harness.util import HarnessError, read_json, write_json
 from test_harness import RepoCase, ROOT
-from test_runtime_changes import ScriptedBackend, finding, finding_key, revised, trigger_kind
+from test_runtime_changes import UNHELD_BASIS, ScriptedBackend, finding, finding_key, review_output, revised, set_review, trigger_kind
 
 
 def rows(count):
@@ -27,13 +27,15 @@ def labelled(packet):
 
 
 def complete_rows(packet):
-    """A dispatched packet's required rows with each source artifact restored.
+    """A dispatched packet's required rows as a ledger copy holds them: their identity, each source artifact restored.
 
-    The packet may factor artifacts into required_finding_sources; comparing
-    complete rows also covers a mutated source path.
+    The packet may factor artifacts into required_finding_sources, and its rows
+    also carry their findings' statements (test_finding_statements); comparing
+    complete identities also covers a mutated source path.
     """
     sources = packet.get("required_finding_sources", {})
-    return [{**row, "artifact": row["artifact"] if "artifact" in row
+    return [{"key": row["key"], "review_dispatch_id": row["review_dispatch_id"], "finding_index": row["finding_index"],
+             "label": row["label"], "artifact": row["artifact"] if "artifact" in row
              else sources[row["review_dispatch_id"]]["artifact"]}
             for row in packet.get("required_findings", [])]
 
@@ -66,8 +68,7 @@ class KeyedContractTests(unittest.TestCase):
             self.assertFalse(any(".*" in item["path"] for item in output_constraints(schema)))
 
     def test_extra_missing_or_misshapen_keys_are_structural_errors(self):
-        base = {"task_id": "t", "dispatch_id": "d", "verdict": "approve", "summary": "ok", "findings": [],
-                "approved_memory_keys": []}
+        base = {"task_id": "t", "dispatch_id": "d", **review_output(summary="ok", approved_memory_keys=[])}
         good = {"status": "resolved", "evidence": ["checked"]}
         cases = {"extra key": {"f1": good, "f2": good, "f3": good},
                  "missing key": {"f1": good},
@@ -118,7 +119,7 @@ class KeyedLifecycleTests(RepoCase):
             if kwargs["kind"] != "review":
                 return
             if len(self.calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             else:
                 result["finding_dispositions"]["f9"] = {"status": "resolved", "evidence": ["advisory"]}
         backend = ScriptedBackend(change)
@@ -138,7 +139,7 @@ class KeyedLifecycleTests(RepoCase):
     def test_extra_repair_claim_key_rejects_the_worker_result(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and len(self.calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif kwargs["role"] == "worker" and "repair_claims" in result:
                 result["repair_claims"]["f9"] = {"summary": "voluntary", "evidence_paths": ["hello.py"]}
                 write_json(kwargs["job"] / "response.json", result)
@@ -162,10 +163,10 @@ class KeyedLifecycleTests(RepoCase):
             if kwargs["role"] == "worker":
                 self.candidate(kwargs, backend)
             elif kwargs["kind"] == "review" and number == 1:
-                result.update(verdict="request_changes", findings=[{**finding(), "id": x} for x in "ABC"])
+                set_review(result, [{**finding(), "id": x} for x in "ABC"])
             elif kwargs["kind"] == "review" and number == 2:
-                result.update(verdict="request_changes", findings=[
-                    {**finding(), "id": "E"}, {**finding("advisory", "preference"), "id": "D"}])
+                result.update(findings=[
+                    {**finding(), "id": "E"}, {**finding("advisory", basis=UNHELD_BASIS), "id": "D"}])
         backend = ScriptedBackend(change)
         result = self.engine(backend).start("Implement greet", self.plan())
         self.assertEqual((result["status"], result["attempts"]), ("completed", {"greet": 3}))
@@ -180,9 +181,9 @@ class KeyedLifecycleTests(RepoCase):
     def test_repeated_labels_are_independent_findings_and_approval_labels_may_repeat(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and len(self.calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding(), finding()])
+                set_review(result, [finding(), finding()])
             elif kwargs["kind"] == "review":
-                result["findings"] = [finding("advisory", "preference")] * 2
+                result["findings"] = [finding("advisory", basis=UNHELD_BASIS)] * 2
         backend = ScriptedBackend(change)
         result = self.engine(backend).start("Implement greet", self.plan())
         self.assertEqual(result["status"], "completed")
@@ -196,12 +197,12 @@ class KeyedLifecycleTests(RepoCase):
             if kwargs["role"] == "worker":
                 self.candidate(kwargs, backend)
             elif kwargs["kind"] == "review" and number == 1:
-                result.update(verdict="request_changes", findings=[
-                    {**finding(), "id": "A"}, {**finding("advisory", "preference"), "id": "N"}, {**finding(), "id": "B"}])
+                set_review(result, [
+                    {**finding(), "id": "A"}, {**finding("advisory"), "id": "N"}, {**finding(), "id": "B"}])
             elif kwargs["kind"] == "review" and number == 2:
-                result.update(verdict="request_changes", findings=[])
                 result["finding_dispositions"][finding_key(packet, resolved)]["status"] = "resolved"
                 result["finding_dispositions"][finding_key(packet, still_open)]["status"] = "open"
+                set_review(result, [])
         return ScriptedBackend(change)
 
     def test_each_key_closes_only_the_finding_it_was_bound_to(self):
@@ -223,7 +224,7 @@ class KeyedLifecycleTests(RepoCase):
         self.config.data["runtime"]["max_attempts"] = 2
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review":
-                result.update(verdict="request_changes", findings=[{**finding(), "id": f"R{len(backend.calls)}"}])
+                set_review(result, [{**finding(), "id": f"R{len(backend.calls)}"}])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
@@ -243,7 +244,7 @@ class KeyedLifecycleTests(RepoCase):
         """First review rejects; the second worker returns a result that carries repair_claims."""
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and len(self.calls(backend, kind="review")) == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif kwargs["role"] == "worker" and len(self.calls(backend, role="worker")) == 2:
                 self.assertIn("f1", result["repair_claims"])
                 second_worker(kwargs, result)
@@ -313,7 +314,7 @@ class FinalKeyedLifecycleTests(RepoCase):
         def change(backend, kwargs, packet, result):
             number = sum(c["kind"] == "final_review" for c in backend.calls)
             if kwargs["kind"] == "final_review" and number == 1:
-                result.update(verdict="request_changes", findings=[finding()])
+                set_review(result, [finding()])
             elif trigger_kind(kwargs, packet) == "final" and number == 1:
                 task = copy.deepcopy(packet["original_tasks"][0])
                 task.update(id="correct", depends_on=["greet"])
@@ -379,7 +380,7 @@ class TaskReviewInterruptionTests(RepoCase):
     def backend(self):
         def change(backend, kwargs, packet, result):
             if kwargs["kind"] == "review" and sum(c["kind"] == "review" for c in backend.calls) == 1:
-                result.update(verdict="request_changes", findings=[finding(), {**finding(), "id": "second"}])
+                set_review(result, [finding(), {**finding(), "id": "second"}])
         return ScriptedBackend(change)
 
     def test_interrupted_review_reuses_the_saved_mapping_without_extra_model_calls(self):

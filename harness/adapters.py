@@ -475,7 +475,7 @@ class DemoBackend:
                 result["repair_claims"] = {key: {"summary": "Offline fixture reimplemented greet",
                     "evidence_paths": ["hello.py"]} for key in schema["properties"]["repair_claims"]["required"]}
         elif role == "reviewer":
-            result = {"verdict": "approve", "summary": "Demo simulated review", "findings": [],
+            result = {"summary": "Demo simulated review", "findings": [],
                       "approved_memory_keys": []}
             if "finding_dispositions" in schema["properties"]:
                 result["finding_dispositions"] = {key: {"status": "resolved",
@@ -497,6 +497,8 @@ class DemoBackend:
             else:
                 result = {**empty, "action": "implement", "selected_task": trigger["ready"][0],
                           "instruction": "Complete this one task and satisfy its acceptance criteria."}
+                if "review" in feedback or "review_conflict" in feedback:
+                    result["reason"] = "The rejected candidate still fails the task's acceptance; repair it within the original scope."
         value = {**ids, **result}
         write_json(job / "response.json", value)
         (job / "prompt.txt").write_text(prompt, encoding="utf-8")

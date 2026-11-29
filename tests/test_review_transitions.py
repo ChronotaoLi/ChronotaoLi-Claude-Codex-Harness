@@ -14,12 +14,14 @@ from unittest.mock import patch
 
 import harness.finalization as finalization
 from harness import git
+from harness.contracts import review_approved
 from harness.finalization import FinalAcceptance
+from harness.review_progress import batch_after
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import HarnessError, read_json, write_json
 from test_harness import RepoCase, after_save, crash_point
 import test_review_batches as batches   # by module: a TestCase imported by name is collected again here
-from test_runtime_changes import ScriptedBackend, finding, revised, trigger_kind
+from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 TASK_KEY, FINAL_KEY = "reviewer:review:greet", "reviewer:final_review:final"
 
@@ -151,8 +153,7 @@ def final_rejections(count, findings, task_change=None):
     def change(backend, kwargs, packet, result):
         finals = len(batches.calls(backend, kind="final_review"))
         if kwargs["kind"] == "final_review" and finals <= count:
-            result.update(verdict="request_changes",
-                          findings=[{**finding(), "id": f"g{finals}-{index}"} for index in range(findings)])
+            set_review(result, [{**finding(), "id": f"g{finals}-{index}"} for index in range(findings)])
         elif trigger_kind(kwargs, packet) == "final":
             correction = copy.deepcopy(packet["original_tasks"][0])
             correction.update(id=f"correct{finals}", depends_on=["greet"])
@@ -404,14 +405,19 @@ class ApprovedBatchProgressTests(TransitionCase):
             rows = result.get("finding_dispositions") or {}
             if "f1" in rows:
                 rows["f1"].update(status="open", evidence=["not resolved"])
+
+        def no_blocking(review):
+            # The derivation bypassed: a batch without a blocking finding is taken as an approval, open rows or not.
+            return not any(item["severity"] == "blocking" for item in review["findings"])
         for side in ("task", "final"):
             with self.subTest(side):
                 self.setUp()
                 self.config.data["runtime"]["max_agent_dispatches"] = 12
+                gaps, raised = contextlib.ExitStack(), []
                 if side == "task":
                     backend, key = batches.scripted([1], lambda backend, kwargs, packet, result, number: leave_open(
                         backend, kwargs, packet, result)), TASK_KEY
-                    gaps = patch("harness.task_lifecycle.disposition_gaps", return_value=[])
+                    targets, gate = ("harness.task_lifecycle.review_approved",), "harness.task_lifecycle.batch_after"
                 else:
                     backend = final_rejections(1, 1, None)
                     original = backend.change
@@ -421,14 +427,23 @@ class ApprovedBatchProgressTests(TransitionCase):
                         if kwargs["kind"] == "final_review" and len(batches.calls(backend, kind="final_review")) == 2:
                             leave_open(backend, kwargs, packet, result)
                     backend.change, key = change, FINAL_KEY
-                    # The approval contract of the traversal is bypassed too, as the gap check of registration is.
-                    gaps = contextlib.ExitStack()
-                    for target in ("harness.finalization.disposition_gaps", "harness.review_progress.disposition_gaps"):
-                        gaps.enter_context(patch(target, return_value=[]))
+                    # The approval contract of the traversal is bypassed too, as the derivation of registration is.
+                    targets = ("harness.finalization.review_approved", "harness.review_progress.review_approved")
+                    gate = "harness.finalization.batch_after"
+                for target in targets:
+                    gaps.enter_context(patch(target, side_effect=no_blocking))
+                def spied(*args, **kwargs):
+                    try:
+                        return batch_after(*args, **kwargs)
+                    except HarnessError as error:
+                        raised.append(error)
+                        raise
+                gaps.enter_context(patch(gate, side_effect=spied))
                 engine = self.engine(backend)
                 with gaps, self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", batches.plan())
-                self.assertIn("没有关闭", str(caught.exception))
+                # The batch sequence check refused it: the approved batch closed less than its rows.
+                self.assertEqual(raised, [caught.exception])
                 saved = batches.state(engine)
                 self.assert_stop(saved, "evidence", "runtime_integrity")
                 kind = "review" if side == "task" else "final_review"
@@ -542,7 +557,7 @@ class CandidateChangeTests(LedgerSweepCase):
                     self.assertTrue(all(len(set(ids)) == len(ids) for ids in registrations(result)))
                     history = result["review_history"]["greet"]
                     self.assertEqual(([record["dispatch_id"] for record in history].count(dispatch), len(history)), (1, 2))
-                    self.assertEqual(history[-1]["review"]["verdict"], "approve")
+                    self.assertTrue(review_approved(history[-1]["review"]))
                     ends[point] = (signature(backend)[before:], [record.get("status") for record in history])
                     self.assertEqual(ends[point], ends[None])
 
@@ -651,9 +666,9 @@ class LeaveTransitionTests(LedgerSweepCase):
             seen = {"calls": []}
             with patch.object(resumed.services.scheduler, "next_step", side_effect=derived):
                 result = resumed.resume(engine.run["id"])
-            self.assertEqual((seen["calls"], seen["history"]), ([0], ["rejected", "invalid_rejected"]))
+            self.assertEqual((seen["calls"], seen["history"]), ([0], ["rejected", "left_rejected"]))
             self.assertEqual([record["status"] for record in result["final_history"]],
-                             ["rejected", "invalid_rejected", "approved"])
+                             ["rejected", "left_rejected", "approved"])
             return result
         self.sweep_ledger(lambda: c_then_a("request_changes"), FinalAcceptance.publish_written_leave, None, run)
 

@@ -6,12 +6,12 @@ import unittest
 
 from harness import stops
 from harness.adapters import provider_schema
-from harness.contracts import (DETAIL, REVIEW, WORK, envelope, output_constraints,
-                               validate_review)
+from harness.contracts import DETAIL, REVIEW, WORK, envelope, output_constraints
 from harness.context import WORKER_CONTEXT_CHARS
 from harness.util import dump, HarnessError, read_json
 from test_harness import RepoCase, ROOT
-from test_runtime_changes import ScriptedBackend, validate_work_contract, revised, trigger_kind
+from test_runtime_changes import (READ_ONLY, ScriptedBackend, review_output, revised, trigger_kind, update, validate_work_contract,
+                                  validated_review)
 
 
 def work(**fields):
@@ -37,7 +37,7 @@ class WorkerSummaryContractTests(unittest.TestCase):
                                    **({"status": "blocked", "blocker_kind": "task"} if field == "blockers" else {})))
         self.assertEqual(DETAIL["maxLength"], 4000)
         with self.assertRaisesRegex(HarnessError, "response.summary"):
-            validate_review({"verdict": "approve", "summary": "r" * 4001, "findings": [], "approved_memory_keys": []})
+            validated_review(review_output(summary="r" * 4001, approved_memory_keys=[]))
         self.assertIs(REVIEW["properties"]["summary"], DETAIL)
 
     def test_exposed_constraints_and_provider_schema_follow_the_new_bound(self):
@@ -93,8 +93,7 @@ class WorkerSummaryLifecycleTests(RepoCase):
                     elif trigger_kind(kwargs, packet) == "task" and packet["trigger"]["feedback"]:
                         seen.append(packet["trigger"]["feedback"]["worker"])
                         revised(result, packet, "Clarify prerequisite",
-                                updates=[{"id": "greet", "description": "Implement greet with the prerequisite",
-                                          "add_depends_on": [], "add_allowed_paths": [], "add_required_commands": []}])
+                                updates=[update(self.plan()["tasks"][0], commands=[READ_ONLY])])
                 backend = ScriptedBackend(blocked_first)
                 engine = self.engine(backend)
                 result = engine.start("Implement greet", self.plan())

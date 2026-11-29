@@ -123,6 +123,15 @@ class LedgerReferenceTests(RepoCase):
         self.assertEqual(row['id'], category + '_' + snapshot_digest({k: v for k, v in artifact.items() if k != 'id'}))
         return artifact
 
+    def assert_record(self, row, category):
+        """Row = the complete record, plus a digest-bound reference to its file."""
+        self.assertEqual(Path(row['artifact']).parent.name, category)
+        self.assertEqual(sha(row['artifact']), row['artifact_digest'])
+        artifact = read_json(Path(row['artifact']))
+        self.assertEqual(artifact, {k: v for k, v in row.items() if k not in ('artifact', 'artifact_digest')})
+        self.assertEqual(row['id'], category + '_' + snapshot_digest({k: v for k, v in artifact.items() if k != 'id'}))
+        return artifact
+
     def test_fixture_ledger_keeps_references_and_digests_without_bodies(self):
         active = []
 
@@ -171,30 +180,24 @@ class LedgerReferenceTests(RepoCase):
                              'overhead_chars': report['field_sizes'][0]['overhead_chars'], 'container': True})
             self.assertEqual(report['used_chars'], report['required_chars'] + report['memory_chars'])
 
-    def test_execution_guidance_is_recorded_by_reference_and_projected_to_next_worker(self):
+    def test_task_constraint_is_recorded_by_reference_and_projected_to_next_worker(self):
         engine, backend, command = waiting(self)
-        source = engine.run['continuation_history'][-1]
-        path = self.repo / 'guidance.json'
         summary = 'Check the rollback path before the formal gates.'
-        write_json(path, {'task_id': 'greet', 'source_dispatch_id': source['source']['dispatch_id'],
-                          'source_snapshot_digest': source['snapshot_digest'], 'summary': summary})
         calls = len(backend.calls)
-        with self.assertRaises(HarnessError):
-            self.engine(backend).resume(engine.run['id'], execution_guidance=path)
+        registered = self.engine(backend).constrain(engine.run['id'], {'task_id': 'greet', 'summary': summary})
         self.assertEqual(len(backend.calls), calls)
         saved = read_json(engine.directory / 'state.json')
-        self.assertEqual(len(saved['execution_guidance']), 1)
-        row = saved['execution_guidance'][0]
-        artifact = self.assert_projection(row, 'execution-guidance')
-        self.assertEqual(artifact['snapshot_digest'], source['snapshot_digest'])
+        self.assertEqual(saved['task_constraints'], [registered['constraint']])
+        row = saved['task_constraints'][0]
+        self.assertEqual(row['artifact'], str(engine.directory / 'task-constraints' / (row['id'] + '.json')))
+        self.assertEqual(self.assert_record(row, 'task-constraints')['summary'], summary)
+        # Registering grants nothing: the continuation still waits for its command.
+        self.assertEqual(saved['pending_continuation'], engine.run['continuation_history'][-1]['id'])
         self.config.data['permissions']['worker_commands'].append(command)
         result = self.engine(backend).resume(engine.run['id'])
         self.assertEqual(result['status'], 'completed')
-        projected = [call for call in backend.calls if call['role'] == 'worker'][-1]['packet']['execution_guidance']
-        self.assertEqual(projected[0]['id'], row['id'])
-        self.assertEqual(projected[0]['input']['summary'], summary)
-        self.assertNotIn('snapshot', projected[0])
-        self.assertTrue(projected[0]['applicability']['current_candidate_matches'])
+        worker = [call for call in backend.calls if call['role'] == 'worker'][-1]['packet']
+        self.assertEqual(worker['task_constraint'], {'id': row['id'], 'summary': summary})
 
     def test_continuation_rejection_keeps_original_snapshot_and_is_consumed_by_fresh_worker(self):
         engine, backend, _ = waiting(self)
@@ -223,7 +226,7 @@ class LedgerReferenceTests(RepoCase):
                 if path.parent.name == category:
                     raise KeyboardInterrupt()
             return patch.object(continuation_module, 'write_json', write)
-        for index, category in enumerate(('continuations', 'execution-guidance', 'continuation-rejections')):
+        for index, category in enumerate(('continuations', 'task-constraints', 'continuation-rejections')):
             with self.subTest(category=category):
                 if index:
                     self.setUp()
@@ -240,26 +243,25 @@ class LedgerReferenceTests(RepoCase):
                 else:
                     engine, backend, command = waiting(self)
                     row = engine.run['continuation_history'][-1]
-                    path = self.repo / 'operator.json'
-                    if category == 'execution-guidance':
-                        value = {'task_id': 'greet', 'source_dispatch_id': row['source']['dispatch_id'],
-                                 'source_snapshot_digest': row['snapshot_digest'], 'summary': 'Keep the retained candidate.'}
-                        option = {'execution_guidance': path}
+                    if category == 'task-constraints':
+                        value = {'task_id': 'greet', 'summary': 'Keep the retained candidate.'}
+                        register = lambda: self.engine(backend).constrain(engine.run['id'], value)
+                        option = {}
                     else:
-                        value = {'request_id': row['id'], 'reason': 'Use another approach.'}
+                        path = self.repo / 'operator.json'
+                        write_json(path, {'request_id': row['id'], 'reason': 'Use another approach.'})
                         option = {'reject_request': path}
-                    write_json(path, value)
-                    key = 'execution_guidance' if category == 'execution-guidance' else 'continuation_rejections'
+                        register = lambda: self.engine(backend).resume(engine.run['id'], **option)
+                    key = 'task_constraints' if category == 'task-constraints' else 'continuation_rejections'
                     with interrupt_after(category), self.assertRaises(KeyboardInterrupt):
-                        self.engine(backend).resume(engine.run['id'], **option)
+                        register()
                     saved = read_json(engine.directory / 'state.json')
                     self.assertFalse(saved.get(key))
                     self.assertEqual(saved['pending_continuation'], row['id'])
-                    if category == 'execution-guidance':
-                        # Identical input adopts the orphan artifact; the request still waits.
-                        with self.assertRaises(HarnessError):
-                            self.engine(backend).resume(engine.run['id'], **option)
-                        option = {}
+                    if category == 'task-constraints':
+                        # Identical input adopts the orphan record; it only registers, so the request still waits.
+                        self.assertTrue(register()['changed'])
+                        self.assertEqual(read_json(engine.directory / 'state.json')['pending_continuation'], row['id'])
                 calls = sum(call['role'] == 'worker' for call in backend.calls)
                 self.assertEqual(calls, 1)
                 files = list((engine.directory / category).glob('*.json'))
@@ -268,11 +270,11 @@ class LedgerReferenceTests(RepoCase):
                     self.config.data['permissions']['worker_commands'].append(command)
                 result = self.engine(backend).resume(engine.run['id'], **option)
                 self.assertEqual(result['status'], 'completed')
-                key = {'continuations': 'continuation_history', 'execution-guidance': 'execution_guidance',
+                key = {'continuations': 'continuation_history', 'task-constraints': 'task_constraints',
                        'continuation-rejections': 'continuation_rejections'}[category]
                 self.assertEqual(len(result[key]), 1)
                 self.assertEqual(result[key][0]['artifact'], str(files[0]))
-                self.assert_projection(result[key][0], category)
+                (self.assert_record if category == 'task-constraints' else self.assert_projection)(result[key][0], category)
                 self.assertEqual(list((engine.directory / category).glob('*.json')), files)
                 self.assertEqual(sum(call['role'] == 'worker' for call in backend.calls), 2)
 

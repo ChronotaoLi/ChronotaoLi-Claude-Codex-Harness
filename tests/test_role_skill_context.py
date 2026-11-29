@@ -28,10 +28,13 @@ class RoleSkillContextTests(RepoCase):
                 for entry in engine.run["dispatches"] if entry["role"] != "verification"]
 
     def test_legacy_role_reference_fits_budget_and_preserves_additional_skill(self):
-        # One role copy fits; the historical duplicate exceeds this actual dispatch budget.
+        # One role copy fits and the historical duplicate exceeds this actual dispatch budget, set between them. Measured
+        # on the merged tree, the same with a 116- and a 215-character temporary directory: the largest prompt (the
+        # worker's) 36.4K, the duplicate 58.3K.
+        budget = 47000
         role = self.skills / "harness-worker" / "SKILL.md"
         role.write_text(role.read_text() + "\n" + "role context " * 650)
-        self.config.data["runtime"]["context_chars"] = 32000
+        self.config.data["runtime"]["context_chars"] = budget
         plan = read_json(ROOT / "examples" / "plan.json")
         plan["tasks"][0]["skills"] = ["harness-worker", "project-checks"]
         engine = self.engine()
@@ -42,9 +45,9 @@ class RoleSkillContextTests(RepoCase):
         self.assertEqual(worker["role_skill"], read_skill(self.skills, "harness-worker"))
         self.assertEqual(worker["task_skills"], {"project-checks": self.extra_text})
         report = read_json(engine.directory / "dispatches" / entry["id"] / "context-report.json")
-        self.assertLessEqual(report["used_chars"], 32000)
+        self.assertLessEqual(report["used_chars"], budget)
         worker["task_skills"]["harness-worker"] = worker["role_skill"]
-        self.assertGreater(len(dump(worker)), 32000)
+        self.assertGreater(len(dump(worker)), budget)
         self.assertEqual(len([e for e in result["dispatches"] if e["role"] == "worker"]), 1)
         self.assertEqual(len(result["accepted"]), 1)
 
