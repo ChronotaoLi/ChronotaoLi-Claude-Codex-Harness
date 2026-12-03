@@ -7,6 +7,7 @@ from pathlib import Path
 from acceptance_support import accept_now, acceptance_checkout
 from harness import git
 from harness.util import HarnessError, read_json, write_json
+from test_harness import assert_stop
 
 
 ACCEPT_MESSAGE = {"subject": "Accept reviewed change", "body": ""}
@@ -34,14 +35,17 @@ class GitBoundaryRepairsTests(unittest.TestCase):
     def test_single_segment_glob_cannot_authorize_nested_change(self):
         (self.repo / "src/nested/leaf.py").write_text("changed\n")
         for scope in (["src/*"], ["*.py"], ["leaf.py"]):
-            with self.subTest(scope=scope), self.assertRaisesRegex(HarnessError, "越界"):
-                git.check_scope(self.repo, scope)
+            with self.subTest(scope=scope):
+                with self.assertRaises(HarnessError) as caught:
+                    git.check_scope(self.repo, scope)
+                assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "src/nested/leaf.py"})
         self.assertEqual(git.check_scope(self.repo, ["src/**/*.py"]), ["src/nested/leaf.py"])
         (self.repo / "src/root.py").write_text("changed root\n")
         self.assertEqual(git.check_scope(self.repo, ["src/**/*.py"]),
                          ["src/nested/leaf.py", "src/root.py"])
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(self.repo, ["nested/**/*.py"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "src/nested/leaf.py"})
 
     def test_character_classes_and_question_marks_stay_in_one_segment(self):
         nested = self.repo / "src/nested/leaf.py"
@@ -49,8 +53,10 @@ class GitBoundaryRepairsTests(unittest.TestCase):
         self.assertEqual(git.check_scope(self.repo, ["src/n?sted/[!x]eaf.[py][py]"]),
                          ["src/nested/leaf.py"])
         for pattern in ("src/*leaf.py", "src/?/leaf.py", "src/nested/[!l]eaf.py"):
-            with self.subTest(pattern=pattern), self.assertRaisesRegex(HarnessError, "越界"):
-                git.check_scope(self.repo, [pattern])
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(HarnessError) as caught:
+                    git.check_scope(self.repo, [pattern])
+                assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "src/nested/leaf.py"})
 
     def test_scope_validator_and_runtime_protect_metadata_roots(self):
         for pattern in ("/src/*", "../src", "src/../outside.txt", "./src/*", "src//*.py",
@@ -62,13 +68,17 @@ class GitBoundaryRepairsTests(unittest.TestCase):
         for root in (".harness", ".codex", ".claude"):
             path = self.repo / root
             path.write_text("protected\n")
-            with self.subTest(root=root), self.assertRaisesRegex(HarnessError, "受保护"):
-                git.check_scope(self.repo, ["**"])
+            with self.subTest(root=root):
+                with self.assertRaises(HarnessError) as caught:
+                    git.check_scope(self.repo, ["**"])
+                assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": root})
             path.unlink()
             path.mkdir()
             (path / "config").write_text("protected\n")
-            with self.subTest(root=root + "/config"), self.assertRaisesRegex(HarnessError, "受保护"):
-                git.check_scope(self.repo, ["**"])
+            with self.subTest(root=root + "/config"):
+                with self.assertRaises(HarnessError) as caught:
+                    git.check_scope(self.repo, ["**"])
+                assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": root if root == ".harness" else root + "/config"})
             (path / "config").unlink()
             path.rmdir()
 
@@ -76,16 +86,19 @@ class GitBoundaryRepairsTests(unittest.TestCase):
         (self.repo / "src/root.py").unlink()
         self.assertEqual(git.check_scope(self.repo, ["src/*"]), ["src/root.py"])
         (self.repo / "outside.txt").unlink()
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(self.repo, ["src/**"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "outside.txt"})
         git.git(self.repo, "reset", "--hard", "HEAD")
         (self.repo / "outside.txt").rename(self.repo / "src/moved.py")
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(self.repo, ["src/**"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "outside.txt"})
         (self.repo / "src/moved.py").rename(self.repo / "outside.txt")
         (self.repo / "src/root.py").rename(self.repo / "renamed.py")
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(self.repo, ["src/**"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "renamed.py"})
         (self.repo / "renamed.py").rename(self.repo / "src/renamed.py")
         paths = git.check_scope(self.repo, ["src/*"])
         self.assertEqual(paths, ["src/renamed.py", "src/root.py"])
@@ -96,8 +109,9 @@ class GitBoundaryRepairsTests(unittest.TestCase):
 
     def test_scope_does_not_strip_real_filename_spaces(self):
         (self.repo / " name .txt ").write_text("exact name\n")
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(self.repo, ["name .txt"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": " name .txt "})
         self.assertEqual(git.check_scope(self.repo, [" name .txt "]), [" name .txt "])
 
     def test_snapshot_diagnostics_distinguish_added_modified_and_deleted(self):

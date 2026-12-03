@@ -1,7 +1,7 @@
 """Sequential task scheduling; services own their stage implementations.
 
 ``next_step`` is the single derivation of what happens next. It reads only the
-ledger, the worktree snapshot, the configured command grants and this process's
+ledger, the worktree snapshot, the configured command grants and this call's
 ``--reverify``/``--step`` options; no persistent flag says a decision is needed.
 ``--no-dispatch`` is not a step: it stops ``Dispatcher.dispatch_once`` before the next fresh call.
 """
@@ -12,16 +12,16 @@ from .continuation import continuation_gate, continuation_stop, resolve_continua
 from .dispatch import DispatchPaused
 from .finalization import needs_decision, same_snapshot_record
 from .operations import observe_terminal
-from .planning import attempt_limit_error, DECIDE_KEY, directive_mismatch
+from .planning import DECIDE_KEY, PlanApprovalHold, directive_mismatch
 from .recovery import acceptance_review_records, snapshot_digest
 from .run_store import RunStore
 from .util import HarnessError
-from . import interrupts, quota_wait, stops, task_constraints
+from . import finding_waivers, interrupts, quota_wait, stops, task_constraints
 from .services import RuntimeService
 
 Step = namedtuple("Step", "kind data")
 # Steps that advance durable state; none may run beside an unlanded decide receipt.
-ADVANCING = ("apply_revision", "continue_task", "supplied_plan", "worker", "final_review")
+ADVANCING = ("apply_revision", "continue_task", "supplied_plan", "worker", "final_review", "rereview")
 
 
 class Scheduler(RuntimeService):
@@ -31,21 +31,27 @@ class Scheduler(RuntimeService):
         if self.context.run.get("pending_continuation"):
             blocker = continuation_gate(self.context)
             if blocker is not None:
-                raise HarnessError(f"等待续作条件：{blocker}", stop=continuation_stop(self.context, blocker))
+                if blocker["kind"] == "budget":
+                    detail = f"等待续作条件：{blocker['task_id']} 请求单次时限至少 {blocker['minimum_timeout_seconds']} 秒"
+                else:
+                    detail = f"等待续作条件：{blocker}"
+                raise HarnessError(detail, stop=continuation_stop(self.context, blocker))
             resolve_continuation(self.context)
 
-    def next_step(self, *, step=False, accepted_this_call=0, resumed=False):
+    def next_step(self, *, step=False, accepted_this_call=0, resumed=False, reverify=False):
         # Every step derives from the plan: its published files are the authority.
         self.services.planning.verify_plan_authority()
         # A leave whose record file is written is a fact before anything is derived from the whole-run history.
         self.services.finalization.publish_written_leave()
-        result = self._next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed)
-        if (DECIDE_KEY in self.context.run["commander_receipts"] and result.kind in ADVANCING
-                and not (result.kind == "final_review" and self.context.reverify_requested)):
+        result = self._next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed, reverify=reverify)
+        receipt = self.context.run["commander_receipts"].get(DECIDE_KEY)
+        if (receipt is not None and result.kind in ADVANCING
+                and not (result.kind == "final_review" and reverify)):
+            self.services.receipts.require_bound_candidate(receipt, receipt["dispatch_id"])
             raise HarnessError("指挥决定回执与当前推导不符；保留现场", stop=stops.make("runtime_failure", "invariant"))
         return result
 
-    def _next_step(self, *, step, accepted_this_call, resumed):
+    def _next_step(self, *, step, accepted_this_call, resumed, reverify):
         run = self.context.run
         workflow, planning = self.services.workflow, self.services.planning
         workflow.require_commander_answer()
@@ -56,6 +62,8 @@ class Scheduler(RuntimeService):
         if not run["tasks"]:
             if run["original_tasks"]:
                 return Step("supplied_plan", {"tasks": deepcopy(run["original_tasks"])})
+            if DECIDE_KEY not in run["commander_receipts"]:
+                self.services.packets.preflight_final_context([], [], empty_plan=True)
             return Step("decide", {"kind": "plan"})
         pending = [t for t in run["tasks"] if t["id"] not in run["accepted"]]
         if pending:
@@ -70,6 +78,8 @@ class Scheduler(RuntimeService):
             if not runnable:
                 raise workflow.decision_required(workflow.task_decision_gate(ready[0]["id"]))
             ready = runnable
+            if grant := finding_waivers.rereview_grant(self.context, run.get("current_task")):
+                return Step("rereview", grant)
             # An existing selection owns its recovery edits/directive.
             # Otherwise independent work may proceed while an operator
             # supplies another task's explicitly declared commands.
@@ -80,12 +90,11 @@ class Scheduler(RuntimeService):
                     planning.require_task_commands([t["id"] for t in ready], "all_ready_tasks")
                 ready = runnable
             current = run.get("current_task")
-            limit = self.context.config.data["runtime"]["max_attempts"]
             if current:
                 self.services.tasks.check_task_scope(next(t for t in run["tasks"] if t["id"] == current))
-                used = self.services.budgets.task_budget_used(current)
-                if used >= limit:
-                    raise attempt_limit_error(current, limit, used)
+                # Settle an existing decision before checking whether a fresh attempt is allowed.
+                if DECIDE_KEY not in run["commander_receipts"]:
+                    self.services.budgets.require_task_attempt(current)
                 # A task's prerequisites must not prevent selecting other ready work.
                 # The selected worker is checked again before its invocation is counted.
                 self.services.environment.check_environment(current)
@@ -111,15 +120,19 @@ class Scheduler(RuntimeService):
             # Only an earlier whole-run record can bind this snapshot to a decision.
             snapshot = self.context.snapshot()
             record = same_snapshot_record(run["final_history"], snapshot_digest(snapshot), snapshot["head"])
-        if needs_decision(record, self.context.reverify_requested):
+        if grant := finding_waivers.rereview_grant(self.context, "final"):
+            return Step("rereview", grant)
+        if needs_decision(record, reverify):
+            if record["status"] in ("rejected", "left_rejected") and DECIDE_KEY not in run["commander_receipts"]:
+                self.services.budgets.require_final_rework(record)
             return Step("decide", self.services.finalization.trigger(record))
         return Step("final_review", None)
 
-    def execute(self, supplied_plan=None, *, step=False, resumed=False):
+    def execute(self, supplied_plan=None, *, step=False, resumed=False, reverify=False):
         quota = self.services.quota
         primary = None
         try:
-            self._execute_until_terminal(supplied_plan, step=step, resumed=resumed)
+            self._execute_until_terminal(supplied_plan, step=step, resumed=resumed, reverify=reverify)
             observe_terminal("额度终态登记", quota.terminal_saved)
             observe_terminal("写检查点", self.context.checkpoint)
             event = {"awaiting_approval": "plan_awaiting_approval", "paused": "run_paused",
@@ -133,7 +146,8 @@ class Scheduler(RuntimeService):
             # A sample is an observation of the saved terminal state and the outgoing error, if any.
             observe_terminal("结束额度采样", quota.end_of_call, primary)
 
-    def _execute_until_terminal(self, supplied_plan, *, step, resumed):
+    def _execute_until_terminal(self, supplied_plan, *, step, resumed, reverify=False):
+        pending_reverify = reverify
         try:
             try:
                 self.admission()
@@ -150,9 +164,10 @@ class Scheduler(RuntimeService):
                         for record in invalidated:
                             record["status"] = "invalidated"
                 self.services.workflow.synchronize_decision_requests()
+                already_published = bool(self.context.run["tasks"])
                 while not self.context.run["tasks"]:
                     interrupts.deliver()
-                    planned = self.next_step()
+                    planned = self.next_step(reverify=pending_reverify)
                     if planned.kind == "supplied_plan":
                         plan = supplied_plan if supplied_plan is not None else planned.data
                         self.services.planning.record_plan(self.services.planning.validate_tasks(plan), "Initial plan")
@@ -168,21 +183,12 @@ class Scheduler(RuntimeService):
                 self.services.planning.report_command_requirements()
                 # A kept proposal's replay judges the plan it would publish on these same records, so a plain
                 # resume reaches its stop again (invariant 36); the registered plan's estimate does not come first.
-                if ((not self.context.run["attempts"] or self.context.run.get("environment_updates")
-                     or self.context.run.get("operator_decisions")) and not self.services.planning.kept_proposal()):
+                if (already_published and (not self.context.run["attempts"] or self.context.run.get("environment_updates")
+                                           or self.context.run.get("operator_decisions"))
+                        and not self.services.planning.kept_proposal()):
                     # The estimate reads the whole-run history, a written leave included.
                     self.services.finalization.publish_written_leave()
                     self.services.packets.preflight_final_context()
-                if self.context.run["plan_approval_required"] and not self.context.run["plan_approved"]:
-                    plan = self.context.run["plan_history"][0]
-                    self.context.run["status"] = "awaiting_approval"
-                    self.context.run["stop"] = stops.make(
-                        "plan_approval", "initial_plan",
-                        data={"revision": plan["revision"], "task_count": len(self.context.run["tasks"])},
-                        source={"artifact": plan["artifact"], "artifact_digest": plan["artifact_digest"]})
-                    # Settled like every stop before its save: a load failure stops the run instead.
-                    self.services.lifecycle.settle_publication("plan_approval", "initial_plan")
-                    return self.context.save(terminal=True)
                 self.context.run["status"] = "running"
                 self.context.run.pop("stop", None)
                 quota_wait.clear(self.context.run)   # a killed process's wait is never inherited
@@ -195,10 +201,14 @@ class Scheduler(RuntimeService):
                 while True:
                     interrupts.deliver()
                     self.admission()
-                    action = self.next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed)
+                    action = self.next_step(step=step, accepted_this_call=accepted_this_call, resumed=resumed,
+                                            reverify=pending_reverify)
                     try:
                         if action.kind == "apply_revision":
                             self.services.planning.apply_pending_revision()
+                        elif action.kind == "rereview":
+                            lifecycle = self.services.finalization if action.data[0] == "final" else self.services.tasks
+                            lifecycle.start_rereview(action.data, reverify=pending_reverify)
                         elif action.kind == "continue_task":
                             if self.services.tasks.continue_task():
                                 accepted_this_call += 1
@@ -210,7 +220,8 @@ class Scheduler(RuntimeService):
                         elif action.kind == "decide":
                             self.services.planning.decide(action.data)
                         elif action.kind == "final_review":
-                            result = self.services.finalization.final_review(reverify=self.context.reverify_requested)
+                            requested, pending_reverify = pending_reverify, False
+                            result = self.services.finalization.final_review(reverify=requested)
                             if result:
                                 break
                         else:
@@ -224,6 +235,12 @@ class Scheduler(RuntimeService):
                 self.services.planning.verify_plan_authority()
                 self.context.run.update(status="completed", result=result)
                 self.context.save(terminal=True)
+            except PlanApprovalHold as hold:
+                value = hold.stop
+                self.context.run.update(status="awaiting_approval", stop=value)
+                quota_wait.clear(self.context.run)
+                self.services.lifecycle.settle_publication("plan_approval", value["reason"])
+                return self.context.save(terminal=True)
             except DispatchPaused:
                 # --step after an accepted task, or --no-dispatch before a fresh model call. One save also ends
                 # the stop and wait this call resumed from: a pause can come before the execution loop clears them.

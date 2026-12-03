@@ -60,7 +60,7 @@ class DemoResultBackend(FixtureCLIBackend):
         with tempfile.TemporaryDirectory() as scratch:
             value = DemoBackend().invoke(role=role, model=model, cwd=Path(scratch), job=Path(scratch), schema=schema,
                                          prompt=(job / "prompt.txt").read_text(encoding="utf-8"), run_path=run_path,
-                                         on_start=None)
+                                         on_start=None, call_limits=self._call_limits)
         argv[-1] = json.dumps(value)
         return argv
 

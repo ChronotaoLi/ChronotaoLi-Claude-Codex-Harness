@@ -13,7 +13,7 @@ import time
 from .operations import OPERATION_ID
 from .private_state import DARWIN_SYSTEM_ALIASES, ensure_private_state, _path
 from .state_files import StateFiles
-from .util import HarnessError, display_text, uid, write_json
+from .util import _cli_arguments, HarnessError, display_text, uid, write_json
 
 
 def _linked_run(state, operation_id):
@@ -49,17 +49,19 @@ def supervise(repo, arguments, *, config_path=None, operation_id=None, popen=Non
     """
     arguments = list(arguments)
     if not arguments or arguments[0] not in ('run', 'resume') or any(not isinstance(v, str) for v in arguments):
-        raise HarnessError('监督入口只接受 Harness run 或 resume 参数')
+        raise HarnessError('监督入口只接受 Harness run 或 resume 参数',
+                           stop=_cli_arguments('arguments'))
     if any(v == '--operation-id' or v.startswith('--operation-id=') for v in arguments):
-        raise HarnessError('监督入口独占 operation ID；请使用监督入口的 operation_id 参数')
+        raise HarnessError('监督入口独占 operation ID；请使用监督入口的 operation_id 参数',
+                           stop=_cli_arguments('arguments'))
     operation_id = uid('op') if operation_id is None else operation_id
     if not isinstance(operation_id, str) or not OPERATION_ID.fullmatch(operation_id):
-        raise HarnessError('无效 supervision operation ID')
+        raise HarnessError('无效 supervision operation ID', stop=_cli_arguments('--operation-id'))
     state = ensure_private_state(Path(repo))
     # Fail before launch if another invocation already owns the operation ID.
     operation_path = state / 'operations' / (operation_id + '.json')
     if operation_path.exists() or operation_path.is_symlink():
-        raise HarnessError('监督 operation ID 已存在')
+        raise HarnessError('监督 operation ID 已存在', stop=_cli_arguments('--operation-id'))
     supervision_id = uid('supervision')
     directory = _path(state / 'supervision', directory=True)
     directory.mkdir(exist_ok=True)
@@ -68,7 +70,8 @@ def supervise(repo, arguments, *, config_path=None, operation_id=None, popen=Non
     try:
         claim_fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError as error:
-        raise HarnessError('监督 operation ID 已被监督实例认领') from error
+        raise HarnessError('监督 operation ID 已被监督实例认领',
+                           stop=_cli_arguments('--operation-id')) from error
     os.close(claim_fd)
     receipt = dict(schema_version=1, supervision_id=supervision_id, operation_id=operation_id,
                    run_id=None, source='harness_supervisor_wait', process_observation='launching',

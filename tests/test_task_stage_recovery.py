@@ -6,7 +6,7 @@ from harness import git
 from harness.recovery import snapshot_digest
 from harness.util import HarnessError, ProcessTimeout, read_json, run_process
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT, interrupt_started_agent
+from test_harness import RepoCase, ROOT, assert_stop, interrupt_started_agent
 from test_runtime_changes import finding, revised, set_review, trigger_kind, update
 
 
@@ -155,8 +155,10 @@ class TaskStageRecoveryTests(RepoCase):
         dispatches = deepcopy(engine.run["dispatches"])
         for _ in range(2):
             resumed = self.engine(backend)
-            with self.assertRaisesRegex(HarnessError, "清理越界修改"):
+            with self.assertRaises(HarnessError) as caught:
                 resumed.resume(engine.run["id"])
+            assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope",
+                        data={"path": "outside.txt"}, source={"task_id": "greet"})
             self.assertEqual(resumed.run["attempts"], {"greet": 1})
             self.assertEqual(sum(resumed.run["attempts"].values()), 1)
             self.assertEqual(resumed.run["agent_dispatches"], 1)
@@ -177,8 +179,11 @@ class TaskStageRecoveryTests(RepoCase):
 
         backend = RecordingBackend(unavailable_once)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "Planning service"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet")
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "commander"}, source={"dispatch_id": backend.requests[-1]["dispatch_id"],
+                                                      "task_id": "run"})
         self.assertEqual(sum(engine.run["attempts"].values()), 0)
         self.assertEqual(engine.run["tasks"], [])
         result = self.engine(backend).resume(engine.run["id"])
@@ -190,43 +195,43 @@ class TaskStageRecoveryTests(RepoCase):
         self.assertIsNone(worker["packet"]["feedback"])
         self.assertEqual(result["agent_dispatches"], len(backend.requests))
 
-    def assert_replan_failure_budget(self, mode):
+    def test_decide_cli_failures_consume_only_the_dispatch_budget(self):
         def fail_replan(backend, kwargs, packet, result):
             if kwargs["role"] == "worker":
                 result.update(status="blocked", blocker_kind="task", blockers=["Need prerequisite"], summary="Needs preparation")
             elif trigger_kind(kwargs, packet) == "task":
-                if mode == "cli":
-                    raise HarnessError("Replanning service unavailable")
-                task = deepcopy(packet["original_tasks"][0])
-                task.update(id="prepare", skills=["missing-business-skill"])
-                revised(result, packet, "Add prerequisite", new_tasks=[task], selected="prepare", updates=[update(packet["original_tasks"][0], deps=["prepare"])])
+                raise HarnessError("Replanning service unavailable")
 
         self.config.data["runtime"]["max_agent_dispatches"] = 3
         backend = RecordingBackend(fail_replan)
         engine = self.engine(backend)
-        error = "service unavailable" if mode == "cli" else "不存在的 skill"
-        with self.assertRaisesRegex(HarnessError, error):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "commander"}, source={"dispatch_id": backend.requests[-1]["dispatch_id"],
+                                                      "task_id": "run"})
         self.assertEqual(len(engine.run["plan_history"]), 1)
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, error):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
-        expected_dispatches = 3 if mode == "cli" else 2
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "commander"}, source={"dispatch_id": backend.requests[-1]["dispatch_id"],
+                                                      "task_id": "run"})
+        expected_dispatches = 3
         self.assertEqual(resumed.run["agent_dispatches"], expected_dispatches)
         self.assertEqual(resumed.run["tasks"], self.plan()["tasks"])
         self.assertEqual(len(resumed.run["plan_history"]), 1)
         calls = list(backend.calls)
         again = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限" if mode == "cli" else error):
+        with self.assertRaises(HarnessError) as caught:
             again.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "used": 3, "limit": 3})
         self.assertEqual(again.run["agent_dispatches"], expected_dispatches)
         self.assertEqual(len(again.run["plan_history"]), 1)
         self.assertEqual(again.run["attempts"], {"greet": 1})
         self.assertEqual(backend.calls, calls)
         self.assertEqual(len({request["dispatch_id"] for request in backend.requests}), expected_dispatches)
-
-    def test_decide_cli_failures_consume_only_the_dispatch_budget(self):
-        self.assert_replan_failure_budget("cli")
 
     def test_replan_unknown_skill_is_redone_within_the_dispatch_budget(self):
         def unknown_skill(backend, kwargs, packet, result):
@@ -240,9 +245,13 @@ class TaskStageRecoveryTests(RepoCase):
         self.config.data["runtime"]["max_agent_dispatches"] = 3
         backend = RecordingBackend(unknown_skill)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效：.*不存在的 skill"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
         replans = [d for d in engine.run["dispatches"] if d.get("kind") == "decide"]
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "commander"},
+                    source={"dispatch_id": replans[-1]["id"], **replans[-1]["invalid_output"]})
+        # Unknown skills have no structured reason at the plan validator.
+        self.assertIn("不存在的 skill", str(caught.exception.__cause__.__cause__))
         self.assertEqual([d["status"] for d in replans], ["invalid", "invalid"])
         self.assertEqual(replans[1]["retry_of"], replans[0]["id"])
         self.assertEqual(engine.run["agent_dispatches"], 3)
@@ -251,8 +260,10 @@ class TaskStageRecoveryTests(RepoCase):
         calls = list(backend.calls)
         again = self.engine(backend)
         # The new request a resume would make needs a dispatch the budget no longer has.
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             again.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "used": 3, "limit": 3})
         self.assertEqual(again.run["agent_dispatches"], 3)
         self.assertEqual(len(again.run["plan_history"]), 1)
         self.assertEqual(again.run["attempts"], {"greet": 1})
@@ -275,15 +286,19 @@ class TaskStageRecoveryTests(RepoCase):
         self.config.data["runtime"]["max_agent_dispatches"] = 3
         backend = RecordingBackend(corrective)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "used": 3, "limit": 3})
         self.assertEqual(engine.run["final_history"][-1]["status"], "rejected")
         calls = list(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "used": 3, "limit": 3})
         self.assertEqual(backend.calls, calls)
-        self.config.data["runtime"]["max_agent_dispatches"] = 200
-        result = self.engine(backend).resume(engine.run["id"])
+        result = self.engine(backend).resume(engine.run["id"],
+            **self.raise_resume_limits({"max_agent_dispatches": 200}))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(result["plan_history"]), 2)
         self.assertEqual(set(result["accepted"]), {"greet", "correct"})

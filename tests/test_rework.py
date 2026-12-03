@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import observe, packets, review_progress, rework
+from harness import limits, observe, packets, review_progress, rework
 from harness.cli import status_summary
 from harness.context import REWORK_CONTEXT_CHARS
 from harness.util import HarnessError, read_json, write_json
@@ -313,7 +313,7 @@ class AttemptOutcomeTests(RepoCase):
         self.assertNotIn("review", kept)
         rows = task(result)["attempts"]
         self.assertEqual([row["outcome"] for row in rows], ["invalidated", "approved"])
-        self.assertEqual(rows[0]["reviews"], [{"batch": 1, "review_dispatch_id": kept["review_source"]["dispatch_id"],
+        self.assertEqual(rows[0]["reviews"], [{"batch": 1, "round": 1, "review_dispatch_id": kept["review_source"]["dispatch_id"],
                                                "approved": None, "usable": False, "status": "invalidated"}])
         self.assertEqual(rows[0]["size"], kept["candidate_size"])
 
@@ -440,7 +440,7 @@ class BatchTests(RepoCase):
         # The approving first batch keeps its attempt in review: it concludes nothing.
         open_stage = task(seen["second batch"])["attempts"][-1]
         self.assertEqual((open_stage["attempt"], open_stage["outcome"]), (5, "reviewing"))
-        self.assertEqual(open_stage["reviews"], [{"batch": 1, "review_dispatch_id": first, "approved": True,
+        self.assertEqual(open_stage["reviews"], [{"batch": 1, "round": 1, "review_dispatch_id": first, "approved": True,
                                                   "usable": True, "status": None}])
         self.assertEqual(open_stage["size"], seen["second batch"]["pending_task"]["candidate_size"])
         # Sixty judged resolved, the one left for the second batch not yet observed.
@@ -465,7 +465,7 @@ class WholeRunTests(RepoCase):
 
     def setUp(self):
         super().setUp()
-        self.config.data["runtime"]["max_attempts"] = 10
+        self.config.data["runtime"].update(max_attempts=10, max_final_rejections=4)
 
     def test_whole_run_attempts_hold_their_batches_and_corrective_tasks_keep_their_own_records(self):
         backend, seen = batches.FinalBatchTests.final_backend(self), {}
@@ -524,8 +524,8 @@ class DamageTests(RepoCase):
                          {key: value for key, value in items(before).items() if key not in unavailable})
 
     def assert_rest(self, before, after, *reading):
-        """status's fields other than rework are unchanged, but for those ``reading`` the damaged entry themselves."""
-        rest = lambda summary: {key: value for key, value in summary.items() if key not in ("rework", *reading)}
+        """The rest of status stays unchanged outside the shape-checked rework and budget projections."""
+        rest = lambda summary: {key: value for key, value in summary.items() if key not in ("rework", "budgets", *reading)}
         self.assertEqual(rest(after), rest(before))
 
     def test_a_changed_mapping_copy_makes_only_its_task_unavailable(self):
@@ -549,8 +549,12 @@ class DamageTests(RepoCase):
         damaged["final_history"][0].pop("approved_batches")
         after = status_summary(damaged)
         self.assert_only(before, after, ("final",))
+        self.assertEqual(after["budgets"], {**before["budgets"],
+                                           "final_rejections": after["rework"]["final"]})
         self.assert_rest(before, after)
-        self.assertEqual(first_snapshot(self, engine, saved)["final"], {"attempts": 1, "rejections": 1, "open_blocking": 1})
+        self.assertEqual(first_snapshot(self, engine, saved)["final"],
+                         {"attempts": 1, "final_rejections": {"used": 1, "limit": 3, "remaining": 2},
+                          "open_blocking": 1, "waived_blocking": 0})
         self.assertEqual(first_snapshot(self, engine, damaged)["final"], after["rework"]["final"])
 
     def test_a_worker_entry_whose_task_id_is_no_string_belongs_to_no_task(self):
@@ -564,6 +568,10 @@ class DamageTests(RepoCase):
         self.assert_only(before, after, ("tasks", "greet"))
         # budget_explanation links each review record to its worker by task, so it reads the damaged entry too.
         self.assert_rest(before, after, "budget_explanation")
+        self.assertEqual(list(before["budgets"]["tasks"]), ["greet", "polish"])
+        self.assertEqual(after["budgets"]["tasks"]["polish"], before["budgets"]["tasks"]["polish"])
+        self.assertEqual(after["budgets"]["worker_invocations"], after["budgets"]["tasks"]["greet"])
+        self.assertIn("unavailable", after["budgets"]["worker_invocations"])
         # watch gives an unavailable item though its task is accepted.
         self.assertEqual(first_snapshot(self, engine, damaged),
                          {**rework.watch_view(before), "tasks": {"greet": after["rework"]["tasks"]["greet"]}})
@@ -1090,13 +1098,14 @@ class WatchTests(RepoCase):
         self.assertEqual(rows[1], rework.watch_view(status_summary(captured[1])))
         # The whole run's digest appears with its record: none before the whole-run review, one approving attempt after.
         self.assertEqual([row.get("final", "absent") for row in rows],
-                         ["absent", "absent", {"attempts": 1, "rejections": 0, "open_blocking": 0}])
+                         ["absent", "absent", {"attempts": 1, "final_rejections": {"used": 0, "limit": 3, "remaining": 3},
+                                               "open_blocking": 0, "waived_blocking": 0}])
 
 
 class CommanderPacketTests(RepoCase):
     """Case 8: the decide after a rejection carries its current task's rework: the limit the runtime reads now, every
     attempt row in candidates_index once one is not inline, and texts cut only to REWORK_CONTEXT_CHARS; a cut latest
-    evidence reads back through the decide's prior_dispositions_index."""
+    evidence reads back through the decide's prior_reviews_index."""
 
     def test_the_decide_reads_the_current_limit_the_left_out_attempts_and_cut_texts(self):
         self.config.data["runtime"]["max_attempts"] = 7
@@ -1117,9 +1126,11 @@ class CommanderPacketTests(RepoCase):
         with self.assertRaises(HarnessError):
             engine.start("Implement greet", plan())
         self.assertEqual(batches.stop_of(state(engine)), ("budget", "task_attempts"))
-        # resume runs under the relaxed limit; the seventh decide reads it.
-        self.config.data["runtime"]["max_attempts"] = 9
-        result = self.engine(backend).resume(engine.run["id"])
+        # The seventh decide and the worker gates use the task's saved increase.
+        run = state(engine)
+        run["limit_raises"].append(limits.prepare(run, {"task_attempts.greet": 9}))
+        write_json(engine.directory / "state.json", run)
+        result = self.engine(backend).resume(run["id"])
         self.assertEqual(result["status"], "completed")
         decides = calls(backend, role="commander")
         views = [call["packet"]["rework"] for call in decides]
@@ -1148,9 +1159,9 @@ class CommanderPacketTests(RepoCase):
         self.assertEqual(without(a["latest"], "evidence"), without(original["latest"], "evidence"))
         cut = "".join(a["latest"]["evidence"])
         self.assertTrue("".join(evidence).startswith(cut) and len(cut) < len("".join(evidence)))
-        # The cut evidence reads back whole through the review that judged it, in the packet's prior_dispositions_index.
+        # The cut evidence reads back whole through the review that judged it, in the packet's prior_reviews_index.
         packet = decides[5]["packet"]
-        judged = next(record for record in index_records(packet, packet["prior_dispositions_index"])
+        judged = next(record for record in index_records(packet, packet["prior_reviews_index"])
                       if record["dispatch_id"] == a["latest"]["review_dispatch_id"])
         self.assertEqual(next(row["evidence"] for row in judged["dispositions"]
                               if (row["review_dispatch_id"], row["finding_index"]) == (a["review_dispatch_id"], a["finding_index"])),
@@ -1187,7 +1198,7 @@ class CommanderPacketTests(RepoCase):
 
     def test_a_cut_latest_evidence_reads_back_through_the_index_though_its_disposition_is_inline(self):
         """Review 2's one disposition is inline whole, its evidence (three items within the contract's 4,000 characters
-        each) past REWORK_CONTEXT_CHARS: the rework cuts it, so the decide publishes prior_dispositions_index."""
+        each) past REWORK_CONTEXT_CHARS: the rework cuts it and the index preserves it."""
         evidence = ["e" * 4000, "f" * 4000, "g" * 2200]
         call, result = self.decide_after_an_all_open_review([labelled("a")], evidence)
         packet = call["packet"]
@@ -1197,23 +1208,26 @@ class CommanderPacketTests(RepoCase):
         self.assertTrue("".join(evidence).startswith(cut) and len(cut) < len("".join(evidence)))
         # Read as RULES says: the index entry checked by its SHA256, the record of latest.review_dispatch_id, the
         # finding's row; it holds the original's whole evidence.
-        judged = next(record for record in index_records(packet, packet["prior_dispositions_index"])
+        judged = next(record for record in index_records(packet, packet["prior_reviews_index"])
                       if record["dispatch_id"] == a["latest"]["review_dispatch_id"])
         [whole] = [row["evidence"] for row in judged["dispositions"]
                    if (row["review_dispatch_id"], row["finding_index"]) == (a["review_dispatch_id"], a["finding_index"])]
         original = read_json(Path(judged["artifact"]))
         self.assertEqual((whole, [value["evidence"] for value in original["finding_dispositions"].values()]),
                          (evidence, [evidence]))
-        reference = packet["input_evidence_indexes"][packet["prior_dispositions_index"]["input_index"]]
+        reference = packet["input_evidence_indexes"][packet["prior_reviews_index"]["input_index"]]
         self.assertIn(reference, dispatch_of(result, call["dispatch_id"])["input_evidence"])
 
-    def test_an_all_open_review_inline_with_uncut_evidence_publishes_no_index(self):
-        """The control: nothing is cut, as T7 shows every disposition inline."""
+    def test_an_all_open_review_inline_with_uncut_evidence_still_has_an_index(self):
+        """Every disposition is inline and the complete dispatched history is still indexed."""
         call, _ = self.decide_after_an_all_open_review([labelled("a")], ["still fails"])
         self.assertNotIn("details_truncated", call["packet"]["rework"])
-        self.assertNotIn("prior_dispositions_index", call["packet"])
+        packet = call["packet"]
+        first, latest = index_records(packet, packet["prior_reviews_index"])
+        self.assertNotIn("dispositions", first)
+        self.assertEqual([row["evidence"] for row in latest["dispositions"]], [["still fails"]])
 
-    def test_cut_messages_alone_publish_no_index(self):
+    def test_cut_messages_keep_full_dispositions_in_the_review_index(self):
         """Ten findings, all inline, with messages and locations at their contract limits and evidence of 150
         characters: their texts pass REWORK_CONTEXT_CHARS, so the rework cuts the messages and keeps the evidence
         whole."""
@@ -1228,7 +1242,10 @@ class CommanderPacketTests(RepoCase):
         self.assertTrue(all(0 < len(row["message"]) < 500 for row in shown["open_findings"]))
         self.assertEqual([row["latest"]["evidence"] for row in shown["open_findings"]], [evidence] * 10)
         self.assertTrue({"candidates_index", "findings_index"}.isdisjoint(shown))
-        self.assertNotIn("prior_dispositions_index", call["packet"])
+        packet = call["packet"]
+        first, latest = index_records(packet, packet["prior_reviews_index"])
+        self.assertNotIn("dispositions", first)
+        self.assertEqual([row["evidence"] for row in latest["dispositions"]], [evidence] * 10)
 
 
 class WorkerAndReviewPacketTests(RepoCase):

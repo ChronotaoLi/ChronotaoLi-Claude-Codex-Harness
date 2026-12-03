@@ -1,6 +1,6 @@
 """Exercise service persistence barriers against the selected run authority."""
 from harness.util import HarnessError, read_json
-from test_harness import RepoCase
+from test_harness import assert_stop, RepoCase
 
 
 class RuntimeKernelTests(RepoCase):
@@ -30,8 +30,9 @@ class RuntimeKernelTests(RepoCase):
         other.run = read_json(runtime.directory / "state.json")
         runtime.services.planning.report_command_requirements()
         events_before = (runtime.directory / "events.jsonl").read_bytes()
-        with self.assertRaisesRegex(HarnessError, "其他写入者"):
+        with self.assertRaises(HarnessError) as caught:
             other.services.planning.report_command_requirements()
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         self.assertEqual((runtime.directory / "events.jsonl").read_bytes(), events_before)
         self.assertEqual(read_json(runtime.directory / "state.json")["store_revision"], 2)
 

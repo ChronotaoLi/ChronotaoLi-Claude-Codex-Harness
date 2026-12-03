@@ -7,7 +7,7 @@ from harness import budgets, git, stops
 from harness.budgets import work_attempts
 from harness.cli import status_summary
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, after_save, prepared_entry
+from test_harness import ROOT, RepoCase, after_role_input, assert_stop
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -69,14 +69,18 @@ class WorkAttemptBudgetTests(RepoCase):
         self.assertEqual(len({d["id"] for d in workers}), 2)
         self.assertTrue(any(c["kind"] == "review" for c in backend.calls))
         self.assertTrue(any(c["kind"] == "final_review" for c in backend.calls))
-        self.assertEqual(status_summary(result)["budgets"]["work_attempts"], {"greet": 1})
+        task = status_summary(result)["budgets"]["tasks"]["greet"]
+        self.assertEqual((task["used"], task["exempt"], task["interrupted"]), (1, 1, 0))
 
     def test_operator_wait_still_requires_an_explicit_decision(self):
         engine, backend = self.start_blocked("operator")
         before = read_json(engine.directory / "state.json")
         self.assertEqual(work_attempts(before), {"greet": 0})
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "worker", "findings_open": False},
+                    source={"task_id": "greet", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(len(backend.calls), 1)
         request = before["decision_requests"][0]
         answer = self.repo / "decision.json"
@@ -92,11 +96,13 @@ class WorkAttemptBudgetTests(RepoCase):
         engine, backend = self.start_blocked()
         before = read_json(engine.directory / "state.json")
         self.assertEqual((before["agent_dispatches"], work_attempts(before)), (1, {"greet": 0}))
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "limit": 1, "used": 1})
         self.assertEqual(len(backend.calls), 1)
-        self.config.data["runtime"]["max_agent_dispatches"] = 200
-        result = self.engine(backend).resume(engine.run["id"])
+        result = self.engine(backend).resume(engine.run["id"],
+            **self.raise_resume_limits({"max_agent_dispatches": 200}))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["agent_dispatches"], len(backend.calls))
 
@@ -108,8 +114,11 @@ class WorkAttemptBudgetTests(RepoCase):
                 set_review(result, [finding()])
 
         backend.change = reject
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         state = read_json(engine.directory / "state.json")
         self.assertEqual(state["attempts"], {"greet": 2})
         self.assertEqual(work_attempts(state), {"greet": 1})
@@ -119,8 +128,11 @@ class WorkAttemptBudgetTests(RepoCase):
     def test_malformed_blocker_is_not_a_budget_exemption(self):
         engine, backend = self.start_blocked(malformed=True)
         self.assertEqual(work_attempts(engine.run), {"greet": 1})
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         self.assertEqual(len(backend.calls), 1)
 
     def test_missing_attempt_counters_reject_resume_without_reset_or_calls(self):
@@ -133,8 +145,10 @@ class WorkAttemptBudgetTests(RepoCase):
         write_json(state_path, state)
         saved_bytes = state_path.read_bytes()
         calls = copy.deepcopy(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "运行台账字段缺失或类型无效"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        stop = stops.of(caught.exception)
+        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "load_integrity"))
         self.assertEqual(backend.calls, calls)
         self.assertEqual(state_path.read_bytes(), saved_bytes)
         self.assertEqual(git.snapshot(engine.worktree, binding=state["worktree_binding"]), snapshot)
@@ -161,8 +175,11 @@ class WorkAttemptBudgetTests(RepoCase):
         write_json(engine.directory / "state.json", original)
         artifact = Path(original["dispatches"][0]["attempt_exemption"]["artifact"])
         artifact.write_bytes(artifact.read_bytes() + b"\n")
-        with self.assertRaisesRegex(HarnessError, "原始结果已改变"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "load_integrity",
+                    source={"artifact": str(artifact),
+                          "artifact_digest": original["dispatches"][0]["attempt_exemption"]["artifact_digest"]})
         self.assertEqual(len(backend.calls), 1)
 
     def test_tampering_during_preparation_cannot_spend_budget_using_an_old_exemption(self):
@@ -170,13 +187,16 @@ class WorkAttemptBudgetTests(RepoCase):
         before = read_json(engine.directory / "state.json")
         artifact = Path(before["dispatches"][0]["attempt_exemption"]["artifact"])
         resumed = self.engine(backend)
-        tamper, state = after_save(resumed, prepared_entry(),
+        tamper, state = after_role_input(resumed, "commander",
                                    lambda: artifact.write_bytes(artifact.read_bytes() + b"\n"))
         with tamper:
-            with self.assertRaisesRegex(HarnessError, "原始结果已改变"):
+            with self.assertRaises(HarnessError) as caught:
                 resumed.resume(engine.run["id"])
+            assert_stop(self, caught.exception, "evidence", "load_integrity",
+                        source={"artifact": str(artifact),
+                              "artifact_digest": before["dispatches"][0]["attempt_exemption"]["artifact_digest"]})
         self.assertTrue(state["fired"])
         self.assertEqual(len(backend.calls), 1)
         after = read_json(engine.directory / "state.json")
-        for key in ("attempts", "agent_dispatches"):
+        for key in ("attempts", "agent_dispatches", "dispatches"):
             self.assertEqual(after[key], before[key])

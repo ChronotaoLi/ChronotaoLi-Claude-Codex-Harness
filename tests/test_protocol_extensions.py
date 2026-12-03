@@ -27,7 +27,7 @@ class ProtocolExtensionTests(unittest.TestCase):
         wrapped = dict(result, task_id='task', dispatch_id='dispatch')
         schema = envelope(WORK, 'task', 'dispatch')
         validate(wrapped, schema)
-        wire = provider_schema(schema)
+        wire = provider_schema(schema, "claude")
         self.assertNotIn('checkpoints', wire['required'])
         # A completed result must carry it; the wire leaves it optional so a blocked result can omit it.
         self.assertNotIn('commit_message', wire['required'])

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from harness import progress
 from harness.util import HarnessError, write_json
 from test_progress_checkpoints import Runtime, sha
-from test_harness import add_worker_dispatch
+from test_harness import add_worker_dispatch, assert_stop
 
 
 class CheckpointBatchTests(unittest.TestCase):
@@ -57,9 +57,11 @@ class CheckpointBatchTests(unittest.TestCase):
         bad = copy.deepcopy(self.item)
         bad.update(id='bad', summary='\0')
         result, source = self.bind([self.item, bad])
-        with patch.object(self.rt, 'event', side_effect=HarnessError('audit failure')):
-            with self.assertRaisesRegex(HarnessError, 'audit failure'):
+        failure = HarnessError('audit failure')
+        with patch.object(self.rt, 'event', side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 self.record(result, source)
+        self.assertIs(caught.exception, failure)
         self.assertEqual(self.rt.context.run['task_checkpoints'], [])
         (self.rt.context.worktree / 'out').unlink()
         self.assertEqual(self.record(result, source)[0]['index'], 1)
@@ -71,15 +73,17 @@ class CheckpointBatchTests(unittest.TestCase):
     def test_resolution_digest_failure_leaves_no_registration_and_is_replayable(self):
         result, source = self.bind([self.item])
         digest = progress._digest
+        failure = RuntimeError('resolution digest failed')
 
         def fail_on_resolution(raw):
             if b'"discarded":' in raw:
-                raise RuntimeError('resolution digest failed')
+                raise failure
             return digest(raw)
 
         with patch.object(progress, '_digest', fail_on_resolution):
-            with self.assertRaisesRegex(RuntimeError, 'resolution digest failed'):
+            with self.assertRaises(RuntimeError) as caught:
                 self.record(result, source)
+        self.assertIs(caught.exception, failure)
         self.assertEqual(self.rt.context.run['task_checkpoints'], [])
         self.assertEqual(self.rt.context.run['checkpoint_batches'], [])
         self.assertEqual(self.rt.events, [])
@@ -100,19 +104,22 @@ class CheckpointBatchTests(unittest.TestCase):
             self.rt.progress_packet({})
         self.rt.context.run['checkpoint_batches'].pop()
         Path(batch['artifact']).write_text('{}')
-        with self.assertRaisesRegex(HarnessError, 'resolution changed'):
+        with self.assertRaises(HarnessError) as caught:
             self.record(result, source)
+        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity')
 
     def test_write_failure_never_registers_partial_batch(self):
         result, source = self.bind([self.item])
         real = write_json
+        failure = OSError('disk failure')
         def write(path, value):
             if path.parent.name == 'batches':
-                raise OSError('disk failure')
+                raise failure
             real(path, value)
         with patch('harness.progress.write_json', side_effect=write):
-            with self.assertRaisesRegex(OSError, 'disk failure'):
+            with self.assertRaises(OSError) as caught:
                 self.record(result, source)
+        self.assertIs(caught.exception, failure)
         self.assertEqual(self.rt.context.run['task_checkpoints'], [])
         (self.rt.context.worktree / 'out').unlink()
         self.assertEqual(self.record(result, source), [])

@@ -11,7 +11,7 @@ from . import stops
 from .state_files import StateFiles
 from .util import EvidenceError, HarnessError
 
-RUN_SCHEMA_VERSION = 21
+RUN_SCHEMA_VERSION = 22
 
 
 def unsupported_ledger(run):

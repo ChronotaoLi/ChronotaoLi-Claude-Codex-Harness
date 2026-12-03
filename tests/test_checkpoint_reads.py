@@ -11,7 +11,7 @@ import harness.progress as progress
 from harness.state_files import StateFiles
 from harness.util import HarnessError, write_json
 from test_progress_checkpoints import Runtime, sha
-from test_harness import add_worker_dispatch
+from test_harness import add_worker_dispatch, assert_stop
 
 
 class CheckpointReadTests(unittest.TestCase):
@@ -64,7 +64,7 @@ class CheckpointReadTests(unittest.TestCase):
             self.assertEqual(parses.call_count, 3 + len(self.manifests))
 
     def test_next_operation_rechecks_every_private_artifact(self):
-        artifacts = [(self.source, 'original result changed'),
+        artifacts = [(self.source, None),
                      (self.resolution, 'resolution changed'),
                      (self.manifests[0], 'manifest changed'),
                      (self.evidence[0], 'cached evidence changed')]
@@ -74,12 +74,20 @@ class CheckpointReadTests(unittest.TestCase):
                 self.runtime.progress_packet({})
                 path.write_bytes(b'tampered')
                 try:
-                    with self.assertRaisesRegex(HarnessError, message):
+                    source = {'artifact': str(path), 'dispatch_id': 'worker'} if message is None else None
+                    with self.assertRaises(HarnessError) as caught:
                         self.runtime.validate_checkpoint_links()
-                    with self.assertRaisesRegex(HarnessError, message):
-                        self.runtime.progress_packet({})
+                    assert_stop(self, caught.exception, 'evidence', 'runtime_integrity', source=source)
+                    if source is not None:
+                        with self.assertRaises(HarnessError) as caught:
+                            self.runtime.progress_packet({})
+                        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity', source=source)
+                    else:
+                        with self.assertRaisesRegex(HarnessError, message):
+                            self.runtime.progress_packet({})
                 finally:
                     path.write_bytes(original)
+                self.assertEqual(len(self.runtime.progress_packet({})['task_checkpoints']), 3)
 
     def test_next_operation_rejects_symlink_with_identical_bytes(self):
         self.runtime.progress_packet({})
@@ -88,8 +96,9 @@ class CheckpointReadTests(unittest.TestCase):
         copy_path.write_bytes(evidence.read_bytes())
         evidence.unlink()
         evidence.symlink_to(copy_path)
-        with self.assertRaisesRegex(HarnessError, 'symlink'):
+        with self.assertRaises(HarnessError) as caught:
             self.runtime.progress_packet({})
+        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity', source={'artifact': str(evidence)})
 
     def test_reused_manifest_keeps_exact_batch_digest_and_ledger_bindings(self):
         self.runtime.validate_checkpoint_links()

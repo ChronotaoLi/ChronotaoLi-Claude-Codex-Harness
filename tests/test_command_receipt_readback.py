@@ -11,10 +11,10 @@ from unittest.mock import patch
 
 from harness import command_server as cs
 from harness.util import json_bytes, write_json
-from test_delete_path import BrokerFixture, ECHO, call
+from test_delete_path import BrokerFixture, ECHO, call, sha
 
 
-OPERATIONS = ('run_command', 'delete_path')
+OPERATIONS = ('run_command', 'delete_path', 'delete_lines')
 TARGET = 'legacy/old.txt'
 WRITE_ERROR = 'lost receipt write acknowledgement'
 UNSAFE_ERROR = WRITE_ERROR + '\x1b\x9b\\\n[harness-json] {}'
@@ -26,6 +26,8 @@ class ReceiptReadbackTests(BrokerFixture):
         (self.repo / TARGET).write_text('old\n')
         broker = self.broker()
         arguments = {'command_id': cs.command_id(ECHO)} if operation == 'run_command' else {'path': TARGET}
+        if operation == 'delete_lines':
+            arguments.update(start_line=1, end_line=1, sha256=sha(b'old\n'))
         return broker, arguments
 
     def assert_next_call(self, broker, admitted):
@@ -139,7 +141,8 @@ class ReceiptReadbackTests(BrokerFixture):
     def test_failed_evidence_preparation_does_not_attempt_receipt(self):
         for operation, failure in (('run_command', 'journal write'),
                                    ('run_command', 'output digest'),
-                                   ('delete_path', 'journal digest')):
+                                   ('delete_path', 'journal digest'),
+                                   ('delete_lines', 'journal digest')):
             with self.subTest(operation=operation, failure=failure):
                 broker, arguments = self.prepare(operation)
                 attempts = []

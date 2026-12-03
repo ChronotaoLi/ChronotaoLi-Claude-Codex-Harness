@@ -16,7 +16,8 @@ from test_state_files import FakeOs, failing
 
 class PriorEvidenceTests(deletion.BrokerFixture):
     CALLS = (("run_command", {"command_id": deletion.command_id(deletion.ECHO)}),
-             ("delete_path", {"path": "legacy/tool.sh"}))
+             ("delete_path", {"path": "legacy/tool.sh"}),
+             ("delete_lines", {"path": "legacy/tool.sh", "start_line": 1, "end_line": 1, "sha256": "0" * 64}))
 
     def assert_refused(self, broker, prior):
         before = tree(self.job)
@@ -29,12 +30,17 @@ class PriorEvidenceTests(deletion.BrokerFixture):
                 self.assertEqual(tree(self.job), before)
                 self.assertTrue((self.repo / "legacy/tool.sh").is_file())
 
-    def test_prior_artifacts_refuse_fifo_links_and_io_failure_for_both_tools(self):
-        for name in ("receipt.json", "delete-intent.json", "output.stdout", "output.stderr"):
+    def test_prior_artifacts_refuse_fifo_links_and_io_failure_for_all_tools(self):
+        for name in ("receipt.json", "delete-intent.json", "delete-lines-intent.json", "output.stdout", "output.stderr"):
             with self.subTest(artifact=name):
                 broker = self.broker()
                 if name == "delete-intent.json":
                     prior = broker.delete_path({"path": "legacy/old.txt"})
+                    self.assertTrue(prior["deleted"], prior)
+                elif name == "delete-lines-intent.json":
+                    (self.repo / "legacy/old.txt").write_bytes(b"old\n")
+                    prior = broker.delete_lines({"path": "legacy/old.txt", "start_line": 1, "end_line": 1,
+                                                 "sha256": deletion.sha(b"old\n")})
                     self.assertTrue(prior["deleted"], prior)
                 else:
                     prior = broker.run_command(self.CALLS[0][1])
@@ -44,7 +50,7 @@ class PriorEvidenceTests(deletion.BrokerFixture):
                 reads = FakeOs(open=failing(errno.EIO, name))
                 with self.subTest(layout="EIO"), patch.object(state_files, "os", reads):
                     self.assert_refused(broker, prior)
-                self.assertEqual(reads.count("open", name), 2)
+                self.assertEqual(reads.count("open", name), len(self.CALLS))
                 target = self.outside / name
                 raw = path.read_bytes()
                 path.replace(target)

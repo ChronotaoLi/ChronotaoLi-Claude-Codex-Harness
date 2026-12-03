@@ -23,12 +23,15 @@ model = "gpt-6.2-sol"
 effort = "high"
 
 [runtime]
+# 上限键提供新 run 的起始值。启动后，用 resume RUN --limit KEY=VALUE 为该 run 提高上限。
 agent_timeout_seconds = 3600
 verify_timeout_seconds = 300
-# 每个任务的 worker 工作尝试上限；已校验的环境或操作者阻断不计入。
+# 每个任务的 worker 工作尝试上限；已校验的环境或操作者阻断和合格的供应商失败可豁免。
 max_attempts = 5
+# 合格整体否决达到此数时，在下一次指挥返修前停止；恢复键是 final_rejections。
+max_final_rejections = 3
 # 整个 run 的模型调用总数（指挥决定、worker、审阅与无效输出的重做都计入），通常远多于任务数。
-# 修订次数、整体尝试次数和计划任务数没有单独的上限；计划大小由整体审阅的必要上下文约束。
+# 整体否决约束返修；计划大小由整体审阅的必要上下文约束。
 max_agent_dispatches = 200
 context_chars = 120000
 claude_max_turns = 50
@@ -36,7 +39,7 @@ claude_max_turns = 50
 # worker 的 200 是长任务起始配置，需按实际到限率、验收和重复工作校准。
 claude_max_turns_by_role = { worker = 200 }
 # Claude 角色额度用尽（usage_limit）后在同一进程里等到快照给出的重置时刻再继续，单次最多这么多秒；0 关闭。
-# 这是等待策略不是预算：恢复时可调高、调低或设 0；每次等待之前都有一次计入 max_agent_dispatches 的失败调用。
+# 恢复时可调高、调低或设 0。每次等待之前都有一次计入派发预算的失败调用。
 quota_wait_max_seconds = 21600
 
 [memory]

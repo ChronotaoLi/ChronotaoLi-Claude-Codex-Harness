@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from harness import acceptance, git, interrupts
 from harness.util import read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, approve_first_plan
 from test_runtime_changes import ScriptedBackend
 
 
@@ -87,10 +87,9 @@ class DeliverySettlementTests(RepoCase):
 
         with patch.object(budgets, "validate_attempt_accounting", validate_with_signal):
             saved = self.start_interrupted("Dispatcher.dispatch_once", supplied_plan=False)
-        commander, = saved["dispatches"]
-        self.assertEqual((commander["role"], commander["status"], commander["invoked"]),
-                         ("commander", "failed", False))
-        self.assertNotIn("snapshot_digest", commander)
+        self.assertEqual(saved["dispatches"], [])
+        job, = (self.runtime.directory / "dispatches").iterdir()
+        self.assertEqual({path.name for path in job.iterdir()}, {"context-report.json"})
         self.assertEqual(saved["agent_dispatches"], 0)
         self.assertEqual(saved["commander_receipts"], {})
         self.assertEqual(self.backend.calls, [])
@@ -232,19 +231,19 @@ class DeliverySettlementTests(RepoCase):
 
         def save_with_signal(*args, **kwargs):
             result = save(*args, **kwargs)
-            if resumed.run["plan_approved"]:
+            if resumed.run["plan_approvals"]:
                 self.request()
             return result
 
         with interrupts.installed(), patch.object(resumed.context, "save", save_with_signal):
             controller = interrupts.active()
             with self.assertRaises(KeyboardInterrupt):
-                resumed.resume(saved["id"], approve_plan=True)
+                approve_first_plan(resumed, saved["id"])
             self.assertEqual(controller.delivered_from, "RunLifecycle.resume.<locals>.resume_locked")
         interrupted = read_json(resumed.directory / "state.json")
         self.assertEqual(interrupted["status"], saved["status"])
         self.assertEqual(interrupted["stop"], saved["stop"])
-        self.assertTrue(interrupted["plan_approved"])
+        self.assertTrue(interrupted["plan_approvals"])
         self.assertEqual(self.backend.calls, [])
         self.resume_completed(interrupted)
 

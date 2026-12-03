@@ -87,7 +87,7 @@ class LayerMergeTests(unittest.TestCase):
             with self.subTest(operator=operator_change, project=project), self.assertRaises(HarnessError):
                 self.load(operator, {**self.project, **project})
         config = self.load()
-        self.assertEqual(config.resume_changes(copy.deepcopy(config.data)), {})
+        self.assertEqual(config.resume_changes(copy.deepcopy(config.data), config.adopted()), {})
 
     def test_a_section_in_the_wrong_file_is_rejected_naming_where_it_belongs(self):
         for section, value in (("verification", {"commands": [{"cwd": ".", "argv": ["true"]}]}), ("permissions", {"worker_commands": []})):

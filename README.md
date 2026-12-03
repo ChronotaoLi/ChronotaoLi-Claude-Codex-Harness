@@ -41,7 +41,7 @@ python3 tests/run_shards.py
 
 `doctor` 只检查配置中使用的 CLI 安装和登录，不请求模型；`demo` 用模拟 agent 跑真实 Git、测试、提交、记忆和交接流程，在临时目录留下可检查的结果。它不证明真实模型调用成功。
 
-单进程 `unittest discover` 是参考跑法。`python3 tests/run_shards.py [--shards 4] [--out DIR] [--pattern 'test*.py']` 用同样的标准 discovery 收集测试 ID，在独立的 unittest 进程中并行运行。多片运行时，模块里唯一有测试的类可声明 `shard_methods = True`，表示方法各自拥有夹具，且不依赖执行顺序或共享状态。discovery 发现模块或类共享夹具、`load_tests` 或定制生命周期时，保留整组。中断扫测类已启用方法级调度。`shard_seconds` 中的可选耗时估计只用于平衡负载，未填写的方法使用固定默认值。分片保留人读日志，同时用独立于测试 stderr 的 unittest 结果流按 ID 核对每个方法。类或模块夹具导致的跳过也要能归到收集的 ID。收集出现重复 ID、分片失败、导入失败、结果无法对账，或有测试缺失、重复、多出时都以非零退出。
+单进程 `unittest discover` 是参考跑法。`python3 tests/run_shards.py [--shards 4] [--out DIR] [--pattern 'test*.py']` 用同样的标准 discovery 收集测试 ID，在独立的 unittest 进程中并行运行。 两个入口都会在继承了忽略 SIGINT 的处置时（例如通过非交互 shell 的 `cmd &` 启动）恢复 Python 的默认 SIGINT 处理器，使真实中断测试与前台运行时行为一致，分片运行器也能收到 SIGINT 并回收分片。多片运行时，模块里唯一有测试的类可声明 `shard_methods = True`，表示方法各自拥有夹具，且不依赖执行顺序或共享状态。discovery 发现模块或类共享夹具、`load_tests` 或定制生命周期时，保留整组。中断扫测类已启用方法级调度。`shard_seconds` 中的可选耗时估计只用于平衡负载，未填写的方法使用固定默认值。分片保留人读日志，同时用独立于测试 stderr 的 unittest 结果流按 ID 核对每个方法。类或模块夹具导致的跳过也要能归到收集的 ID。收集出现重复 ID、分片失败、导入失败、结果无法对账，或有测试缺失、重复、多出时都以非零退出。
 
 `result.json` 的 `outcomes` 按方法计数，原生 unittest 的跳过事件数还可包含同一方法中的多个子测试。绊线报告写不完整的诊断收在 `report_incomplete`（含来源），该字段用于核对证据完整性，退出码仍按测试结果与执行对账决定。
 
@@ -53,6 +53,8 @@ python3 -m harness smoke --commander fable
 ```
 
 `smoke` 在临时 Git 仓库完成一个小函数，由真实指挥生成计划，再调用执行者、任务审阅者和整体审阅者，并运行真实测试。它不改动本仓库代码。在 Claude Code 会话里运行时，会话的环境变量照常传给 CLI 子进程，建议在普通终端里运行。
+
+发送给 Codex 和 Claude 的输出 schema 分别带上在真实调用中通过验证的界限。本地契约负责完整校验，提示也列出本地约束。测试版本、模型和逐项结果见[供应商输出契约的界限](docs/validation.md#供应商输出契约的界限2026-12-01)。
 
 独立权限与工具检查也调用配置中的真实 Claude worker 模型、消耗账号额度并保留原始证据：
 
@@ -96,6 +98,16 @@ editable 安装不复制源码：包、默认操作者配置（源码目录的 `
 
   项目配置的位置固定：不向上级目录搜索，没有回退，也没有命令行参数能改它；`--repo` 指向仓库子目录时用的也是 Git 根目录下的这一份（在 `git worktree` 建的链接工作树里，Git 根目录是那个工作树自己的根）。
 - `verification.commands` 是确定性验证命令，`run` 要求至少一条。每条命令是只含 `cwd` 与 `argv` 两个键的表，两键都必填，例如 `{ cwd = ".", argv = ["uv", "run", "pytest"] }` 或 `{ cwd = "web", argv = ["npm", "test", "--", "--run"] }`。`argv` 不经 shell 解释。`cwd` 是命令执行的目录，相对工作树根，`"."` 表示根；工程在子目录时（它的 `pubspec.yaml`、`package.json` 或 `pyproject.toml` 所在的目录）把那个目录写成 `cwd`，不要写 `cd` 的 shell 脚本。同一 argv 在两个目录是两条命令。`cwd` 不能是绝对路径，不能以 `/` 结尾，不能有空段、`.` 或 `..` 段，每段要含非空白字符，不含反斜杠与 NUL，不含代理码点（JSON 输入可以用单独的 `\ud800` 这类转义写出它，TOML 本身不接受这种转义），最多 4,096 个字符；首段不能是 `.git`、`.harness`、`.codex`、`.claude`，任一段不能是 `.git`（按折叠后的名称判定，`.GIT` 这类写法同样拒绝）。不合格时加载配置即报错，错误写明字段路径（例如 `permissions.worker_commands[2].cwd`）与所在文件。命令形状的错误在逐个文件解析时报出：两份配置里还有预算、`fresh_checkout` 类型、准备命令需要 `fresh_checkout` 这类合并之后才检查的错误时，先报出的是命令形状的错误。目录是否存在在加载时不检查。执行时从工作树根逐级以 no-follow 打开目录（下面的结果都以单一故障为前提，见[设计：隔离与进程](docs/design.md#隔离与进程)）：某一段不存在、不是目录、是符号链接、没有权限或名称过长，或者子进程进入目录的 `fchdir` 失败（例如没有搜索权限）时，这条命令不启动，不是缺少授权：正式验证里它记为一条失败的检查（`termination_reason` 为 `start_failed`），argv[0] 本身无法执行时也按同一检查结果处理。逐级打开时遇到其他本地 I/O 错误（例如 `EIO`）时它不是检查结果，正式验证以 `runtime_failure/io` 停止；验证自己的写入或监督器出故障时的结果见[设计：不变量](docs/design.md#不变量)第 23 条。依赖需要在 worktree 中可用；生成产物应已忽略或位于工作树外，验证期间出现未忽略的新文件也会触发快照门禁。验证命令与 `permissions.worker_commands` 就是授予 worker 的执行能力（见[worker 命令与删除](docs/operations.md#worker-命令与删除)）。
+- 正式验证、全新检出的准备命令和 worker 经命令代理执行的命令都可以从环境读取 `HARNESS_RUN_BASE`，其值是创建 run 时的起点提交。固定 argv 中的 `"$HARNESS_RUN_BASE"` 会按字面传递。要检查从该提交开始的变更，可将 `{ cwd = ".", argv = ["/bin/sh", "scripts/check-whitespace.sh"] }` 加入 `verification.commands`，并将以下脚本放在仓库中。该命令也可供 worker 按命令 ID 自查。
+
+  ```sh
+  set -eu
+  printf '%s\n' "${HARNESS_RUN_BASE:?}"
+  exec git diff --check "$HARNESS_RUN_BASE"
+  ```
+
+  也可直接配置固定脚本 `{ cwd = ".", argv = ["/bin/sh", "-c", 'exec git diff --check "${HARNESS_RUN_BASE:?}"'] }`。
+
 - 有效配置是“内置默认值 ← 操作者配置 ← 项目配置”，后者覆盖前者。项目配置里的 `runtime` 逐键覆盖操作者配置，每个键的值整体替换（`claude_max_turns_by_role` 这样的表和所有数组都不合并）；`verification`、`permissions` 只来自项目配置，没写的键取内置默认值。合并后的有效配置再按全部规则校验。
 - 节写错了文件会被拒绝，错误指出它应写在哪份文件里（例如操作者配置里出现 `verification`）；未知节和键同样被拒绝，错误给出完整键路径和所在文件。模型 ID 原样使用；`shared` 的相对路径相对操作者配置所在的目录解析。
 - `run`、`resume`、`permission-diagnostics` 读两份配置，项目配置不存在、任一配置内容不合格或 `run` 的 `verification.commands` 为空，都在任何写入之前拒绝（退出码 2）。配置文件读不出时为本地 I/O 故障（退出码 1）；其他命令读哪份配置见[统一入口](docs/operations.md#统一入口)。
@@ -122,7 +134,7 @@ harness run "实现导出功能" --commander fable
 
 任务的 `required_commands` 最多声明 32 条不同的完整命令 `{"cwd": …, "argv": […]}`，表示执行前置条件，不授予权限。派发前按（目录，argv）与 `verification.commands`、`permissions.worker_commands` 精确比较，原样字符串相等才算，不做大小写或 Unicode 折叠；不接受前缀，同一 argv 在另一个目录的授权不算，`verification.setup_commands` 不授予 worker 能力。`cwd` 为 `.`、argv 能被内置 [`git_query`](docs/operations.md#git_query) 解析的只读 Git 查询（例如 `{"cwd": ".", "argv": ["git", "ls-files", "-z", "--", "src"]}`）算作已满足，无需授权；`git_query` 只在工作树根执行，同一 argv 带其他目录需要显式授权。`self_checks` 按同样规则比较。缺少授权时不启动 worker 或消耗其尝试，其他满足条件的就绪任务仍可继续；已有任务选择保持绑定。`status RUN` 显示 `missing_command_requirements`（每条命令带目录），加入精确授权后普通 `resume` 即可重检，无需环境更新。计划批准不增加权限，检查不证明命令存在、执行成功或验收通过。
 
-模型计划无效（含 `required_commands` 重复或超过 32 条、首版计划大到整体审阅的必要上下文超出 `context_chars`）时自动重做一次，仍无效则停止（`invalid_output/redo_exhausted`），普通 `resume` 重新请求。指挥修订超出时，已登记的计划装得下就同样按无效输出重做；已登记的计划本身已超出时，在范围检查通过之后保留这份合格的提案（`budget/proposal_capacity`；有范围缺口时先停在范围持有），提高 `context_chars` 后普通 `resume` 落地同一提案，不再调用指挥。指挥读不出否决的无效输出也这样重做。没有通过完整审阅契约的审阅输出（包括读得出但不合格的，例如 blocking finding 缺证据、出处或引文对不上）同样是无效输出，在同一候选上自动重做一次，不交给 worker；但它读得出的否决（陈述非空的 blocking finding，或必需问题上的 `open`）留在这个候选上，直到同一候选上之后一份合格的拒绝解除它；在那之前，这个候选上的合格批准不直接提交任务或完成 run，批准晚于最后一份未解除的否决时停在 `review_conflict/unresolved_veto`，由所有者选择（批准与否决的先后怎样决定见[审阅冲突](docs/recovery.md#审阅冲突)）。worker 的无效输出计一次工作尝试后继续。规则与边界见[无效输出与自动重做](docs/recovery.md#无效输出与自动重做)及[阻塞出口](docs/recovery.md#阻塞状态与操作者出口)。
+首次规划派发前先检查空任务表的整体审阅必要下界，供给计划则在发布前检查任务表。超限时保存容量报告并停止（`budget/context_capacity`），可用停止列出的 `resume RUN --limit context_chars=N` 继续。空表下界还需留出计划本身的空间。模型提案首次判定超限时，以同一现场的空任务表（首版）或已登记计划（修订）为基线。基线装得下时按无效输出重做一次，再失败即以 `invalid_output/redo_exhausted` 停止。基线也超限，或已判定合格的提案重放时超限，则在范围通过后保留提案（`budget/proposal_capacity`），提高上限后用同一回执继续。违反输出契约的模型计划也按无效输出重做。指挥读不出否决的无效输出也这样重做。没有通过完整审阅契约的审阅输出（包括读得出但不合格的，例如 blocking finding 缺证据、出处或引文对不上）同样是无效输出，在同一候选上自动重做一次，不交给 worker；但它读得出的否决（陈述非空的 blocking finding，或必需问题上的 `open`）留在这个候选上，直到同一候选上之后一份合格的拒绝解除它；在那之前，这个候选上的合格批准不直接提交任务或完成 run，批准晚于最后一份未解除的否决时停在 `review_conflict/unresolved_veto`，由所有者选择（批准与否决的先后怎样决定见[审阅冲突](docs/recovery.md#审阅冲突)）。worker 的无效输出计一次工作尝试后继续。规则与边界见[无效输出与自动重做](docs/recovery.md#无效输出与自动重做)及[阻塞出口](docs/recovery.md#阻塞状态与操作者出口)。
 
 任务可另声明 `self_checks`（最多 32 条精确命令 `{cwd, argv}`）与 `evidence_requirements`（`id`、从 0 起的 `acceptance_index`、`kind`、仓库相对 `path`）。证据类型为 `static`、`simulation`、`host_integration` 或 `device`。角色收到 `verification_plan`，区分 worker 聚焦自检、全部正式任务门禁与最终门禁；自检不授权，也不替代正式验证。worker 无需默认重复全套门禁，仅在有明确诊断理由时重复。运行时按 `evidence_requirements` 直接检查候选中的文件并记录摘要，worker 不再声明证据；内容正确性仍由独立审阅核验。返工时，修复声明和审阅处置都使用运行时按本次必需问题生成的键 `f1…fN`，模型不回填来源与问题 ID；键只在收到它的那次派发里有效，每行另带原 finding 的位置、陈述与出处（worker 另带修改建议），原样不截短。worker 收到的是仍待修的历史阻断问题（对它最近一次生效的是报告或原件合格的审阅的 open，而不是可用审阅的 resolved；not_checked 不算，不合格的审阅原件不报告也不重开问题），按来源顺序至多 60 条，审阅在同一候选上分批（每批至多 60 条）核验这个候选上还没有可用 resolved 的全部历史阻断问题，问题数量没有单独的上限（每次调用的必要上下文仍受 `context_chars` 约束；“可用”与选批规则见[设计：不变量](docs/design.md#不变量)第 12 条）；声明不证明修复，候选路径与普通 evidence 中的外部日志引用保持分开。
 
@@ -135,15 +147,15 @@ worker 可用结构化续作请求正常交还控制权，等待精确命令授�
 ```bash
 harness run "实现导出功能" --pause-after-plan --scope 'src/**' --scope 'tests/**'
 harness status RUN
-harness resume RUN --approve-plan --step
+harness resume RUN --approve-plan REQUEST_ID --step
 harness resume RUN --step
 ```
 
-`RUN` 替换为实际 run ID。`--pause-after-plan` 等待显式 `--approve-plan`，普通恢复不会批准；`--approve-plan` 只批准已发布的首版，首版尚未发布时被拒。等待批准时 `status RUN` 的 `scope_summary` 按任务列出模式及其是否在边界内。`--step` 最多接受一个任务后暂停，最后一个任务完成后仍执行整体验收。
+`RUN` 替换为实际 run ID。带 `--pause-after-plan` 时，首版通过范围与容量检查后等待明确批准。用 `status RUN` 查看 `pending_plan.tasks` 的完整任务表，从 `pending_plan.request_id` 取 `REQUEST_ID`。等待批准时，`scope_summary` 按任务列出模式及其是否在边界内。指挥原件无法读取、摘要不符或任务表无效时，`pending_plan` 只给出 `error`，范围摘要随之不可用，其他状态仍可查看。`status RUN --full` 输出原始台账，指挥规划原件另存。普通恢复重放同一份待定计划，批准后才发布。`--step` 最多接受一个任务后暂停，最后一个任务完成后仍执行整体验收。
 
 指挥的修订若只给当前未接受任务追加范围或前置命令且仍选它，会核验并保留该任务的候选代码，交给同一任务的新 worker；新增任务或依赖仍先归档未接受修改。提案有模式无法证明在范围边界内时被持有（回执保留、不调用模型）：核对后执行停止信息给出的 `resume RUN --scope=…` 落地同一提案，或用 `resume RUN --reject-request FILE` 拒绝它。指挥提问后 run 停止，须通过 `resume RUN --operator-decision FILE` 明确回答；回答进入下一次指挥决定。详见[指挥提问、修订与范围](docs/recovery.md#指挥提问修订与范围)。
 
-所有更改在 `<目标项目>/.harness/worktrees/<run_id>` 的 `harness/<run_id>` 分支完成。任务通过检查和审阅后，只有树与父提交不同才创建新的本地提交。完成时输出分支、工作树路径与获批的结果提交 `result.commit`，可据此查看 diff 或集成。分支之后移动也不会改写获批的提交；最终集成由你操作。
+所有更改在 `<目标项目>/.harness/worktrees/<run_id>` 的 `harness/<run_id>` 分支完成。任务通过检查和审阅后，只有树与父提交不同才创建新的本地提交。完成时输出分支、工作树路径与获批的结果提交 `result.commit`，可据此查看 diff 或集成。`result.ignored_files` 记录完成时 Git 忽略的文件路径和大小，按大小降序显示最多 100 条，其余计数。整体审阅只收到按目录折叠的路径。分支之后移动也不会改写获批的提交；最终集成由你操作。
 
 每个接受后的树与父提交不同的任务恰好生成一个提交。提交消息由该任务的 worker 按目标仓库的提交规范撰写（`commit_message` 的主题与正文），描述任务基线到候选的完整改动，经独立审阅审查。消息不写绝对路径；消息与交付文件都不写 Harness 的私有路径、run 或 dispatch ID 与尝试历史（尝试或轮次编号、问题键、相对更早尝试的改动）。除非仓库规范要求，消息里不加 `Co-Authored-By` 之类的署名行，多出的署名行由审阅者按阻断问题退回；运行时用 `git commit-tree` 原样写入主题与正文，并在末尾追加 `Harness-Run`、`Harness-Task` 两行 trailer。作者与提交者固定为 `Personal Harness <harness@localhost>`，不签名，不运行仓库 hooks，提交编码固定为 UTF-8；运行时不推送、不合并、不改写历史。目标或仓库规则要求更多（签名、`Signed-off-by` trailer、指定作者、压缩提交、推送）时，指挥会向操作者提问，不会写成运行时做不到的验收项。
 
@@ -187,7 +199,10 @@ harness watch RUN
 harness dashboard --port 8765
 harness resume RUN
 harness resume RUN --no-dispatch
+harness resume RUN --limit task_attempts.TASK=6
 harness constrain RUN FILE
+harness waive RUN FILE
+harness waive RUN --withdraw WAIVER_ID
 harness abandon RUN
 harness cleanup-run RUN
 harness cleanup-run RUN --remove
@@ -195,18 +210,25 @@ harness cleanup-run RUN --remove-ignored
 harness cleanup-run RUN --remove --remove-ignored
 ```
 
-`status RUN` 显示任务、预算、待答决定、续作、范围边界、任务约束 `task_constraints`、返工记录 `rework`、停止投影 `stop`（类型、标题、出口命令与诊断摘录）和运行期间账号额度的观测变化 `quota`（字段见[通用规则](docs/recovery.md#通用规则)与[额度](docs/operations.md#额度)），`--full` 查看完整台账。CLI 报告有类型的停止时，通常先写 `harness: ` 开头的错误全文，再尽力在 stderr 写一行 `[harness-json] {"event":"stop",…}`。错误续行与原因行都以两个空格开头。通知采用与 `status RUN` 相同的投影规则，省略 `detail` 和人读原因链。外层脚本按行首前缀与 `event` 为 `stop` 找本次调用的通知。没有通知时按退出码处理（见[自动记录的字段](docs/operations.md#自动记录的字段)）。`resume` 使用保存的现场和全新 agent，不恢复供应商会话，也不清零累计预算；恢复时只能放宽的配置与可以任意调整的额度等待上限见[通用规则](docs/recovery.md#通用规则)，其余配置及共享资产必须一致。
+`status RUN` 显示任务、预算、待答决定、续作、范围边界、任务约束 `task_constraints`、问题裁定 `finding_waivers`、返工记录 `rework`、停止投影 `stop`（类型、标题、出口命令与诊断摘录）和运行期间账号额度的观测变化 `quota`（字段见[通用规则](docs/recovery.md#通用规则)与[额度](docs/operations.md#额度)），`--full` 查看完整台账。CLI 报告有类型的停止时，通常先写 `harness: ` 开头的错误全文，再尽力在 stderr 写一行 `[harness-json] {"event":"stop",…}`。错误续行与原因行都以两个空格开头。通知采用与 `status RUN` 相同的投影规则，省略 `detail` 和人读原因链。外层脚本按行首前缀与 `event` 为 `stop` 找本次调用的通知。没有通知时按退出码处理（见[自动记录的字段](docs/operations.md#自动记录的字段)）。`resume` 使用保存的现场和全新 agent，不恢复供应商会话，也不清零累计预算；恢复时可采纳的 worker 命令授权与额度等待策略见[通用规则](docs/recovery.md#通用规则)，其余配置及共享资产按创建时的记录核对。两份配置仍完整校验，其中合法的上限改动只影响新 run。
 
 **额度用尽时的进程内等待。** Claude 担任的角色（worker、`--commander fable` 的指挥、配置成 Claude 的审阅者）遇到额度用尽（`provider_quota/usage_limit`）时，默认在同一进程里等到额度快照给出的重置时刻再继续，单次最多 `runtime.quota_wait_max_seconds` 秒（默认 21,600，即 6 小时；0 关闭）。等待期间 run 仍是 `running`、持有运行锁（另一个 `resume`／`abandon` 得到 `busy/run_lock`），`status RUN` 的 `quota_wait` 显示等到何时；按 Ctrl-C 或 SIGTERM 取消（记为中断），之后普通 `resume`。没有等待时停止值的 `data.wait_reason` 写明原因。它不是恢复：进程被杀就不会自动继续。条件、醒来后的核对与取消方法见[额度等待](docs/recovery.md#额度等待)。
 
-只有两个预算旋钮，各自计数不同的东西：
+两份配置的 `[runtime]` 上限键设置新 run 的起始值。已启动的 run 只通过 [`resume RUN --limit KEY=VALUE`](docs/recovery.md#运行期上限) 按绝对值提高。下表是内置默认值。仓库随附的 `harness.toml` 另给 Claude worker 设置 200 轮。
 
-| 配置键 | 计数 |
-| --- | --- |
-| `max_attempts` | 每个任务的 worker 工作尝试；已完整校验的 environment／operator 阻断不计入 |
-| `max_agent_dispatches` | 整个 run 的模型调用次数，包括指挥、worker、任务审阅、整体审阅和无效输出的重做 |
+| 配置键 | 起始值 | `--limit` 键与含义 |
+| --- | --- | --- |
+| `max_attempts` | 5 | `task_attempts.TASK`，单个任务的 worker 工作尝试 |
+| `max_final_rejections` | 3 | `final_rejections`，合格整体否决达到此数时收住随后的指挥返修 |
+| `max_agent_dispatches` | 200 | 同名键，整个 run 的模型调用次数，包括指挥、worker、审阅和无效输出的重做 |
+| `context_chars` | 120000 | 同名键，单次派发及整体审阅预检的必要上下文容量 |
+| `agent_timeout_seconds` | 3600 秒 | 同名键，单次模型调用的墙钟时限 |
+| `verify_timeout_seconds` | 300 秒 | 同名键，验证命令和 worker 命令的单条时限，后者还受模型调用剩余时间约束 |
+| `claude_max_turns`、`claude_max_turns_by_role` | 50 轮，内置角色覆盖为空 | `claude_max_turns`、`claude_max_turns_by_role.ROLE`，单次 Claude 调用的默认及指定角色轮数 |
 
-没有全 run 的 worker 尝试上限，计划任务数、修订次数和整体尝试次数也没有单独的上限：修订新增的任务各有自己的 `max_attempts`（默认 5），全局由 `max_agent_dispatches` 封顶；计划大小由整体审阅的必要上下文约束。模型调用数远多于任务数，例如一次 7 个任务的 run 用了 52 次模型调用。因派发上限停止时，停止信息和 `status RUN` 的 `remaining_model_calls` 给出“如果之后全部一次通过，至少还需 N 次模型调用”；N 是下界，不逐批计入同一候选或整体快照的后续审阅，也不含指挥决定、返工和重做。`status RUN` 的 `budgets` 另给出 `work_attempts`（扣除豁免后的任务尝试：环境或操作者阻断，以及额度、限速、过载、认证、传输失败五类供应商失败）和 `attempts_total`（各任务 worker 调用之和）。`budget_explanation.dimensions` 里已判定的 worker 调用失败（`worker_failure_verdicts`）按分类计数，已记录的豁免（`recorded_exemptions`）按种类计数，两者都有 `transport` 一项。
+修订新增的任务也从创建时的 `max_attempts` 起步。计划任务数、修订次数、整体尝试次数和审阅批数没有单独的上限。整体否决后的返修还受 `final_rejections` 约束，模型总调用由 `max_agent_dispatches` 封顶，计划大小由整体审阅的必要上下文约束。派发上限停止时，`remaining_model_calls` 给出如果之后全部一次通过至少还需多少次调用。这个下界不逐批计入后续审阅，也不含指挥决定、返工和重做。
+
+`status RUN` 的 `budgets.tasks.TASK` 显示当前任务的已用、豁免、被中断、起始、追加、上限与剩余。已校验的环境或操作者阻断，以及额度、限速、过载、认证、传输五类供应商失败可豁免工作尝试。被中断且计入预算的尝试包含在已用数中。`budgets` 还列出整体否决、模型派发、其他上限的起始与当前值、提高批数 `raises` 和 worker 调用总数 `worker_invocations`。`budget_explanation.dimensions` 按分类计数 worker 调用失败（`worker_failure_verdicts`）和已记录的豁免（`recorded_exemptions`）。完整字段见[页面](docs/operations.md#页面)。
 
 `watch RUN` 用 macOS kqueue 或 Linux inotify 等待文件变化，只在观察结果改变时输出简短 JSONL；等待超时不重读台账。默认到阻塞、暂停、等待批准或终态后退出，`--follow` 可继续等待后续恢复。`watch RUN --state /path/to/.harness` 可以直接观察保留下来的运行证据，不要求该目录仍是 Git 工作树。不支持原生通知的平台会明确报错。观察值来自台账，不证明模型进程仍在工作。
 
@@ -218,7 +240,7 @@ harness cleanup-run RUN --remove --remove-ignored
 
 | 情况 | 常用出口 |
 | --- | --- |
-| 等待计划批准（`plan_approval/initial_plan`） | `resume RUN --approve-plan` |
+| 等待计划批准（`plan_approval/initial_plan`、`plan_approval/supplied_plan`） | 用 `status RUN` 核对 `pending_plan` 后执行 `resume RUN --approve-plan REQUEST_ID` |
 | 精确命令未授权（`missing_commands/*`） | 在项目配置加入停止数据里的精确命令（目录与 argv）后普通 `resume RUN` |
 | 续作请求需要先修正（`continuation/*`） | `resume RUN --reject-request FILE`；要约束这个任务之后的做法时先 `constrain RUN FILE` |
 | 已保存 worker 环境阻断（`environment/worker_blocked`） | 修复条件后 `resume RUN --environment-update FILE`；要约束之后的做法时先 `constrain RUN FILE` |
@@ -227,23 +249,26 @@ harness cleanup-run RUN --remove --remove-ignored
 | 等待用户决定 | 从 status 取 request ID，`resume RUN --operator-decision FILE`；可重复参数一次回答多项 |
 | 指挥提问 | 从 status 取 request ID，`resume RUN --operator-decision FILE` 回答；回答进入下一次指挥决定 |
 | 指挥提案越出范围边界，已持有（`scope_extension/revision`、`scope_extension/initial_plan`） | 核对 `gaps` 与建议后执行停止信息给出的 `resume RUN --scope=…`，或 `resume RUN --reject-request FILE`；都不重抽提案 |
-| 已判定合格、范围检查已通过的指挥提案超出整体审阅的必要上下文，已保留（`budget/proposal_capacity`） | 提高 `runtime.context_chars` 后普通 `resume RUN` 落地同一提案，不再调用指挥；或 `resume RUN --reject-request FILE` |
+| 已判定合格、范围检查已通过的指挥提案超出整体审阅的必要上下文，已保留（`budget/proposal_capacity`） | 用 `resume RUN --limit context_chars=VALUE` 落地同一提案，不再调用指挥；或 `resume RUN --reject-request FILE` |
 | 合格批准晚于同一候选上最后一份未解除的否决（`review_conflict/unresolved_veto`；批准早于它时不停在这里，见[审阅冲突](docs/recovery.md#审阅冲突)） | 和所有者一起读 `source.artifact` 的报告，由所有者选择：接受用 `resume RUN --accept-review CONFLICT_ID`（取 `source.request_id`），退回用 `resume RUN --reject-request FILE` 附理由，或 `abandon RUN`；普通 `resume` 只重报同一停止 |
 | 最终验证普通非零退出（`operator_decision/answer_required`） | 指挥提问时修复环境后 `resume RUN --operator-decision FILE --reverify` 一次答复并重验；指挥决定尚未返回（如额度或服务中断）而环境已修复时，可显式 `resume RUN --reverify`（已返回的指挥决定存在时拒绝） |
-| 任务工作尝试达到上限（`budget/task_attempts`） | 先看 `status RUN` 的 `rework.tasks.<task>`；要改变做法时先 `constrain RUN FILE` 登记任务约束（只登记，不加预算）；值得继续时提高 `max_attempts` 后普通 `resume RUN`，或 `abandon RUN` |
-| 模型派发上限用尽（`budget/agent_dispatches`） | 按 `remaining_model_calls` 的下界提高 `max_agent_dispatches` 后普通 `resume RUN` |
+| 任务工作尝试达到上限（`budget/task_attempts`） | 先看 `status RUN` 的 `rework.tasks.<task>`；要改变做法时先 `constrain RUN FILE` 登记任务约束（只登记，不加预算）；需要返工时用 `resume RUN --limit task_attempts.TASK=VALUE` 提高该任务的上限。所有者也可从该任务的 `open_findings` 取身份并用 `waive RUN FILE` 登记裁定，满足条件后用普通 `resume RUN` 直接重审，或 `abandon RUN` |
+| 合格整体否决达到上限（`budget/final_rejections`） | 看 `status RUN` 的 `rework.final`。继续返修时用停止列出的 `resume RUN --limit final_rejections=VALUE`。如有仍开着的合格阻断，所有者也可从 `rework.final.open_findings` 取身份并用 `waive RUN FILE` 登记裁定，或 `abandon RUN` |
+| 模型派发上限用尽（`budget/agent_dispatches`） | 用停止列出的 `resume RUN --limit max_agent_dispatches=VALUE` 提高派发上限，或 `abandon RUN` |
 | 旧 dispatch 退出记录无法确认（`process_unconfirmed/*`） | 人工核实后 `resume RUN --confirm-exited DISPATCH_ID`；停止信息只列 `abandon RUN --confirm-exited …` 时（worker 已返回结果而未封存），确认之后只能放弃 |
 | 运行被中断（`interrupted/signal`，退出 130） | 普通 `resume RUN`；要在下一次模型调用之前登记任务约束时，先 `resume RUN --no-dispatch` 结算 |
+
+所有者可按审阅派发 ID 和原件中的问题下标裁定仍开着的阻断。登记只保存裁定，后续 `resume` 才继续执行。首次有派发绑定后即不能撤回。查看输入示例、阶段限制和同候选重审条件，见[问题裁定](docs/recovery.md#问题裁定)。完成结果的 `result.finding_waivers` 列出仍有效的裁定 ID。
 
 退出码由停止类型决定：0 完成或暂停（含计划待批准），3 有文档化的出口，2 输入不被接受，1 证据、现场或 Harness 自身的问题，130 中断（见[退出码](docs/recovery.md#退出码)）。这些入口沿用原预算、范围、权限和接受条件，不能通用地丢弃已返回结果或拒绝。选项互斥见[恢复选项与互斥](docs/recovery.md#恢复选项与互斥)，各停止信息的出口见[阻塞状态与操作者出口](docs/recovery.md#阻塞状态与操作者出口)。环境更新严格 JSON 示例见[环境更新](docs/recovery.md#环境更新)，决定输入格式见[操作者决定](docs/recovery.md#操作者决定)。检查点只说明声明的输入未变且未过期，不代替验证或审阅（协议与限制见[检查点](docs/operations.md#检查点)）；操作者答复只允许对应问题继续，不增加命令权限。
 
 `abandon RUN` 保留分支、工作树和证据并禁止恢复；它与 `resume` 一样先核验台账和加载时证据，这些证据损坏时同样被拒绝（见[证据损坏](docs/recovery.md#证据损坏)）。放弃不删除文件，移除工作树用之后的 `cleanup-run RUN --remove`。
 
-`cleanup-run RUN` 是唯一的显式清理入口（验证通过的检出另由运行时在整体审阅前尝试回收）：默认预览，逐项列出保留的全新验证检出和分支工作树能否清理、被什么挡住，`--remove` 才逐项删除。分支工作树只在 `completed` 或 `abandoned` 时清理，其他状态报告 `retained`；工作树里被 Git 忽略的文件只在本次命令带 `--remove-ignored` 时随工作树删除（不带时报 `blocked`，`--remove-ignored` 单独使用是预览忽略清单）；验证检出里的忽略文件随检出删除。某项受阻不影响其余各项，只有出现 `blocked` 时退出码为 1。派发或命令子进程退出未确认时整条命令拒绝，核实后可加 `--confirm-exited DISPATCH_ID`。命令不改 run 状态，不删除分支、台账或运行证据；中断后重跑同一命令续做。各状态的含义、门禁与记录文件见[放弃与清理](docs/recovery.md#放弃与清理)。
+`cleanup-run RUN` 是唯一的显式清理入口（验证通过的检出另由运行时在整体审阅前尝试回收）：默认预览，逐项列出保留的全新验证检出和分支工作树能否清理、被什么挡住，`--remove` 才逐项删除。分支工作树只在 `completed` 或 `abandoned` 时清理，其他状态报告 `retained`；工作树里被 Git 忽略的文件只在本次命令带 `--remove-ignored` 时随工作树删除（不带时报 `blocked`，`--remove-ignored` 单独使用是预览忽略清单）；验证检出里的忽略文件随检出删除。删除分支工作树前查看 `result.ignored_files` 和实时预览，并另存要保留的文件。某项受阻不影响其余各项，只有出现 `blocked` 时退出码为 1。派发或命令子进程退出未确认时整条命令拒绝，核实后可加 `--confirm-exited DISPATCH_ID`。命令不改 run 状态，不删除分支、台账或运行证据；中断后重跑同一命令续做。各状态的含义、门禁与记录文件见[放弃与清理](docs/recovery.md#放弃与清理)。
 
-台账版本为 21。台账只存摘要与引用，完整内容在 run 目录的不可变文件里；这些文件被删除、修改或换成符号链接时 `resume` 停止并保留现场（见[证据损坏](docs/recovery.md#证据损坏)）。已完成 run 的普通恢复返回保存结果。
+台账版本为 22。台账只存摘要与引用，完整内容在 run 目录的不可变文件里；这些文件被删除、修改或换成符号链接时 `resume` 停止并保留现场（见[证据损坏](docs/recovery.md#证据损坏)）。已完成 run 的普通恢复返回保存结果。
 
-只支持当前台账版本：其他版本的台账在各入口一律被拒绝（`台账版本 N 不支持（当前版本 21）`），网页列表只列出它的路径、版本和“不支持”。命令行列表把这条诊断写到 stderr，stdout 的列表省略该项。见[终态与其他版本的台账](docs/recovery.md#终态与其他版本的台账)。
+只支持当前台账版本：其他版本的台账在各入口一律被拒绝（`台账版本 N 不支持（当前版本 22）`），网页列表只列出它的路径、版本和“不支持”。命令行列表把这条诊断写到 stderr，stdout 的列表省略该项。见[终态与其他版本的台账](docs/recovery.md#终态与其他版本的台账)。
 
 ## 共用 skills / MCP
 
@@ -261,7 +286,7 @@ harness cleanup-run RUN --remove --remove-ignored
 
 内置只读 `harness` MCP 向三种角色提供记忆、技能、运行状态，文件工具 `file_sha256`、`json_check`、`file_diff`，以及按固定形式表执行只读 Git 查询的 `git_query`；表外 argv 不执行即报错，没有记忆写入工具。形式表、参数规则与输出字段见[角色工具参考](docs/operations.md#角色工具参考)。
 
-worker 独有的 `harness_commands` MCP 提供 `list_commands`、`run_command({command_id})` 和 `delete_path({path})`。`list_commands` 给出每条命令的 ID、目录与 argv；`run_command` 在命令的 `cwd` 里执行配置中的完整 argv，不能附加参数或改目录、env，不经 shell 插值；命令目录某一段不存在、不是目录、是符号链接、没有权限或名称过长，或者子进程进入目录的 `fchdir` 失败时，命令不启动，回执记 `termination_reason: "start_failed"`，逐级打开目录时遇到其他本地 I/O 错误（例如 `EIO`）时回执记 `termination_reason: "error"`、`evidence_complete: false`；`delete_path` 删除一个 HEAD 中已跟踪、在任务 `allowed_paths` 内的普通文件，不删目录、不移动文件，删除不能被接受门禁撤销。每次调用的 journal、receipt 和输出留在 dispatch 私有 `commands/`。规则与保证见[worker 命令与删除](docs/operations.md#worker-命令与删除)。额外的命令授权写在项目配置里：
+worker 独有的 `harness_commands` MCP 提供 `list_commands`、`run_command({command_id})`、`delete_path({path})` 和 `delete_lines({path, start_line, end_line, sha256})`。`list_commands` 给出每条命令的 ID、目录与 argv；`run_command` 在命令的 `cwd` 里执行配置中的完整 argv，不能附加参数或改目录、env，不经 shell 插值；命令目录某一段不存在、不是目录、是符号链接、没有权限或名称过长，或者子进程进入目录的 `fchdir` 失败时，命令不启动，回执记 `termination_reason: "start_failed"`，逐级打开目录时遇到其他本地 I/O 错误（例如 `EIO`）时回执记 `termination_reason: "error"`、`evidence_complete: false`；`delete_path` 删除一个 HEAD 中已跟踪、在任务 `allowed_paths` 内的普通文件，不删目录、不移动文件，删除不能被接受门禁撤销；`delete_lines` 按一基闭区间和原字节的 SHA256 删除任务内候选文本文件的整行，保留其余字节。每次调用的 journal、receipt 和输出留在 dispatch 私有 `commands/`。规则与保证见[worker 命令与删除](docs/operations.md#worker-命令与删除)。额外的命令授权写在项目配置里：
 
 ```toml
 [permissions]
@@ -273,7 +298,7 @@ worker_commands = [
 
 同一份授权也可以写成 `[[permissions.worker_commands]]` 表数组（每个表一行 `cwd = …`、一行 `argv = […]`），两种写法解析成同一份数据。
 
-字面 `*` 或换行由 broker 原样传递。项目配置的命令只授权 broker。Harness 给 Claude worker 生成的 CLI 层 Bash 放行规则只有只读前缀（参数只能接在 `--` 之后）。这项只读能力独立于项目配置，在 Bash 会话当时的目录里执行，不留 broker 记录。A4 的真实权限夹具在 Claude Code 2.1.332 上观察到配置命令经 Bash 被拒，以及与只读前缀重叠的 `ls -- .` 获准，见[验证记录](docs/validation.md#真实账号上的检查提交-b41c9ee)。管道或重定向须显式授权完整 `{ cwd = …, argv = ["/bin/sh", "-c", "固定脚本"] }`，子目录写进 `cwd`，不要在脚本里 `cd`；删除范围内的已跟踪文件用 `delete_path`，移动文件或删除目录、未跟踪文件须配置含具体路径的精确命令（如 `rm`、`mv`）。不会自动组合命令、授权 `gh`／`ssh`／`curl` 前缀或跳过权限检查，不得用后台执行绕过 broker。必要命令被拒绝时 worker 应报告环境 blocker。当前 Codex 适配器只提供只读模式，配置 Codex worker 会提前报错。
+字面 `*` 或换行由 broker 原样传递。项目配置的命令只授权 broker。Harness 给 Claude worker 生成的 CLI 层 Bash 放行规则只有只读前缀（参数只能接在 `--` 之后）。这项只读能力独立于项目配置，在 Bash 会话当时的目录里执行，不留 broker 记录。A4 的真实权限夹具在 Claude Code 2.1.332 上观察到配置命令经 Bash 被拒，以及与只读前缀重叠的 `ls -- .` 获准，见[验证记录](docs/validation.md#真实账号上的检查提交-b41c9ee)。管道或重定向须显式授权完整 `{ cwd = …, argv = ["/bin/sh", "-c", "固定脚本"] }`，子目录写进 `cwd`，不要在脚本里 `cd`；删除范围内的已跟踪文件用 `delete_path`，删除范围内文本文件的整行用 `delete_lines`，移动文件或删除目录、未跟踪文件须配置含具体路径的精确命令（如 `rm`、`mv`）。不会自动组合命令、授权 `gh`／`ssh`／`curl` 前缀或跳过权限检查，不得用后台执行绕过 broker。必要命令被拒绝时 worker 应报告环境 blocker。当前 Codex 适配器只提供只读模式，配置 Codex worker 会提前报错。
 
 外部 MCP 支持 stdio / HTTP 和按 `roles` 限制；指挥、审阅服务必须声明 `read_only = true`，由配置维护者核实。凭据只填写环境变量名称。示例见 [examples/mcp.json](examples/mcp.json)；OpenWiki 默认关闭，启用前需填真实路径并关闭 agent 写入能力。预检验证配置，不连接服务或证明凭据可用。
 
@@ -311,7 +336,7 @@ harness memory export > memory-backup.json
 
 上下文采用结构化检查点、有界检索和原始证据引用，在任务边界写 `handoff.json`；每次指挥调用重新构建输入。worker 结果的 `summary` 最多 32,000 字符，blocker、evidence 等其余自由文本字段为 4,000；后续输入只带截取的摘录和全文的路径与 SHA256。审阅 finding 的 `location` 最多 300 字符、`message` 500、`suggestion` 600，出处 `basis` 的 `ref` 与 `quote` 各 300；必需问题行原样带这些陈述，不截短。环境阻断的停止信息只带 blocker 与 summary 合计至多 2,000 字符的摘录，并给出原 worker 结果的路径与 SHA256。默认 `context_chars = 120000` 是编排输入字符上限，不是 token 数；必要约束超限就在派发前停止（`budget/context_capacity`），可选记忆按整条移除。CLI 内部上下文不在该预算内。
 
-实际派发的 `context-report.json` 记录角色、阶段、必要字符数及字段尺寸，容器开销包含 JSON 键、引号与分隔符。成功派发的报告保留根与顶层字段尺寸及最大的 30 个嵌套字段，并在 `field_sizes_omitted` 给出省略数；必要输入超限时也保存报告且保留全部字段明细，不启动模型或扣调用预算。较长的续作历史、重复命令、过去审阅的处置与返工记录的明细通过 `input-indexes/` 中的不可变摘要索引检索；当前等待条件仍保留，索引不授予命令权限。
+实际派发的 `context-report.json` 记录角色、阶段、必要字符数及字段尺寸，容器开销包含 JSON 键、引号与分隔符。成功派发的报告保留根与顶层字段尺寸及最大的 30 个嵌套字段，并在 `field_sizes_omitted` 给出省略数；必要输入超限时也保存报告且保留全部字段明细，不启动模型或扣调用预算。较长的续作历史、重复命令、过去的审阅派发及其处置与返工记录的明细通过 `input-indexes/` 中的不可变摘要索引检索。worker 与审阅包的 `latest_prior_review` 内联最近一次相关审阅和它的候选证据。`batch_count` 给出该审阅所属系列已登记的批数。当前等待条件仍保留，索引不授予命令权限。
 
 dispatch 私有 `context-report.json` 中的 `memory_retrieval` 记录候选、匹配、作用域、数量上限与容量筛选计数。最多四十条明细，依次优先保留返回项、数量上限排除项、作用域排除项和未匹配项，并按实际 ID 标记装入情况；计数完整，明细不保证涵盖全部排除项。报告不加入模型提示词。
 
@@ -325,9 +350,9 @@ claude_max_turns = 50
 claude_max_turns_by_role = { worker = 200 }
 ```
 
-覆盖键只接受 `commander`、`worker`、`reviewer`，值必须为正整数；Fable 指挥使用 `commander` 的值。200 是长任务的起始配置，需结合到限率、最终验收和恢复重复工作调整，不保证任意任务都能完成。恢复只允许保持或提高各角色实际生效的上限；移除覆盖也会检查回退后的值。
+覆盖键只接受 `commander`、`worker`、`reviewer`，值必须为正整数；Fable 指挥使用 `commander` 的值。200 是长任务的起始配置，需结合到限率、最终验收和恢复重复工作调整，不保证任意任务都能完成。已启动的 run 可用 `resume RUN --limit claude_max_turns_by_role.worker=300` 提高该角色的上限。
 
-超时是整次模型调用的墙钟时限，持续产出不会自动延长。轮数耗尽或超时的 worker 消耗一次工作尝试，已写修改及错误证据保留供恢复核对；增加容量不会清零任务、总调用或派发预算。完整输入和 `context-report.json` 保存在 dispatch 目录。
+超时是整次模型调用的墙钟时限，持续产出不会自动延长。每次调用实际使用的时限与轮数保存在该派发条目的 `call_limits`，日后提高只影响新调用。轮数耗尽或超时的 worker 消耗一次工作尝试，已写修改及错误证据保留供恢复核对；增加容量不会清零任务、总调用或派发预算。完整输入和 `context-report.json` 保存在 dispatch 目录。
 
 ## 数据与排查
 
@@ -345,7 +370,7 @@ claude_max_turns_by_role = { worker = 200 }
 
 ### 计划审阅、依赖准备与单次监督
 
-复杂任务可先 `run "目标" --pause-after-plan`，用 `status RUN --full` 核对保存的计划后再 `resume RUN --approve-plan`：
+复杂任务可先 `run "目标" --pause-after-plan`，用 `status RUN` 审阅待定首版，再执行 `resume RUN --approve-plan REQUEST_ID`。
 
 ```bash
 harness prepare-run RUN --manifest /abs/inputs.json

@@ -6,7 +6,7 @@ from harness import stops
 from harness.cli import status_summary
 from harness.contracts import review_approved
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, walk_exit
+from test_harness import assert_stop, RepoCase, ROOT, walk_exit
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -66,7 +66,10 @@ class RedesignIntegrationTests(RepoCase):
             self.engine(backend).resume(engine.run["id"])
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(self.config.data["runtime"]["agent_timeout_seconds"], before)
-        self.config.data["runtime"]["agent_timeout_seconds"] = before + 60
+        detail = read_json(engine.directory / "state.json")["stop"]["data"].copy()
+        detail.pop("detail")
+        self.assertEqual(detail, {"limit_key": "agent_timeout_seconds", "limit": before,
+                                  "limit_value": before + 60, "limit_basis": "required"})
         result = walk_exit(self, engine.directory, ("continuation", "timeout_required"), backend=backend,
                            expect_status="completed")
         self.assertEqual(result["attempts"]["greet"], 2)
@@ -80,8 +83,9 @@ class RedesignIntegrationTests(RepoCase):
         (engine.worktree / "hello.py").write_text("# changed while waiting\n")
         self.config.data["permissions"]["worker_commands"].append(command)
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "candidate"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed", source={"task_id": "greet"})
         self.assertEqual(len(backend.calls), calls)
         # Row continuation-candidate: restore the waiting candidate, then the listed plain resume
         # continues it with a fresh worker.
@@ -177,7 +181,8 @@ class RedesignIntegrationTests(RepoCase):
         state["schema_version"] = 12
         write_json(path, state)
         before = path.read_bytes()
-        with self.assertRaisesRegex(HarnessError, "台账版本 12 不支持"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version", data={"schema_version": 12})
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(backend.calls, [])

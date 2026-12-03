@@ -10,7 +10,7 @@ from harness.recovery import run_files
 from harness.util import HarnessError, read_json, write_json
 from harness.review_progress import claim_gaps, delivered_worker_findings, repair_findings, required_findings
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT, after_save
+from test_harness import assert_stop, RepoCase, ROOT, after_role_input
 from test_runtime_changes import finding, finding_key, set_review
 
 
@@ -118,9 +118,8 @@ class WorkerRepairObligationsTests(RepoCase):
         engine = self.engine(backend)
         original = {}
 
-        def third_worker_prepared(run):
-            workers = [row for row in run["dispatches"] if row["role"] == "worker"]
-            return len(workers) == 3 and workers[-1].get("process_state") == "prepared"
+        def after_second_worker(run):
+            return sum(row["role"] == "worker" for row in run["dispatches"]) == 2
 
         def mutate():
             # The packet is built; the candidate changes before the invocation binds it.
@@ -128,12 +127,14 @@ class WorkerRepairObligationsTests(RepoCase):
             with (engine.worktree / "hello.py").open("a") as stream:
                 stream.write("# changed after packet construction\n")
 
-        change, state = after_save(engine, third_worker_prepared, mutate)
-        with change, self.assertRaisesRegex(HarnessError, "待派发指令的代码快照已变化"):
+        change, state = after_role_input(engine, "worker", mutate, when=after_second_worker)
+        with change, self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed", source={"task_id": "greet"})
         self.assertTrue(state["fired"])
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["attempts"], {"greet": 2})
+        self.assertEqual(sum(row["role"] == "worker" for row in saved["dispatches"]), 2)
         self.assertIn("pending_directive", saved)
         self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 2)
         (engine.worktree / "hello.py").write_bytes(original["bytes"])

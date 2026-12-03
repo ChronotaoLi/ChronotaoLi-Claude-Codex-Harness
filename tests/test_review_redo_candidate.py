@@ -2,15 +2,25 @@
 import copy
 import os
 from pathlib import Path
+import stat
 from unittest.mock import patch
 
+from harness.budgets import final_rejections_used
 from harness.dispatch import Dispatcher
 from harness.receipts import ResultReceipts
 from harness.util import HarnessError, read_json
+from test_dispatch_events import events
 from test_harness import ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 FINAL_KEY = "reviewer:final_review:final"
+
+
+def switch_candidate_mode(path):
+    """Change the snapshot's mode without changing the file's Git executable bit."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(mode ^ stat.S_IWGRP)
+    return mode
 
 
 def plan():
@@ -78,13 +88,21 @@ def observe_review_binding(seen):
     return patch.object(Dispatcher, "require_review_candidate", autospec=True, side_effect=record)
 
 
+def assert_no_prepared_review(case, engine, seen):
+    ident = seen["checked_dispatch_id"]
+    case.assertNotIn(ident, {entry["id"] for entry in state(engine)["dispatches"]})
+    case.assertNotIn(ident, {event.get("dispatch_id") for event in events(engine)})
+    job = engine.directory / "dispatches" / ident
+    case.assertEqual({path.name for path in job.iterdir()}, {"context-report.json"})
+
+
 class WholeRunRedoCandidateTests(RepoCase):
     """Three whole-run rejections of 22 findings; the fourth attempt's first review (candidate A) returns
     invalid output and the controller dies right after it is recorded; then the candidate becomes B."""
 
     def setUp(self):
         super().setUp()
-        self.config.data["runtime"]["max_attempts"] = 10
+        self.config.data["runtime"].update(max_attempts=10, max_final_rejections=4)
 
     def invalid_on_a_then_b(self, backend):
         engine = self.engine(backend)
@@ -104,12 +122,12 @@ class WholeRunRedoCandidateTests(RepoCase):
         self.assertEqual((on_a["status"], len(calls(backend, kind="final_review"))), ("invalid", 4))
         self.assertNotIn(FINAL_KEY, saved["review_receipts"])
         # Git still sees a clean tree; the snapshot digest (file modes included) is another candidate.
-        os.chmod(engine.worktree / "hello.py", 0o664)
-        return engine, on_a
+        a_mode = switch_candidate_mode(engine.worktree / "hello.py")
+        return engine, on_a, a_mode
 
     def test_a_review_of_another_candidate_is_not_a_redo(self):
         backend = final_backend(invalid=(4, 5))
-        engine, on_a = self.invalid_on_a_then_b(backend)
+        engine, on_a, _ = self.invalid_on_a_then_b(backend)
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         entries = final_entries(result)
@@ -126,24 +144,26 @@ class WholeRunRedoCandidateTests(RepoCase):
         self.assertEqual(redo_on_b["snapshot_digest"], first_on_b["snapshot_digest"])
         self.assertEqual(finals[5]["packet"]["previous_invalid"]["dispatch_id"], first_on_b["id"])
         self.assertEqual(result["final_history"][-1]["status"], "approved")
+        self.assertEqual(final_rejections_used(result), 3)
 
     def test_a_redo_basis_read_on_another_candidate_stops_before_the_call(self):
         """The candidate is A while the redo basis is derived and B again when the entry is bound:
         the batch belongs to B, so only the redo condition of dispatch_once can refuse it."""
         backend = final_backend(invalid=(4,))
-        engine, on_a = self.invalid_on_a_then_b(backend)
+        engine, on_a, a_mode = self.invalid_on_a_then_b(backend)
         hello = engine.worktree / "hello.py"
+        b_mode = stat.S_IMODE(hello.stat().st_mode)
         original, seen = Dispatcher.redo_basis, {}
 
         def derived_on_a(service, key):
             if key != FINAL_KEY or "agent_dispatches" in seen:
                 return original(service, key)
             seen["agent_dispatches"] = service.context.run["agent_dispatches"]
-            os.chmod(hello, 0o644)
+            hello.chmod(a_mode)
             try:
                 return original(service, key)
             finally:
-                os.chmod(hello, 0o664)
+                hello.chmod(b_mode)
         with patch.object(Dispatcher, "redo_basis", autospec=True, side_effect=derived_on_a), \
                 observe_review_binding(seen), \
                 self.assertRaises(HarnessError) as caught:
@@ -153,15 +173,12 @@ class WholeRunRedoCandidateTests(RepoCase):
         saved = state(engine)
         self.assertEqual(stop_of(saved), ("workspace_mismatch", "candidate_changed"))
         self.assertEqual(len(calls(backend, kind="final_review")), 4)
-        refused = final_entries(saved)[-1]
-        self.assertEqual((refused["invoked"], refused["status"]), (False, "failed"))
-        self.assertNotIn("retry_of", refused)
-        self.assertNotIn("snapshot_digest", refused)
-        self.assertEqual(refused["id"], seen["checked_dispatch_id"])
+        self.assertEqual(saved["stop"]["source"], {"task_id": "final"})
+        assert_no_prepared_review(self, engine, seen)
         self.assertEqual(seen["checked_digest"], saved["final_history"][-1]["snapshot_digest"])
         self.assertNotEqual(seen["checked_digest"], on_a["snapshot_digest"])
         self.assertEqual(saved["agent_dispatches"], seen["agent_dispatches"])
-        self.assertEqual(final_entries(saved)[-2], on_a)
+        self.assertEqual(final_entries(saved)[-1], on_a)
         self.assertNotIn(FINAL_KEY, saved["review_receipts"])
         # Resumed on B, the review is a new request and the run completes.
         result = self.engine(backend).resume(engine.run["id"])
@@ -178,13 +195,9 @@ class FirstDispatchCandidateTests(RepoCase):
         self.assertEqual(stop_of(saved), ("workspace_mismatch", "candidate_changed"))
         self.assertEqual(calls(backend, role="reviewer", kind=kind), [])
         self.assertNotIn(key, saved["review_receipts"])
-        self.assertEqual(len(saved["dispatches"]), seen["dispatches"] + 1)
-        refused = saved["dispatches"][-1]
-        self.assertEqual((refused["role"], refused["kind"], refused["invoked"], refused["status"]),
-                         ("reviewer", kind, False, "failed"))
-        self.assertNotIn("snapshot_digest", refused)
-        self.assertNotIn("retry_of", refused)
-        self.assertEqual(refused["id"], seen["checked_dispatch_id"])
+        self.assertEqual(len(saved["dispatches"]), seen["dispatches"])
+        self.assertEqual(saved["stop"]["source"], {"task_id": key.rsplit(":", 1)[1]})
+        assert_no_prepared_review(self, engine, seen)
         self.assertEqual(saved["agent_dispatches"], seen["agent_dispatches"])
         return saved
 
@@ -211,7 +224,11 @@ class FirstDispatchCandidateTests(RepoCase):
     def test_a_whole_run_review_bound_to_another_candidate_is_never_called(self):
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        patcher, seen = changing_before_binding(lambda hello: os.chmod(hello, 0o664), "reviewer", "final_review")
+
+        def change(hello):
+            seen["original_mode"] = switch_candidate_mode(hello)
+
+        patcher, seen = changing_before_binding(change, "reviewer", "final_review")
         with patcher, observe_review_binding(seen), self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
@@ -221,7 +238,7 @@ class FirstDispatchCandidateTests(RepoCase):
         self.assertEqual((attempt["status"], attempt["phase"]), ("running", "reviewing"))
         self.assertNotEqual(seen["checked_digest"], attempt["snapshot_digest"])
         # Back on the attempt's candidate, the same attempt dispatches its batch and the run completes.
-        os.chmod(engine.worktree / "hello.py", 0o644)
+        (engine.worktree / "hello.py").chmod(seen["original_mode"])
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(calls(backend, kind="final_review")), 1)
@@ -265,16 +282,12 @@ class RedoJudgedOnAnotherCandidateTests(RepoCase):
         self.assertEqual(stop_of(saved), ("workspace_mismatch", "candidate_changed"))
         self.assertEqual(len(calls(backend, kind=kind)), 1)
         self.assertNotIn(key, saved["review_receipts"])
-        self.assertEqual(len(saved["dispatches"]), seen["dispatches"] + 1)
-        refused = saved["dispatches"][-1]
-        self.assertEqual((refused["role"], refused["kind"], refused["invoked"], refused["status"]),
-                         ("reviewer", kind, False, "failed"))
-        self.assertNotIn("retry_of", refused)
-        self.assertNotIn("snapshot_digest", refused)
-        self.assertEqual(refused["id"], seen["checked_dispatch_id"])
+        self.assertEqual(len(saved["dispatches"]), seen["dispatches"])
+        self.assertEqual(saved["stop"]["source"], {"task_id": key.rsplit(":", 1)[1]})
+        assert_no_prepared_review(self, engine, seen)
         # The gate checked A, where the previous review actually returned invalid output.
         self.assertEqual(seen["checked_digest"], invalid["snapshot_digest"])
-        self.assertEqual(saved["dispatches"][-2], invalid)
+        self.assertEqual(saved["dispatches"][-1], invalid)
         self.assertEqual(saved["agent_dispatches"], seen["agent_dispatches"])
         return engine, backend, invalid
 
@@ -318,12 +331,6 @@ class RedoJudgedOnAnotherCandidateTests(RepoCase):
         self.assertEqual(len(calls(backend, kind="review")), 1)
         self.assertEqual(saved["agent_dispatches"], before["agent_dispatches"])
         self.assertNotIn("reviewer:review:greet", saved["review_receipts"])
-        self.assertEqual(saved["dispatches"][:len(before["dispatches"])], before["dispatches"])
-        # Refused while the redo was prepared (the original is read by its digest), not at load.
-        self.assertEqual([(entry["role"], entry["kind"], entry["invoked"], entry["status"])
-                          for entry in saved["dispatches"][len(before["dispatches"]):]],
-                         [("reviewer", "review", False, "failed")])
-        self.assertNotIn("snapshot_digest", saved["dispatches"][-1])
-        self.assertNotIn("retry_of", saved["dispatches"][-1])
+        self.assertEqual(saved["dispatches"], before["dispatches"])
         artifact.write_bytes(original)
         self.assert_resumes_as_the_redo(engine, backend, invalid, "review")

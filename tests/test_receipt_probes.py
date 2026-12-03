@@ -29,7 +29,7 @@ class ReceiptProbeTests(unittest.TestCase):
         self.marker = self.job / "terminal-capture.json"
         self.receipt = {"dispatch_id": "dispatch", "artifact": str(self.artifact)}
         self.entry = {"id": "dispatch", "role": "commander", "process_state": "prepared"}
-        self.run = {"id": directory.name, "dispatches": [self.entry], "agent_dispatches": 1,
+        self.run = {"id": directory.name, "tasks": [], "dispatches": [self.entry], "agent_dispatches": 1,
                     "commander_receipts": {"commander:decide:run": self.receipt}, "review_receipts": {},
                     "worker_receipts": {}, "review_history": {}, "final_history": [{}]}
         self.config = SimpleNamespace(role=Mock(return_value={"cli": "claude"}))

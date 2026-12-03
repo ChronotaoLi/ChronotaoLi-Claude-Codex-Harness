@@ -14,9 +14,10 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from . import config as layers, dashboard, git, interrupts, observe, quota_wait, rework, scope as boundary, stops, task_constraints
+from . import config as layers, dashboard, git, interrupts, observe, quota_wait, rework, stops, task_constraints
+from . import finding_waivers
 from .adapters import DemoBackend
-from .budgets import attempts_total, work_attempts
+from .budgets import status_budgets
 from .cleanup import blocked, cleanup_run
 from .config import Config
 from .memory import Memory, MemoryRecordError, _cli_input_option, bind_source_files
@@ -121,29 +122,6 @@ def main(argv=None):
             signal.signal(signum, handler)
 
 
-def status_work_attempts(run, *, integrity_stop=None):
-    """Reject damaged accounting before deriving a read-only status summary."""
-    diagnostic = "运行台账尝试计数字段无效；使用 status --full 查看原始内容"
-    attempts = run.get("attempts", {})
-    if (not isinstance(attempts, dict)
-            or any(not isinstance(key, str) or type(value) is not int or value < 0
-                   for key, value in attempts.items())):
-        raise HarnessError(diagnostic, stop=integrity_stop)
-    dispatches = run.get("dispatches", [])
-    if not isinstance(dispatches, list):
-        raise HarnessError(diagnostic, stop=integrity_stop)
-    for entry in dispatches:
-        if isinstance(entry, dict) and entry.get("attempt_exemption"):
-            task_id = entry.get("task_id")
-            if (not isinstance(entry["attempt_exemption"], dict)
-                    or not isinstance(task_id, str) or task_id not in attempts):
-                raise HarnessError(diagnostic, stop=integrity_stop)
-    result = work_attempts(run)
-    if any(value < 0 for value in result.values()):
-        raise HarnessError(diagnostic, stop=integrity_stop)
-    return result
-
-
 def observed_completion_result(run):
     """Project the saved completion identity only when its ledger fields agree."""
     if run.get("status") != "completed" or not isinstance(run.get("expected_head"), str):
@@ -152,10 +130,13 @@ def observed_completion_result(run):
     verification = snapshot.get("verification") if isinstance(snapshot, dict) else None
     if not isinstance(verification, dict) or type(verification.get("fresh_checkout")) is not bool:
         return None
-    from .finalization import validate_final_records, validate_result
+    from .finalization import observed_rereview_origins, validate_final_records, validate_result
 
     try:
         validate_final_records(run.get("final_history"))
+        observed_rereview_origins(run)
+        if not finding_waivers.completion_waivers_provable(run):
+            return None
         validate_result(run)
     except HarnessError:
         return None
@@ -171,14 +152,11 @@ def status_summary(run, *, integrity_stop=None):
     if completion is not None:
         result["result"] = completion
     result["accepted_tasks"] = list(run.get("accepted", {}))
-    result["budgets"] = {key: run.get(key) for key in ("attempts", "agent_dispatches")}
-    result["budgets"]["work_attempts"] = status_work_attempts(run, integrity_stop=integrity_stop)
-    # Every worker invocation, summed from the validated per-task counters.
-    result["budgets"]["attempts_total"] = attempts_total(run)
+    result["budgets"] = status_budgets(run)
     result["rework"] = rework.status_view(run)
     from .diagnostics import budget_explanation, ledger_stage, remaining_model_calls
     result["ledger_stage"] = ledger_stage(run)
-    result["budget_explanation"] = budget_explanation(run, result["budgets"]["work_attempts"])
+    result["budget_explanation"] = budget_explanation(run)
     remaining = remaining_model_calls(run)
     if remaining is not None:
         result["remaining_model_calls"] = remaining
@@ -220,6 +198,7 @@ def status_summary(run, *, integrity_stop=None):
                    and type(row.get("sequence")) is int and type(row.get("summary")) is str}
     if constraints:
         result["task_constraints"] = constraints
+    result["finding_waivers"] = finding_waivers.status_view(run)
     command_report = run.get("command_requirements", {})
     if not isinstance(command_report, dict) or not isinstance(command_report.get("missing", {}), dict):
         raise HarnessError("运行台账 command_requirements 诊断无效；使用 status --full 查看原始内容")
@@ -274,8 +253,6 @@ def status_summary(run, *, integrity_stop=None):
         result["scope"] = {"entries": list(declared), "declared": bool(declared)}
         if not declared:
             result["scope"]["note"] = "未声明：首版计划不受边界约束，修订只能复用已发布计划的模式"
-        if run.get("status") == "awaiting_approval":
-            result["scope_summary"] = boundary.summary(run)
     responses = run.get("operator_decisions", [])
     requests = run.get("decision_requests", [])
     if not isinstance(responses, list) or not isinstance(requests, list):
@@ -370,15 +347,21 @@ def _manage_memory(args, repo, state):
             raise HarnessError(f"记忆参数 {option} 无效：{error}",
                                stop=stops.make("invalid_input", "cli_arguments", data={"option": option})) from error
         run_id = getattr(args, "run", None)
-        if run_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
-            raise HarnessError("无效运行 ID",
-                               stop=stops.make("invalid_input", "cli_arguments", data={"option": "--run"}))
-        source_binding = bind_source_files(repo, getattr(args, "source_file", []), cli_option="--source-file")
-        if run_id:
-            source_status, _ = Memory(path, repo=repo, read_only=True)._source_ledger(run_id)
-            if source_status in ("missing", "invalid", "unsupported"):
-                raise HarnessError("记忆来源运行缺失、无效、不属于当前项目或台账版本不支持",
+        if run_id is not None:
+            try:
+                ledger = precheck_run(state, run_id)
+            except HarnessError as error:
+                if error.stop and error.stop["data"] == {"option": "run_id"}:
+                    error.stop["data"]["option"] = "--run"
+                raise
+            try:
+                source_status = Memory.source_status(ledger, run_id, repo=repo)
+            except ValueError:
+                source_status = "invalid"
+            if source_status == "invalid":
+                raise HarnessError("记忆来源运行无效或不属于当前项目",
                                    stop=stops.make("invalid_input", "cli_arguments", data={"option": "--run"}))
+        source_binding = bind_source_files(repo, getattr(args, "source_file", []), cli_option="--source-file")
         git.ignore_state(repo)
     memory = Memory(path, repo=repo, read_only=not adding)
     if not adding and not memory.database_exists():
@@ -483,6 +466,7 @@ def report_stop(error, run_id=None, operation_id=None, value=None):
             text = f"SQLite 记忆数据库错误：{error}"
         else:
             text = str(error)
+        text += stops.limit_diagnostic(value, run_id)
         rendered = display_text(text)
         print("harness: " + rendered, file=sys.stderr, flush=True)
         shown = rendered
@@ -522,7 +506,7 @@ def operation_arguments(args):
             "operator_decision": [str(path) for path in args.operator_decision or ()],
             "reject_request": str(args.reject_request) if getattr(args, "reject_request", None) is not None else None,
             "accept_review": getattr(args, "accept_review", None),
-            "scope": list(args.scope or ())}
+            "scope": list(args.scope or ()), "limit": list(args.limit or ())}
 
 
 def resume_options(args):
@@ -536,6 +520,8 @@ def resume_options(args):
                                         else args.operator_decision)
     if args.scope:
         options["scope"] = args.scope
+    if args.limit:
+        options["limit"] = args.limit
     if args.no_dispatch:
         options["no_dispatch"] = True
     if getattr(args, "reject_request", None) is not None:
@@ -619,6 +605,7 @@ def finish_saved_operation(operation, run, keys, *, code=0, error=None):
             output["operation_id"] = operation.id
             if "result" in run:
                 output["result"] = run["result"]
+                output["finding_waivers"] = finding_waivers.status_view(run)
             print_saved_result(output)
             if value is not None:
                 stop_notice(value, run_id, operation.id)
@@ -723,7 +710,7 @@ def _main(argv=None):
     run.add_argument("goal", help="要完成的目标，一段文字")
     run.add_argument("--commander", choices=["astra", "fable"], default="astra", help=commander)
     run.add_argument("--plan", type=Path, help="使用已编写的 JSON 任务计划")
-    run.add_argument("--pause-after-plan", action="store_true", help="保存计划并等待显式批准，再开始执行")
+    run.add_argument("--pause-after-plan", action="store_true", help="等待对首版计划的显式批准，再发布并执行")
     run.add_argument("--step", action="store_true", help="最多接受一个任务后暂停；最后一个任务仍需整体验收")
     run.add_argument("--scope", action="append", metavar="PATTERN",
                      help="声明 run 的范围边界：具体路径、字面子树 p/…/** 或 **；可重复；首版与之后的修订都受它约束")
@@ -732,7 +719,10 @@ def _main(argv=None):
                                      "不清零累计预算")
     resume.add_argument("run_id", help=run_id)
     resume.add_argument("--operation-id", metavar="ID", help="本次操作记录的 ID；默认自动生成，已存在则拒绝")
-    resume.add_argument("--approve-plan", action="store_true", help="批准等待确认的计划并继续")
+    resume.add_argument("--approve-plan", nargs="?", const="", metavar="REQUEST_ID",
+                        help="批准这个请求对应的待定首版计划并继续")
+    resume.add_argument("--limit", action="append", metavar="KEY=VALUE",
+                        help="提高此 run 的运行期上限，指定绝对值；可重复，整批校验后保存")
     resume.add_argument("--step", action="store_true", help="最多接受一个任务后暂停")
     resume.add_argument("--no-dispatch", action="store_true",
                         help="照常预检与结算，下一步要新派发模型时暂停为 paused，不调用模型；之后用 status RUN --full 查看实际阶段")
@@ -767,6 +757,11 @@ def _main(argv=None):
     constrain.add_argument("run_id", help=run_id)
     constrain.add_argument("file", type=Path, metavar="FILE",
                            help='约束 JSON 文件 {"task_id": …, "summary": …}；summary 为该任务完整的当前约束，null 表示撤回')
+    waive = _command(sub, "waive", "登记或撤回问题裁定")
+    waive.add_argument("run_id", help=run_id)
+    waiver_input = waive.add_mutually_exclusive_group(required=True)
+    waiver_input.add_argument("file", nargs="?", type=Path, metavar="FILE", help="问题裁定 JSON 文件")
+    waiver_input.add_argument("--withdraw", metavar="WAIVER_ID", help="撤回尚未被派发绑定的裁定")
     retirement = _command(sub, "cleanup-run", "预览 run 保留的全新验证检出与工作树；保留分支、台账与证据，不加载配置")
     retirement.add_argument("run_id", help=run_id)
     retirement.add_argument("--remove", action="store_true",
@@ -821,6 +816,9 @@ def _main(argv=None):
     scope = git.read_only()
     try:
         try:
+            if args.command == "resume" and args.approve_plan is not None:
+                from .run_lifecycle import validate_approval_id
+                validate_approval_id(args.approve_plan)
             if readonly:
                 scope.__enter__()
             if args.command in ("prepare-run", "supervise"):
@@ -961,6 +959,15 @@ def _main(argv=None):
                     precheck_run(state, args.run_id, load=True)
                     value = task_constraints.read_input(args.file)
                     result = Runtime(config, repo).constrain(args.run_id, value)
+                    observe_command_result(lambda: print_saved_result(result), saved_run_id=args.run_id)
+            elif args.command == "waive":
+                with interrupts.installed():
+                    precheck_run(state, args.run_id, load=True)
+                    if args.withdraw is None:
+                        value = finding_waivers.read_input(args.file)
+                        result = Runtime(config, repo).waive(args.run_id, value)
+                    else:
+                        result = Runtime(config, repo).withdraw_waiver(args.run_id, args.withdraw)
                     observe_command_result(lambda: print_saved_result(result), saved_run_id=args.run_id)
             elif args.command == "sync":
                 claude, codex = mcp_configs(config, state, args.role)

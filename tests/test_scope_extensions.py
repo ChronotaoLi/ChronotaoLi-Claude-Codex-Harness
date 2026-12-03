@@ -5,7 +5,7 @@ from pathlib import Path
 
 from harness.contracts import apply_revision, ScopeExtensionRequired, task_revision_error, validate_revision
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, crash_after_save, decide_bound
+from test_harness import ROOT, RepoCase, assert_stop, cli_notice, crash_after_save, decide_bound
 from test_runtime_changes import READ_ONLY, ScriptedBackend, update
 
 
@@ -22,8 +22,9 @@ class ScopeExtensionContractTests(unittest.TestCase):
         original = read_json(ROOT / "examples" / "plan.json")["tasks"]
         before = copy.deepcopy(original)
         revision = expanded_revision(original[0])
-        with self.assertRaisesRegex(ScopeExtensionRequired, "无法证明"):
+        with self.assertRaises(ScopeExtensionRequired) as caught:
             apply_revision(original, revision, set())
+        self.assertEqual(caught.exception.gaps, {"prepare": ["support.txt"]})
         revised = apply_revision(original, revision, set(), scope=["support.txt"])
         self.assertEqual(original, before)
         self.assertEqual(revised[0]["allowed_paths"], original[0]["allowed_paths"])
@@ -66,8 +67,10 @@ class ScopeExtensionRecoveryTests(RepoCase):
     def test_invalid_batch_is_atomic_and_scope_approval_does_not_answer_the_question(self):
         backend = ScriptedBackend(self.block_worker)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greeting", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", data={"request_kind": "commander"},
+                    source={"task_id": "greet", "request_id": engine.run["decision_requests"][-1]["id"]})
         state_path = engine.directory / "state.json"
         before, events_before = state_path.read_bytes(), self.events(engine)
         calls = copy.deepcopy(backend.calls)
@@ -80,8 +83,10 @@ class ScopeExtensionRecoveryTests(RepoCase):
             self.assertEqual((state_path.read_bytes(), self.events(engine)), (before, events_before))
         # A valid batch is saved once with one audit event; declaring it again changes nothing.
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"], scope=["support.txt", "support.txt"])
+            assert_stop(self, caught.exception, "operator_decision", "answer_required", data={"request_kind": "commander"},
+                        source={"task_id": "greet", "request_id": read_json(state_path)["decision_requests"][-1]["id"]})
         saved = read_json(state_path)
         self.assertEqual(saved["scope"], ["support.txt"])
         self.assertEqual(len([e for e in self.events(engine) if e["event"] == "scope_extended"]), 1)
@@ -98,8 +103,10 @@ class ScopeExtensionRecoveryTests(RepoCase):
         answer = self.repo / "continue-decision.json"
         write_json(answer, {"schema_version": 1, "request_id": request["id"], "task_id": "greet",
                             "decision": "continue", "summary": "Decide again with the declared scope"})
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(retry_backend).resume(engine.run["id"], operator_decision=answer)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", data={"request_kind": "commander"},
+                    source={"task_id": "greet", "request_id": read_json(state_path)["decision_requests"][-1]["id"]})
         self.assertEqual([call["kind"] for call in retry_backend.calls], ["decide"])
         self.assertNotEqual(read_json(state_path)["decision_requests"][-1]["id"], request["id"])
 
@@ -150,7 +157,11 @@ class ScopeExtensionRecoveryTests(RepoCase):
         code, engines, error = CLIControlsTests.invoke(
             self, ["resume", engine.run["id"], "--scope", "support.txt"], backend)
         self.assertEqual(code, 3)
-        self.assertIn("等待操作者决定", error)
+        notice = cli_notice(error)
+        self.assertIsNotNone(notice, error)
+        request = engine.run["decision_requests"][-1]
+        self.assertEqual((notice["kind"], notice["reason"]), ("operator_decision", "answer_required"))
+        self.assertEqual((notice["source"]["task_id"], notice["source"]["request_id"]), ("greet", request["id"]))
         self.assertEqual(engines[0].run["scope"], ["support.txt"])
         self.assertEqual(backend.calls, calls)
 

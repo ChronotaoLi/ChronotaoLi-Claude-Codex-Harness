@@ -46,7 +46,7 @@ TOP_LEVEL_FILES = frozenset(("state.json", "events.jsonl", "handoff.json", "work
 ROOT_DIRECTORIES = frozenset(("plans", "dispatches", "verification", "recovery", "decisions", "environment",
                               "checkpoints", "path-indexes", "observations", "preflight", "continuations",
                               "continuation-rejections", "proposal-rejections",
-                              "input-indexes", "task-constraints", "review-conflicts"))
+                              "input-indexes", "task-constraints", "finding-waivers", "review-conflicts"))
 # The generated MCP configuration and empty lock files; *.tmp and memory.sqlite3* by pattern.
 EXCLUDED_NAMES = frozenset(("mcp.json", "run.lock", "store.lock", "command-admission.lock", "remove.lock"))
 DEFAULT_TAIL = 64 * 1024
@@ -613,11 +613,18 @@ class Observer:
             result["runs"].append(item)
         return result
 
-    def run_summary(self, run, run_id, *, integrity_stop=None):
+    def run_summary(self, run, run_id, *, integrity_stop=None, include_held=True):
         from .cli import status_summary  # resolved at call time to avoid importing CLI through dashboard
 
         summary = status_summary(run, integrity_stop=integrity_stop)
-        if "scope" in summary:
+        pending_plan = scope.pending_plan_view(run, self.reader, run_id=run_id)
+        if pending_plan is not None:
+            summary["pending_plan"] = pending_plan
+            declared = summary.get("scope", {}).get("entries")
+            if (run.get("status") == "awaiting_approval" and "tasks" in pending_plan and declared is not None
+                    and all(isinstance(pattern, str) for pattern in declared)):
+                summary["scope_summary"] = scope.summary(run, pending_plan["tasks"])
+        if include_held and "scope" in summary:
             held = scope.held_view(run, self.reader, run_id=run_id)
             if held is not None:
                 summary["scope"]["held"] = held
@@ -631,13 +638,13 @@ class Observer:
             raise Unsupported(refusal)  # Nothing else of this run is read.
         detail = {"id": run_id, "sampled_at": sampled, "sampled_at_utc": utc(sampled),
                   "ledger_error": ledger_error, "summary": None, "summary_error": None,
-                  "schema_version": None, "unavailable": [], "run": None, "budgets": None,
+                  "schema_version": None, "unavailable": [], "run": None,
                   "tasks": [], "invalid_tasks": 0, "dispatches": [], "invalid_dispatches": 0,
                   "invocations": invocation_summary([]), "quota": None, "timing": None, "events": None,
                   "operations": None,
                   "notes": {"invoked": "invoked=true 在进程启动前写入；它不证明 CLI 已启动或供应商已收到请求",
                             "process": "首版不探测进程；台账记为 running 与进程是否仍在工作是两回事",
-                            "events": ("事件只是观察，计数以台账为准：dispatch_prepared 在预算检查前写入，"
+                            "events": ("事件只是观察，计数以台账为准：dispatch_prepared 在本地准备门禁与预算检查通过后写入，"
                                        "dispatch_started 在台账保存 invoked=true 之后写入")},
                   "observed": self.observed}
         try:
@@ -653,17 +660,23 @@ class Observer:
         try:
             detail["summary"] = self.run_summary(run, run_id)
         except Exception as error:  # Any ledger damage: HarnessError, TypeError, KeyError, ...
+            from .finding_waivers import status_view
             detail["summary_error"] = f"{type(error).__name__}: {_first_line(str(error))}"
+            detail["finding_waivers"] = status_view(run)
         detail["schema_version"] = run["schema_version"]
         unavailable = detail["unavailable"]
         if (detail["summary"] is not None and "result" not in detail["summary"]
                 and (run.get("status") == "completed" or "result" in run)):
             unavailable.append("result")
+        summary = detail["summary"]
+        if summary is not None and "error" in summary.get("pending_plan", {}):
+            unavailable.append("pending_plan")
+        if run.get("status") == "awaiting_approval" and (summary is None or "scope_summary" not in summary):
+            unavailable.append("scope_summary")
         detail["run"] = {key: _string(run.get(key)) for key in
                          ("id", "status", "goal", "branch", "worktree", "repo", "commander", "current_task",
                           "created_by_operation", "config_path", "expected_head", "base_commit")}
         detail["run"]["worktree_removed"] = self._worktree_cleanup_removed(run_id)
-        detail["budgets"] = self._budgets(run)
         detail["tasks"], detail["invalid_tasks"] = task_rows(run)
         rows, detail["invalid_dispatches"], model_unavailable = dispatch_rows(run)
         if model_unavailable:
@@ -746,22 +759,6 @@ class Observer:
         except _PARSE_ERRORS:
             return None
         return isinstance(receipt, dict) and receipt.get("status") == "removed"
-
-    @staticmethod
-    def _budgets(run):
-        budgets = {"agent_dispatches": _integer(run.get("agent_dispatches"))}
-        attempts = run.get("attempts")
-        budgets["attempts"] = ({key: value for key, value in attempts.items() if type(value) is int}
-                               if isinstance(attempts, dict) else None)
-        # Every worker invocation, derived from the per-task counters.
-        budgets["attempts_total"] = (_integer(sum(budgets["attempts"].values()))
-                                     if budgets["attempts"] is not None else None)
-        snapshot = run.get("config_snapshot")
-        runtime = snapshot.get("runtime") if isinstance(snapshot, dict) else None
-        runtime = runtime if isinstance(runtime, dict) else {}
-        budgets["limits"] = {key: _integer(runtime.get(key)) for key in
-                             ("max_attempts", "max_agent_dispatches", "agent_timeout_seconds")}
-        return budgets
 
     def _dispatch_files(self, run_id, dispatch_id):
         if not canonical_uuid(dispatch_id):

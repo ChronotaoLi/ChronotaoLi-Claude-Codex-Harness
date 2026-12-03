@@ -39,14 +39,17 @@ class CandidateHistoryPreparationTests(scan.TransitionCase):
             with window, self.assertRaises(KeyboardInterrupt):
                 engine.start("Implement greet", scan.batches.plan())
         else:
+            failure = HarnessError("review returned no artifact")
+
             def fail(backend, kwargs, packet):
                 if kwargs["kind"] == "review":
                     backend.before_result = None
-                    raise HarnessError("review returned no artifact")
+                    raise failure
 
             backend.before_result = fail
-            with self.assertRaisesRegex(HarnessError, "review returned no artifact"):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start("Implement greet", scan.batches.plan())
+            self.assertIs(caught.exception, failure)
         if history == "empty":
             engine.run["review_history"]["greet"] = []
             engine.context.save()
@@ -191,19 +194,21 @@ class CandidateHistoryPreparationTests(scan.TransitionCase):
         active = self.engine(backend)
         original = LockedDirectory.replace
         writes = []
+        failure = OSError(errno.EIO, "binding write failed")
 
         def replace(locked, name, data):
             receipt = active.run["review_receipts"].get(scan.TASK_KEY, {})
             if name == "state.json" and receipt.get("artifact_digest") == digest:
                 writes.append(active.run["status"])
                 if writes == ["running"]:
-                    raise OSError(errno.EIO, "binding write failed")
+                    raise failure
             return original(locked, name, data)
 
         with patch.object(LockedDirectory, "replace", replace), \
                 patch.object(TaskLifecycle, "invalidated_review", autospec=True) as prepare, \
-                self.assertRaisesRegex(OSError, "binding write failed"):
+                self.assertRaises(OSError) as caught:
             active.resume(engine.run["id"])
+        self.assertIs(caught.exception, failure)
         prepare.assert_not_called()
         self.assertEqual(writes, ["running", "blocked"])
         stopped = scan.batches.state(engine)

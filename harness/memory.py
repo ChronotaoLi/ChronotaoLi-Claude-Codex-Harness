@@ -471,6 +471,20 @@ class Memory:
                                stop=stops.make("runtime_failure", "io"))
         return outcome.state == "present"
 
+    @staticmethod
+    def source_status(ledger, run_id, *, repo=None):
+        """Check the identity, status and optional repository of a current-version source."""
+        status = ledger.get("status")
+        if ledger.get("id") != run_id or not isinstance(status, str) or status not in {
+                "planning", "running", "blocked", "interrupted", "awaiting_approval",
+                "paused", "completed", "abandoned"}:
+            return "invalid"
+        if repo is not None:
+            source_repo = ledger.get("repo")
+            if not isinstance(source_repo, str) or Path(source_repo).resolve() != Path(repo).resolve():
+                return "invalid"
+        return status
+
     def _source_ledger(self, source_run):
         """(status, ledger) of a memory's source run.
 
@@ -484,15 +498,8 @@ class Memory:
             ledger = json.loads(outcome.data)
             if unsupported_ledger(ledger) is not None:
                 return "unsupported", {}
-            status = ledger.get("status") if ledger.get("id") == source_run else "invalid"
-            if not isinstance(status, str) or status not in {
-                    "planning", "running", "blocked", "interrupted", "awaiting_approval",
-                    "paused", "completed", "abandoned"}:
-                status = "invalid"
-            if self.path.parent.name == ".harness":
-                if not isinstance(ledger.get("repo"), str) or Path(ledger["repo"]).resolve() != self.path.parent.parent.resolve():
-                    status = "invalid"
-            return status, ledger
+            repo = self.path.parent.parent if self.path.parent.name == ".harness" else None
+            return self.source_status(ledger, source_run, repo=repo), ledger
         except (OSError, ValueError, TypeError, RecursionError):
             return "missing", {}
 

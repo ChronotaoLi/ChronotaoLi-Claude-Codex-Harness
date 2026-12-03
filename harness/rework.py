@@ -7,9 +7,8 @@ states facts. It grants no budget, closes no finding and takes no part in any ga
 from collections import Counter
 from copy import deepcopy
 
-from . import review_progress
-from .budgets import work_attempts
-from .context import REWORK_CONTEXT_CHARS
+from . import budgets, ledger_shapes, limits, review_progress
+from .context import REWORK_CONTEXT_CHARS, shared_text_limit
 from .contracts import review_approved
 from .input_projection import publish_index
 from .operations import first_line
@@ -54,19 +53,24 @@ def _link(entry, field):
 
 
 def _workers(run, task_id):
-    return [entry for entry in run["dispatches"] if entry.get("role") == "worker"
+    return [entry for entry in run["dispatches"] if isinstance(entry, dict) and entry.get("role") == "worker"
             and entry.get("task_id") == task_id and entry.get("invoked") is True]
+
+
+def _planned(run):
+    tasks = run.get("tasks")
+    return [task["id"] for task in (tasks if isinstance(tasks, list) else [])
+            if isinstance(task, dict) and isinstance(task.get("id"), str)]
 
 
 def _recorded(run):
     """The tasks with a rework record, in plan order: every planned task with an invoked worker. An entry whose
     task ID is damaged belongs to no task."""
-    dispatches, tasks = run.get("dispatches", []), run.get("tasks", [])
+    dispatches = run.get("dispatches", [])
     invoked = {entry["task_id"] for entry in (dispatches if isinstance(dispatches, list) else [])
                if isinstance(entry, dict) and entry.get("role") == "worker" and entry.get("invoked") is True
                and _intact(entry, "task_id")}
-    return [task["id"] for task in (tasks if isinstance(tasks, list) else [])
-            if isinstance(task, dict) and isinstance(task.get("id"), str) and task["id"] in invoked]
+    return [task_id for task_id in _planned(run) if task_id in invoked]
 
 
 def _history(run, task_id=None):
@@ -77,15 +81,18 @@ def _history(run, task_id=None):
     return history
 
 
-def _owner(run, field):
+def _owner(run, field, unavailable):
     """The task the pending entry ``field`` belongs to, None without one: the task with a rework record its task ID
     names, once every link a record reads from it is intact and it matches that task's own entries. Its key decides
     that there is one, so an emptied value is intact for no task; no other field places it, and one intact for no
-    task leaves no unaccepted task's attempts told apart from it."""
+    task leaves no unaccepted task's attempts told apart from it. If that task's records are already known to be
+    damaged, use the surviving ownership link so that its damage does not hide the other tasks."""
     if field not in run:
         return None
     entry, (read, matched) = run[field], PENDING[field]
     owner, links = _link(entry, "task_id"), {name: _link(entry, name) for name in read}
+    if owner in unavailable:
+        return owner
     if owner not in _recorded(run):
         raise HarnessError(f"{field} 所指的任务没有返工记录，不知道属于哪个任务")
     own = ([worker.get("worker_receipt") for worker in _workers(run, owner)] if field == "pending_task"
@@ -95,23 +102,19 @@ def _owner(run, field):
     return owner
 
 
-def _items(records, steps, whole_run):
-    """Each record with its reviews in entries() order: (item, Step) per approved batch, then the record's own
-    original, with None for one kept without its review. ``steps`` are the fold of these very records."""
-    steps = iter(steps)
-    for record in records:
-        items = [(batch, next(steps)) for batch in (record["approved_batches"] if whole_run else ())]
-        if "review" in record:
-            items.append((record, next(steps)))
-        elif "review_source" in record:
-            items.append((record, None))
-        yield record, items
-
-
-def _review(number, item, step):
-    return {"batch": number, "review_dispatch_id": item["review_source"]["dispatch_id"],
-            "approved": review_approved(item["review"]) if "review" in item else None,
-            "usable": step is not None and step.usable, "status": item.get("status")}
+def _reviews(items, *, run=None, scope=None):
+    """Task reviews show the round within a work attempt, including reviews without a returned original."""
+    rounds = {}
+    for number, (item, step) in enumerate(items, 1):
+        dispatch_id = item["review_source"]["dispatch_id"]
+        row = {"batch": number, "review_dispatch_id": dispatch_id,
+               "approved": review_approved(item["review"]) if "review" in item else None,
+               "usable": step is not None and step.usable, "status": item.get("status")}
+        if run is not None:
+            key = (step.round_key if step is not None else
+                   (item["snapshot_digest"], review_progress.bound_deduction(run, scope, dispatch_id)[0]))
+            row["round"] = rounds.setdefault(key, len(rounds) + 1)
+        yield row
 
 
 def _approves(items):
@@ -126,7 +129,8 @@ def _choice(run, record):
     candidate change before its commit). A record holding a rejection its entry does not name, or one of another
     shape than REJECTION, links nothing."""
     ident = review_progress._registered_dispatch(record)
-    entry = next((item for item in run["dispatches"] if item.get("id") == ident), None) if ident is not None else None
+    entry = next((item for item in run["dispatches"] if isinstance(item, dict) and item.get("id") == ident),
+                 None) if ident is not None else None
     rejected = "review_conflict" in record
     if entry is None or "review_conflict" not in entry:
         if rejected:
@@ -183,10 +187,18 @@ def _original(row, step, index):
     return finding
 
 
-def _derive(groups, fold):
-    """Per attempt counts and the finding rows, over [(attempt, [Step])] in attempt order."""
+def _review_waivers(run, scope, review):
+    item, step = review
+    if step is not None:
+        return step.waived
+    return review_progress.bound_deduction(run, scope, item["review_source"]["dispatch_id"])[1].keys()
+
+
+def _derive(run, scope, groups, fold):
+    """Per attempt counts and finding rows, with groups in attempt order as (attempt, review_items)."""
     rows, raised_in, latest, advisory = {}, {}, {}, []
-    for attempt, steps in groups:
+    for attempt, items in groups:
+        steps = (step for _, step in items if step is not None)
         for step in steps:
             for judgment in step.judgments:
                 rows.setdefault((judgment.identity, attempt), []).append(judgment)
@@ -203,9 +215,13 @@ def _derive(groups, fold):
                     advisory.append(row)
 
     counts, status, last, seen = [], {}, {}, []
-    for attempt, steps in groups:
+    for attempt, items in groups:
         tally = dict.fromkeys(("resolved", "reopened", "still_open", "unobserved"), 0)
+        first_waived = _review_waivers(run, scope, items[0]) if items else set()
+        last_waived = _review_waivers(run, scope, items[-1]) if items else set()
         for ident in seen:
+            if ident in first_waived:
+                continue
             verdict, _ = _verdict(rows.get((ident, attempt), []))
             if verdict == "open":
                 tally["reopened" if last.get(ident) == "resolved" else "still_open"] += 1
@@ -213,7 +229,7 @@ def _derive(groups, fold):
                 tally["resolved" if verdict == "resolved" else "unobserved"] += 1
         kinds = Counter()
         # The fold's rule replayed over what it counted: open after this attempt's entries.
-        for step in steps:
+        for step in (step for _, step in items if step is not None):
             for judgment in step.judgments:
                 if judgment.counted:
                     status[judgment.identity] = last[judgment.identity] = judgment.written
@@ -222,7 +238,8 @@ def _derive(groups, fold):
                 seen.append(ident)
                 kinds[step.entry["review"]["findings"][ident[1]]["basis"]["kind"]] += 1
         counts.append({"new_blocking": sum(kinds.values()), "new_by_basis": dict(kinds), **tally,
-                       "open_after": sum(value == "open" for value in status.values())})
+                       "waived": len(first_waived),
+                       "open_after": sum(value == "open" and ident not in last_waived for ident, value in status.items())})
 
     findings, order = [], [attempt for attempt, _ in groups]
     for ident in fold.issues:
@@ -232,6 +249,8 @@ def _derive(groups, fold):
         finding = _original(row, step, ident[1])
         row.update(basis=deepcopy(finding["basis"]), artifact=source["artifact"], artifact_digest=source["artifact_digest"],
                    raised_attempt=raised_attempt, status=fold.status[ident])
+        if ident in fold.waived:
+            row.update(status="waived", waiver_id=fold.waived[ident])
         # Every attempt after the one that raised it; the raising attempt itself is never a judgment.
         later = order[order.index(raised_attempt) + 1:]
         verdicts = [(attempt, *_verdict(rows.get((ident, attempt), []))) for attempt in later]
@@ -258,12 +277,11 @@ def _derive(groups, fold):
     return counts, findings, advisory
 
 
-def task_record(run, task_id, fold, *, limit):
+def task_record(run, task_id, fold, *, limit, unavailable=()):
     """A task's rework record from the fold of its review_history and the ledger (design 2, 3.2).
 
     One row per invoked worker dispatch, by the attempt its receipt numbered; every record of the attempt is one
-    of its reviews. Finding texts are kept whole; a projection cuts them. ``limit`` is the runtime.max_attempts the
-    caller reads (the saved snapshot on the status path).
+    of its reviews. Finding texts are kept whole; a projection cuts them. ``limit`` is the effective limit for this task.
     """
     history = _history(run, task_id)
     # Its key decides acceptance, so a record kept as null or {} is damaged, not absent.
@@ -273,11 +291,11 @@ def task_record(run, task_id, fold, *, limit):
     workers = _workers(run, task_id)
     attempts = [_link(entry["worker_receipt"], "attempt") for entry in workers]
     # Neither pending entry is ever an accepted task's, so its conclusions rest on accepted[T] and its own records.
-    mine = {field: not accepted and _owner(run, field) == task_id for field in PENDING}
+    mine = {field: not accepted and _owner(run, field, unavailable) == task_id for field in PENDING}
     pending = run["pending_task"] if mine["pending_task"] else {}
     awaiting = run["pending_acceptance"] if mine["pending_acceptance"] else {}
     kept = {attempt: [] for attempt in attempts}
-    for record, items in _items(history, fold.steps, False):
+    for record, items in review_progress.review_items(history, fold.steps, False):
         kept[_link(record, "attempt")].append((record, items))
     # The runtime writes accepted[T] naming the approval it accepted, already one of the task's records and an approval
     # by the rule the conclusions read (one the owner accepted over a veto included), with that record's own source.
@@ -326,14 +344,15 @@ def task_record(run, task_id, fold, *, limit):
             sized.append((attempt, size))
         rows.append({"attempt": attempt, "worker_dispatch_id": entry["id"], "exempt": bool(entry.get("attempt_exemption")),
                      "worker_outcome": entry.get("worker_outcome"), "outcome": outcome,
+                     "termination_reason": entry.get("termination_reason"),
                      "operator_choice": next((choice for choice in reversed(choices) if choice is not None), None),
                      "decision": deepcopy(entry.get("directive_source")),
                      "snapshot_digest": holder.get("snapshot_digest") if holder is not None else None,
                      "size": size, "change": change,
-                     "reviews": [_review(number, item, step) for number, (item, step) in enumerate(reviews, 1)]})
-        groups.append((attempt, [step for _, step in reviews if step is not None]))
-    counts, findings, advisory = _derive(groups, fold)
-    used = work_attempts(run).get(task_id, 0)
+                     "reviews": list(_reviews(reviews, run=run, scope=task_id))})
+        groups.append((attempt, reviews))
+    counts, findings, advisory = _derive(run, task_id, groups, fold)
+    used = run["attempts"].get(task_id, 0) - sum(bool(entry.get("attempt_exemption")) for entry in workers)
     return {"accepted": accepted,
             "work_attempts": {"used": used, "limit": limit, "remaining": max(limit - used, 0)},
             "attempts": [{**row, **count} for row, count in zip(rows, counts)],
@@ -342,14 +361,18 @@ def task_record(run, task_id, fold, *, limit):
 
 def final_record(run, fold):
     """The whole run's rework record from the fold of final_history (whole_run=True): one row per attempt with its
-    approved batches and its own review; no size (the whole-run diff is accepted work) and no work_attempts. An
-    approval the owner returned keeps its record's status, rejected; its operator_choice names the source."""
-    groups = list(_items(run["final_history"], fold.steps, True))
+    approved batches and its own review. An approval the owner returned keeps its record's status, rejected;
+    its operator_choice names the source."""
+    groups = list(review_progress.review_items(run["final_history"], fold.steps, True))
     counts, findings, advisory = _derive(
-        [(record["attempt"], [step for _, step in items if step is not None]) for record, items in groups], fold)
-    return {"attempts": [{"attempt": record["attempt"], "head": record["head"], "outcome": record["status"],
+        run, "final", [(record["attempt"], items) for record, items in groups], fold)
+    used = budgets.final_rejections_used(run)
+    limit = limits.effective(run).value("final_rejections")
+    return {"final_rejections": {"used": used, "limit": limit, "remaining": max(0, limit - used)},
+            "attempts": [{"attempt": record["attempt"], "head": record["head"], "outcome": record["status"],
                           "operator_choice": _choice(run, record),
-                          "reviews": [_review(number, item, step) for number, (item, step) in enumerate(items, 1)],
+                          "rereview_of": record["rereview"]["attempt"] if "rereview" in record else None,
+                          "reviews": list(_reviews(items)),
                           **count} for (record, items), count in zip(groups, counts)],
             "findings": findings, "advisory": advisory}
 
@@ -361,21 +384,34 @@ def _guarded(compute):
         return {"unavailable": first_line(error)}
 
 
+def _status_record(record):
+    clipped = _clipped(record)
+    clipped["open_findings"] = [row for row in clipped["findings"] if row["status"] == "open"]
+    return clipped
+
+
 def status_view(run):
-    """status RUN's rework, from the ledger alone (source "ledger"): no original is read or authenticated, so the
-    fold admits an entry by its record's status and validation_error. Every task with an invoked worker, in plan
-    order, accepted ones included, and the whole run once its history has a review entry; each is computed and
-    its texts cut (_clipped) on its own, and one whose fold, derivation or cut fails is only marked unavailable."""
+    """Project the saved ledger with shared shape checks and per-record derivation guards."""
+    damage = ledger_shapes.by_scope(run)
     view = {"source": "ledger", "tasks": {}, "final": None}
-    for task_id in _recorded(run):
-        view["tasks"][task_id] = _guarded(lambda: _clipped(task_record(
-            run, task_id, review_progress.fold(_history(run, task_id)),
-            limit=run["config_snapshot"]["runtime"]["max_attempts"])))
+    if None in damage:
+        return {**view, "unavailable": str(damage[None])}
+    current = limits.effective(run)
+    recorded, tasks = set(_recorded(run)), _planned(run)
+    unavailable = damage.keys() & set(tasks)
+    for task_id in tasks:
+        if task_id in damage:
+            view["tasks"][task_id] = {"unavailable": str(damage[task_id])}
+        elif task_id in recorded:
+            view["tasks"][task_id] = _guarded(lambda: _status_record(task_record(
+                run, task_id, review_progress.fold(_history(run, task_id),
+                                                   **review_progress.fold_deductions(run, task_id)),
+                limit=current.task_attempts(task_id), unavailable=unavailable)))
 
     def final():
-        folded = review_progress.fold(_history(run), whole_run=True)
-        return _clipped(final_record(run, folded)) if folded.steps else None
-    view["final"] = _guarded(final)
+        folded = review_progress.fold(_history(run), whole_run=True, **review_progress.fold_deductions(run, "final"))
+        return _status_record(final_record(run, folded)) if folded.steps else None
+    view["final"] = {"unavailable": str(damage["final"])} if "final" in damage else _guarded(final)
     return view
 
 
@@ -388,6 +424,8 @@ def watch_view(summary):
     whole run; every unavailable item is given as it is, an accepted task's too (a damaged accepted record is one).
     It reads only fields the records were built with."""
     view, tasks = summary["rework"], {}
+    if "unavailable" in view:
+        return {"unavailable": view["unavailable"]}
     for task_id, record in view["tasks"].items():
         if "unavailable" in record:
             tasks[task_id] = record
@@ -399,13 +437,16 @@ def watch_view(summary):
         tasks[task_id] = {**record["work_attempts"],
                           "latest_attempt": record["attempts"][-1]["attempt"] if record["attempts"] else None,
                           "first_size": _size(sized[0]) if sized else None, "latest_size": _size(sized[-1]) if sized else None,
-                          "open_blocking": len(still), "longest_open_streak": max((row["open_streak"] for row in still), default=0)}
+                          "open_blocking": len(still),
+                          "waived_blocking": sum(row["status"] == "waived" for row in record["findings"]),
+                          "longest_open_streak": max((row["open_streak"] for row in still), default=0)}
     result, final = {"tasks": tasks}, view["final"]
     if final is not None:
         result["final"] = final if "unavailable" in final else {
             "attempts": len(final["attempts"]),
-            "rejections": sum(row["outcome"] in ("rejected", "left_rejected") for row in final["attempts"]),
-            "open_blocking": sum(row["status"] == "open" for row in final["findings"])}
+            "final_rejections": final["final_rejections"],
+            "open_blocking": sum(row["status"] == "open" for row in final["findings"]),
+            "waived_blocking": sum(row["status"] == "waived" for row in final["findings"])}
     return result
 
 
@@ -445,10 +486,6 @@ def _length(text):
     return len(text) if isinstance(text, str) else sum(map(len, text))
 
 
-def _total(view):
-    return sum(_length(holder[field]) for holder, field in _texts(view))
-
-
 def _cut(view, size):
     """``view`` with each of its texts cut to ``size`` characters, details_truncated set where any was cut."""
     result, cut = deepcopy(view), False
@@ -467,17 +504,8 @@ def _bounded(view):
     always does. Identities, attempt numbers, counts and bases are never cut nor counted (the row limits bound
     them); each cut text stays in the row of its source (the finding's artifact, latest.review_dispatch_id,
     decision.dispatch_id, operator_choice.artifact)."""
-    total = _total(view)
-    if total <= REWORK_CONTEXT_CHARS:
-        return view
-    low, high, best = 0, total, 0
-    while low <= high:
-        size = (low + high) // 2
-        if _total(_cut(view, size)) <= REWORK_CONTEXT_CHARS:
-            best, low = size, size + 1
-        else:
-            high = size - 1
-    return _cut(view, best)
+    size = shared_text_limit([_length(holder[field]) for holder, field in _texts(view)], REWORK_CONTEXT_CHARS)
+    return view if size is None else _cut(view, size)
 
 
 def _without(row, field):
@@ -492,13 +520,14 @@ def commander_view(record, task_id, directory):
     open_streak, longest first, then as raised, at most OPEN_FINDINGS, without their judgments. candidates_index
     holds every attempt row and findings_index every finding row, then every advisory one, whole, each only once a
     row of its kind is not inline; cut texts alone publish nothing here. A cut latest evidence is read back through
-    the packet's prior_dispositions_index, which its packet then publishes (runtime_packet).
+    the packet's prior_reviews_index.
     """
     attempts, findings, advisory = record["attempts"], record["findings"], record["advisory"]
     first = next((index for index, row in enumerate(attempts) if row.get("size") is not None), None)
     shown = [row for index, row in enumerate(attempts) if index == first or index >= len(attempts) - RECENT_ATTEMPTS]
     still = sorted((row for row in findings if row["status"] == "open"), key=lambda row: -row["open_streak"])
-    view, indexes = {"task_id": task_id, "work_attempts": deepcopy(record.get("work_attempts")),
+    budget = "final_rejections" if "final_rejections" in record else "work_attempts"
+    view, indexes = {"task_id": task_id, budget: deepcopy(record[budget]),
                      "candidates": [_without(row, "reviews") for row in shown]}, {}
 
     def index(field, rows):
@@ -511,6 +540,7 @@ def commander_view(record, task_id, directory):
     if len(view["open_findings"]) < len(findings) + len(advisory):
         index("findings_index", [*findings, *advisory])
     view["counts"] = {"open": len(still), "resolved": sum(row["status"] == "resolved" for row in findings),
+                      "waived": sum(row["status"] == "waived" for row in findings),
                       "advisory": len(advisory)}
     bounded = _bounded(view)
     cut = [row["latest"] for row in bounded["open_findings"]] != [row["latest"] for row in view["open_findings"]]
@@ -527,12 +557,13 @@ def worker_view(record):
     return {"size": {"base_commit": same[-1]["size"]["base_commit"], "first": _size(same[0]), "latest": _size(same[-1])}}
 
 
-def packet_rework(run, history, fold, *, role, limit, directory):
+def packet_rework(run, history, fold, *, role, limits, directory):
     """The rework a role packet carries for ``history`` (as subject names it), derived from ``fold``: the one this
     packet's history check authenticated, None for a task without a review history; with the input indexes it
     publishes and whether it cut a latest evidence. A worker gets worker_view; a commander commander_view.
-    ``limit`` is the runtime's runtime.max_attempts."""
+    The task record uses that task's effective work-attempt limit."""
     task_id, whole_run = history
     fold = review_progress.fold([]) if fold is None else fold
-    record = final_record(run, fold) if whole_run else task_record(run, task_id, fold, limit=limit)
+    record = final_record(run, fold) if whole_run else task_record(
+        run, task_id, fold, limit=limits.task_attempts(task_id))
     return (worker_view(record), {}, False) if role == "worker" else commander_view(record, task_id, directory)

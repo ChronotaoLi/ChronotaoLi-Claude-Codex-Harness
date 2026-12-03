@@ -9,7 +9,7 @@ from pathlib import Path
 from harness.budgets import work_attempts
 from harness.util import HarnessError, read_json, write_json
 from test_checkpoint_lifecycle import digest
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -101,8 +101,10 @@ class CheckpointSemanticsTests(RepoCase):
                 self.assertEqual(work_attempts(engine.run), {'greet': 0})
                 self.assertEqual(len(engine.run['decision_requests']), 1)
                 self.assertEqual(engine.run['accepted'], {})
-                with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(backend).resume(engine.run['id'])
+                assert_stop(self, caught.exception, 'operator_decision', 'answer_required',
+                            source={'task_id': 'greet', 'request_id': engine.run['decision_requests'][0]['id']})
                 self.assertEqual(len(backend.calls), 1)
                 self.assertFalse(any(d['role'] == 'verification' for d in engine.run['dispatches']))
                 self.assertEqual(work_attempts(read_json(engine.directory / 'state.json')), {'greet': 0})
@@ -113,8 +115,9 @@ class CheckpointSemanticsTests(RepoCase):
             with self.subTest(variant=variant):
                 backend = self.backend(variant, 'environment')
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, '环境受阻'):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+                assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
                 self.assert_discard(engine, variant)
                 before = read_json(engine.directory / 'state.json')
                 self.assertEqual(before['feedback']['worker']['blocker_kind'], 'environment')
@@ -166,6 +169,8 @@ class CheckpointSemanticsTests(RepoCase):
                 self.assertFalse(any(d['role'] == 'verification' for d in engine.run['dispatches']))
                 if blocker == 'operator':
                     self.assertEqual(len(engine.run['decision_requests']), 1)
-                    with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+                    with self.assertRaises(HarnessError) as caught:
                         self.engine(backend).resume(engine.run['id'])
+                    assert_stop(self, caught.exception, 'operator_decision', 'answer_required',
+                                source={'task_id': 'greet', 'request_id': engine.run['decision_requests'][0]['id']})
                     self.assertEqual(len(backend.calls), 1)

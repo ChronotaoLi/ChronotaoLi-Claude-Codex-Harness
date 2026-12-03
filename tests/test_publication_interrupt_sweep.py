@@ -37,12 +37,13 @@ from harness.recovery import acceptance_review_records
 from harness.run_context import RunContext
 from harness.run_lifecycle import RunLifecycle
 from harness.scheduler import Scheduler
+from harness.scope import supplied_plan_request_id
 from harness.verification import Verification
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import HarnessError, read_json, run_process
 from harness.worker_receipts import WorkerReceipts
 from harness.workflow import Workflow
-from test_harness import FakeClock, RepoCase, crash_after_save
+from test_harness import FakeClock, RepoCase, crash_after_save, approve_first_plan_args
 import test_decide_recovery as decide_fixtures
 import test_quota_wait as quota_fixtures
 from test_review_batches import plan
@@ -147,15 +148,16 @@ STAGE_CODES = {code_of(fn) for functions in STAGE_TARGETS.values() for fn in fun
 
 
 class StageWindow:
-    def __init__(self, roots, *, required=(), landmarks=(), boundaries=()):
+    def __init__(self, roots, *, required=(), landmarks=(), boundaries=(), extra_targets=()):
         # A root may admit descendants or leave them to a separate window.
         # Matching roots take precedence, allowing several independent windows
         # in one control execution. Use call inputs to distinguish invocations.
         self.roots = {code_of(fn): (matches, follow) for fn, matches, follow in roots}
         self.required = {code_of(fn) for fn in required} | self.roots.keys()
+        self.targets = STAGE_CODES | {code_of(fn) for fn in extra_targets}
         self.boundaries = {code_of(fn) for fn in boundaries}
         self.landmarks = tuple(source_point(fn, source) for fn, source in landmarks)
-        if self.required - STAGE_CODES:
+        if self.required - self.targets:
             raise AssertionError("window contains an unregistered stage target")
 
     def admits(self, frame, active_frames):
@@ -258,7 +260,7 @@ class Invocation:
 
     def __init__(self, engine, functions, at=None, *, selected=None, child_release=None, waiting_caller=None, window=None):
         self.engine = engine
-        self.functions = STAGE_CODES if window else {code_of(item) for item in functions}
+        self.functions = window.targets if window else {code_of(item) for item in functions}
         self.window = window
         self.witness = []
         self.at = at
@@ -1029,12 +1031,10 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
         return runtime.run
 
     def approval_delta(self, invocation, expected):
-        self.assertEqual(len(invocation.commits), 2)
-        expected["scope"].append("future/**")
+        self.assertEqual(len(invocation.commits), 1)
+        expected["plan_approvals"] = [expected["stop"]["source"]["request_id"]]
         expected["store_revision"] += 1
         self.assertEqual(invocation.commits[0], expected)
-        expected.update(plan_approved=True, store_revision=expected["store_revision"] + 1)
-        self.assertEqual(invocation.commits[1], expected)
 
     def test_dispatch(self):
         self.assertTrue({"A", "E/A"} <= self.dispatch_sweep("A"))
@@ -1118,14 +1118,17 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
         def setup():
             seed, start, _ = self.start()
 
+            failure = OSError("fixture ends after verification and before review evidence")
+
             def before_review(path, value):
                 if path.name == "snapshot.json":
-                    raise OSError("fixture ends after verification and before review evidence")
+                    raise failure
                 return write(path, value)
 
             with redirect_stderr(io.StringIO()), patch.object(task_lifecycle, "write_json", before_review):
-                with self.assertRaisesRegex(OSError, "fixture ends after verification"):
+                with self.assertRaises(OSError) as caught:
                     start()
+                self.assertIs(caught.exception, failure)
             loaded = read_json(seed.directory / "state.json")
             pending = loaded["pending_task"]
             self.assertEqual((pending["stage"], pending["verification_rounds"]), ("verifying", 1))
@@ -1490,18 +1493,61 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
 
     def test_dispatch_budget_guard_stops_without_charging(self):
         self.config.data["runtime"]["max_agent_dispatches"] = 1
+        calls = []
+        backend = ScriptedBackend()
 
-        def uncharged(row):
-            self.assertEqual(row["stop"]["reason"], "agent_dispatches")
+        def record_call(_backend, kwargs, _packet):
+            calls.append((kwargs["role"], kwargs["job"].name))
+
+        backend.before_result = record_call
+
+        def setup():
+            calls.clear()
+            backend.calls.clear()
+            engine, action, loaded = self.start(backend, via_cli=True)
+
+            def run_and_check_dispatches():
+                code = action()
+                no_reviewer_dispatch(read_json(engine.directory / "state.json"))
+                return code
+
+            return engine, run_and_check_dispatches, loaded
+
+        def no_reviewer_dispatch(row):
             self.assertEqual(row["agent_dispatches"], 1)
-            reviewer, = (entry for entry in row["dispatches"] if entry["role"] == "reviewer")
-            self.assertEqual((reviewer["invoked"], reviewer["status"]), (False, "failed"))
+            self.assertEqual(row["attempts"], {"greet": 1})
+            worker, = (entry for entry in row["dispatches"] if entry["role"] == "worker")
+            self.assertTrue(worker["invoked"])
+            self.assertEqual(calls, [("worker", worker["id"])])
+            self.assertFalse(any(entry["role"] == "reviewer" for entry in row["dispatches"]))
             self.assertFalse(row["review_receipts"])
 
-        window = StageWindow([(Dispatcher.dispatch_once, lambda local: local["role"] == "reviewer", True)],
-                             landmarks=((Dispatcher.dispatch_once, "remaining = remaining_model_calls"),))
-        self.sweep((), lambda: self.start(via_cli=True), "blocked", cli_call=True,
-                   check_baseline=uncharged, window=window)
+        def uncharged(row):
+            stop = row["stop"]
+            self.assertEqual((stop["kind"], stop["reason"]), ("budget", "agent_dispatches"))
+            self.assertEqual((stop["data"]["used"], stop["data"]["limit"]), (1, 1))
+            no_reviewer_dispatch(row)
+
+        def check_resume(row, _):
+            uncharged(row)
+            runtime = self.engine(backend)
+            with redirect_stderr(io.StringIO()), self.assertRaises(HarnessError) as caught:
+                runtime.resume(row["id"])
+            stop = stops.of(caught.exception)
+            self.assertEqual((stop["kind"], stop["reason"]), ("budget", "agent_dispatches"))
+            resumed = read_json(runtime.directory / "state.json")
+            uncharged(resumed)
+            self.assertEqual(resumed["dispatches"], row["dispatches"])
+
+        gate = AttemptAccounting.require_dispatch
+        window = StageWindow(
+            [(Dispatcher.dispatch_once, lambda local: local["role"] == "reviewer", True)],
+            required=(gate,), extra_targets=(gate,),
+            landmarks=((Dispatcher.dispatch_once, "self.require_review_candidate("),
+                       (Dispatcher.dispatch_once, "self.services.budgets.require_dispatch()"),
+                       (gate, "remaining = remaining_model_calls")))
+        self.sweep((), setup, "blocked", cli_call=True, check_baseline=uncharged,
+                   check_final=check_resume, window=window)
 
     def test_git_wait_in_loop_and_cli_preflight(self):
         target = source_point(TaskLifecycle.continue_task, 'key = f"reviewer:review:{tid}"')
@@ -1513,11 +1559,11 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
             with redirect_stderr(io.StringIO()):
                 loaded = start()
             engine = self.engine()
-            return engine, lambda: self.cli_action(engine, "resume", loaded["id"], "--approve-plan"), loaded
+            return engine, lambda: self.cli_action(engine, "resume", loaded["id"], *approve_first_plan_args(self, loaded["id"])), loaded
 
         target = source_point(RunLifecycle.verify_head_and_inputs, 'pending = self.context.run')
         self.assertEqual(self.sweep([RunLifecycle.verify_head_and_inputs], setup, "completed",
-                                    repeat=lambda runtime, ident: self.cli_resume(runtime, ident, "--approve-plan"),
+                                    repeat=lambda runtime, ident: self.cli_resume(runtime, ident, *approve_first_plan_args(self, ident)),
                                     selected={target}, git_wait=True, cli_call=True), {"D"})
 
     def test_compare_git_wait_cancels_acceptance_scope_check(self):
@@ -1716,13 +1762,13 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
             with redirect_stderr(io.StringIO()):
                 loaded = seed.start("Implement greet", plan(), scope=["hello.py"], pause_after_plan=True)
             runtime = self.engine()
-            return runtime, lambda: self.cli_action(runtime, "resume", loaded["id"], "--approve-plan", "--scope", "future/**"), loaded
+            return runtime, lambda: self.cli_action(runtime, "resume", loaded["id"], *approve_first_plan_args(self, loaded["id"])), loaded
 
         lines, first = inspect.getsourcelines(RESUME_LOCKED)
         line = max(index for index, source in enumerate(lines) if source.strip() == "interrupts.deliver()")
         target = RESUME_LOCKED.co_qualname, first + line
         self.assertEqual(self.sweep([RESUME_LOCKED], setup, "completed", selected={target},
-                                    repeat=lambda runtime, ident: self.cli_resume(runtime, ident, "--approve-plan", "--scope", "future/**"),
+                                    repeat=lambda runtime, ident: self.cli_resume(runtime, ident, *approve_first_plan_args(self, ident)),
                                     cli_call=True, preflight_delta=self.approval_delta), {"D"})
 
     def test_sealed_worker_replay(self):
@@ -1761,11 +1807,19 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *args])
         self.sweep([Verification.verify_fresh_checkout], self.start, "completed")
 
     def test_scheduler_awaiting_approval(self):
+        def awaiting_approval(row, _loaded=None):
+            request_id = supplied_plan_request_id(row, row["original_tasks"])
+            stop = row["stop"]
+            self.assertEqual((stop["kind"], stop["reason"], stop["source"]),
+                             ("plan_approval", "supplied_plan", {"request_id": request_id}))
+
         window = StageWindow([(Scheduler.execute, None, False),
                               (Scheduler._execute_until_terminal, None, False)],
-                             landmarks=((Scheduler._execute_until_terminal, 'self.context.run["status"] = "awaiting_approval"'),))
+                             landmarks=((Scheduler._execute_until_terminal,
+                                         'self.context.run.update(status="awaiting_approval", stop=value)'),))
         self.sweep((), lambda: self.start(pause=True, via_cli=True),
-                   "awaiting_approval", cli_call=True, window=window)
+                   "awaiting_approval", cli_call=True, window=window,
+                   check_baseline=awaiting_approval, check_final=awaiting_approval)
 
     def test_scheduler_paused(self):
         window = StageWindow([(Scheduler.execute, None, False),

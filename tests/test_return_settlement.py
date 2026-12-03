@@ -14,6 +14,7 @@ from harness import git, state_files, stops
 from harness.adapters import CLIBackend, DemoBackend
 from harness.contracts import review_approved
 from harness.planning import DECIDE_KEY
+from harness.scope import proposal_request_id
 from harness.util import HarnessError, ProcessTimeout, json_bytes, read_json, write_json
 from test_harness import ROOT, RepoCase
 from test_readonly_settlement import TerminalCLI, stop_pair, tree_bytes
@@ -159,9 +160,40 @@ class ReturnSettlementTests(RepoCase):
                     self.assertEqual(saved["decision_requests"][0]["source"]["dispatch_id"], job.name)
                     self.assertEqual(saved["commander_receipts"], {})
                 elif output == "revise":
-                    self.assertEqual(len(saved["plan_history"]), 1)
-                    plan = read_json(Path(saved["plan_history"][0]["artifact"]))
-                    self.assertEqual(plan["source"]["dispatch_id"], job.name)
+                    plans = []
+                    for provider_backend, original_job in ((baseline, baseline_job), (backend, job)):
+                        directory = original_job.parents[1]
+                        pending = read_json(directory / "state.json")
+                        returned = original_job / "returned-result.json"
+                        returned_bytes = returned.read_bytes()
+                        source = {"dispatch_id": original_job.name, "artifact": str(returned),
+                                  "artifact_digest": hashlib.sha256(returned_bytes).hexdigest()}
+                        receipt = pending["commander_receipts"][DECIDE_KEY]
+                        self.assertEqual({key: receipt[key] for key in source}, source)
+                        request_id = pending["stop"]["source"]["request_id"]
+                        self.assertEqual(request_id, proposal_request_id(pending, receipt))
+                        approval = pending["stop"]
+                        self.assertEqual((pending["status"], approval["kind"], approval["reason"]),
+                                         ("awaiting_approval", "plan_approval", "initial_plan"))
+                        self.assertEqual(approval["source"], {"request_id": request_id, **source})
+                        for field in ("original_tasks", "tasks", "plan_history", "plan_approvals"):
+                            self.assertEqual(pending[field], [])
+                        self.assertFalse((directory / "plans" / "revision-0.json").exists())
+                        self.assertEqual(provider_backend.calls(), [original_job])
+                        self.assertEqual([entry["id"] for entry in pending["dispatches"]], [original_job.name])
+
+                        approved = self.engine(provider_backend).resume(
+                            pending["id"], approve_plan=request_id, no_dispatch=True)
+                        self.assertEqual(provider_backend.calls(), [original_job])
+                        self.assertEqual(approved["dispatches"], pending["dispatches"])
+                        self.assertEqual(returned.read_bytes(), returned_bytes)
+                        self.assertEqual((approved["status"], approved["plan_approvals"],
+                                          approved["commander_receipts"]), ("paused", [request_id], {}))
+                        self.assertEqual(len(approved["plan_history"]), 1)
+                        plan = read_json(Path(approved["plan_history"][0]["artifact"]))
+                        self.assertEqual(plan.pop("source"), source)
+                        plans.append(plan)
+                    self.assertEqual(plans[0], plans[1])
                 elif output == "reject":
                     review = saved["review_history"]["greet"][0]
                     self.assertEqual((review["dispatch_id"], review_approved(review["review"])), (job.name, False))

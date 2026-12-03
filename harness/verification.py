@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from . import checkout_identity, git, interrupts, stops
+from .commands import command_environment
 from .context import compact_checks
 from .recovery import run_files, snapshot_digest
 from .services import RuntimeService
@@ -79,7 +80,8 @@ class Verification(RuntimeService):
 
                 try:
                     code = run_process(command["argv"], cwd, log, relative_cwd=command["cwd"], root_fd=root_fd,
-                        timeout=self.context.config.data["runtime"]["verify_timeout_seconds"],
+                        env=command_environment(self.context.run["base_commit"]),
+                        timeout=self.context.limits().value("verify_timeout_seconds"),
                         on_start=on_start, on_outcome=on_outcome, record_owner=entry["id"],
                         checkpoint=interrupts.deliver if interrupts.active() else None)
                 except BaseException as caught:

@@ -4,8 +4,10 @@ Each run_command is a new execution, including repeated explicit requests. Recei
 are evidence, never a retry cache. This is capability routing, not OS isolation.
 delete_path unlinks one name that, at its final check, is a tracked regular file
 inside the current task scope. It shares the admission checks, lock, journal and
-receipts, but starts no process. It does not isolate the worktree from other
-processes running concurrently; see _remove_tracked_file.
+receipts, but starts no command process. delete_lines shares those checks and
+atomically replaces the named file with a digest-verified line range removed.
+Both operations check the path before changing it and observe concurrent
+changes on a best-effort basis.
 """
 import argparse
 import hashlib
@@ -19,11 +21,14 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import git, stops
-from .commands import command_id, valid_command, validate_command
+from .commands import command_environment, command_id, valid_command, validate_command
+from .file_tools import MAX_TEXT_BYTES
+from .limits import call_limits_problem
 from .state_files import SIGNALS, HeldFiles, LockUnavailable, StateFiles, holding
 from .util import (DIRECTORY_FLAGS, PGID_MAX, EvidenceError, HarnessError, ProcessStartError, ProcessTimeout,
                    fold_name, group_alive, json_bytes, observed_alive, one_line, read_process_exit, run_process,
@@ -31,8 +36,12 @@ from .util import (DIRECTORY_FLAGS, PGID_MAX, EvidenceError, HarnessError, Proce
 from .versions import missing_ledger, parse_current_ledger
 
 
-# Journal identity of delete_path records. Configured commands use 64-hex IDs.
+# Journal identities of deletion records and their intent filenames.
+# Configured commands use 64-hex IDs.
 DELETE_COMMAND_ID = "delete_path"
+DELETE_LINES_COMMAND_ID = "delete_lines"
+DELETE_OPERATIONS = {DELETE_COMMAND_ID: "delete-intent.json", DELETE_LINES_COMMAND_ID: "delete-lines-intent.json"}
+DELETE_LINES_RESULT = "delete-lines-result.tmp"
 MAX_DELETE_PATH_CHARS = 4096
 # Call folders are prepared here, beside commands/, and renamed into it once
 # their journal is complete. Nothing enumerates this directory.
@@ -102,12 +111,14 @@ def _valid_delete_scope(scope):
     return True
 
 
-def _ledger_delete_scope(state, dispatch_id):
-    """The live worker dispatch's task scope, read from the run ledger."""
-    entries = [d for d in state.get("dispatches", []) if isinstance(d, dict) and d.get("id") == dispatch_id]
-    if len(entries) != 1 or entries[0].get("role") != "worker":
-        return None
-    tasks = [t for t in state.get("tasks", []) if isinstance(t, dict) and t.get("id") == entries[0].get("task_id")]
+def _ledger_worker_dispatch(state, dispatch_id):
+    matches = [d for d in state.get("dispatches", []) if isinstance(d, dict) and d.get("id") == dispatch_id]
+    if len(matches) == 1 and matches[0].get("role") == "worker" and matches[0].get("invoked") is True:
+        return matches[0]
+
+
+def _worker_delete_scope(state, entry):
+    tasks = [t for t in state.get("tasks", []) if isinstance(t, dict) and t.get("id") == entry.get("task_id")]
     return {"task_id": tasks[0]["id"], "allowed_paths": tasks[0].get("allowed_paths")} if len(tasks) == 1 else None
 
 
@@ -115,7 +126,8 @@ def create_manifest(config, worktree, job, run_path=None, *, parent_deadline=Non
     """Write the per-dispatch closed command manifest.
 
     A run-bound manifest takes delete_path's task scope from the ledger's live
-    worker dispatch. Without a ledger (probes and tests) only an explicit
+    worker dispatch, along with the time limits. Without a ledger (probes and
+    tests) the configuration supplies the time limits and only an explicit
     ``delete_scope`` of {task_id, allowed_paths} enables the tool.
     """
     data = config.data if hasattr(config, "data") else config
@@ -123,6 +135,27 @@ def create_manifest(config, worktree, job, run_path=None, *, parent_deadline=Non
     # The ledger's version is checked before anything is created or written.
     run_path = Path(run_path).absolute() if run_path is not None else None
     state = _read_ledger(run_path) if run_path is not None else {}
+    run_base = state.get("base_commit")
+    if run_path is not None:
+        if not isinstance(run_base, str):
+            raise EvidenceError("Invalid command source run base",
+                                stop=stops.make("evidence", "runtime_integrity",
+                                                source={"artifact": str(run_path), "dispatch_id": job.name}))
+        if delete_scope is not None:
+            raise HarnessError("A run-bound worker takes its delete scope from the run ledger")
+        entry = _ledger_worker_dispatch(state, job.name)
+        if entry is None or (problem := call_limits_problem(entry.get("call_limits"), "claude")) is not None:
+            detail = "missing invoked worker dispatch" if entry is None else problem
+            raise EvidenceError(f"Invalid command source call limits: {detail}",
+                                stop=stops.make("evidence", "runtime_integrity",
+                                                source={"artifact": str(run_path), "dispatch_id": job.name}))
+        call_limits = entry["call_limits"]
+        delete_scope = _worker_delete_scope(state, entry)
+        timeout = call_limits["verify_timeout_seconds"]
+        agent_timeout = call_limits["agent_timeout_seconds"]
+    else:
+        timeout = data["runtime"]["verify_timeout_seconds"]
+        agent_timeout = data["runtime"].get("agent_timeout_seconds")
     parent = StateFiles.nofollow_directory(job.parent)
     _check_directory(parent, job.name)
     job.mkdir(parents=True, exist_ok=True)
@@ -134,15 +167,10 @@ def create_manifest(config, worktree, job, run_path=None, *, parent_deadline=Non
         if not valid_command(command):
             raise HarnessError("Invalid exact command: expected {cwd, argv}")
         commands.setdefault(command_id(command), {"command_id": command_id(command), "command": command})
-    timeout = data["runtime"]["verify_timeout_seconds"]
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout:
         raise HarnessError("Command timeout must be finite and positive")
     if parent_deadline is None:
-        parent_deadline = time.monotonic() + data["runtime"].get("agent_timeout_seconds", timeout + 5)
-    if run_path is not None:
-        if delete_scope is not None:
-            raise HarnessError("A run-bound worker takes its delete scope from the run ledger")
-        delete_scope = _ledger_delete_scope(state, job.name)
+        parent_deadline = time.monotonic() + (timeout + 5 if agent_timeout is None else agent_timeout)
     if delete_scope is not None:
         if not isinstance(delete_scope, dict):
             raise HarnessError("Invalid delete_path task scope")
@@ -151,10 +179,10 @@ def create_manifest(config, worktree, job, run_path=None, *, parent_deadline=Non
             raise HarnessError("Invalid delete_path task scope")
     # Bind the worktree root by inode so a later path swap cannot redirect either tool.
     root = os.stat(worktree, follow_symlinks=False)
-    manifest = {"version": 3, "role": "worker", "dispatch_id": job.name, "worktree": str(worktree),
+    manifest = {"version": 4, "role": "worker", "dispatch_id": job.name, "worktree": str(worktree),
                 "root_identity": [root.st_dev, root.st_ino],
                 "job": str(job), "run_path": str(run_path) if run_path is not None else None,
-                "binding": state.get("worktree_binding"), "expected_head": state.get("expected_head"),
+                "run_base": run_base, "binding": state.get("worktree_binding"), "expected_head": state.get("expected_head"),
                 "timeout": timeout, "parent_deadline": parent_deadline, "cleanup_margin": 2.0,
                 "commands": list(commands.values()), "delete_scope": delete_scope}
     path = job / "commands.json"
@@ -383,8 +411,9 @@ class Broker:
         if hashlib.sha256(raw).hexdigest() != self.digest:
             raise HarnessError("Command manifest digest mismatch")
         m = json.loads(raw)
-        fields = {"version", "role", "dispatch_id", "worktree", "root_identity", "job", "run_path", "binding", "expected_head", "timeout", "parent_deadline", "cleanup_margin", "commands", "delete_scope"}
-        if (not isinstance(m, dict) or set(m) != fields or m["version"] != 3 or m["role"] != "worker"
+        fields = {"version", "role", "dispatch_id", "worktree", "root_identity", "job", "run_path", "run_base", "binding", "expected_head", "timeout", "parent_deadline", "cleanup_margin", "commands", "delete_scope"}
+        if (not isinstance(m, dict) or set(m) != fields or m["version"] != 4 or m["role"] != "worker"
+                or (m["run_base"] is not None if m["run_path"] is None else not isinstance(m["run_base"], str))
                 or not isinstance(m["root_identity"], list) or len(m["root_identity"]) != 2
                 or not all(type(value) is int and value >= 0 for value in m["root_identity"])
                 or m["delete_scope"] is not None and not _valid_delete_scope(m["delete_scope"])
@@ -423,7 +452,7 @@ class Broker:
                 or entries[0].get("command_directory") != str(Path(m["job"]) / "commands")
                 or entries[0].get("status") != "running" or entries[0].get("invoked") is not True
                 or state.get("worktree") != m["worktree"] or state.get("worktree_binding") != m["binding"]
-                or state.get("expected_head") != m["expected_head"]):
+                or state.get("expected_head") != m["expected_head"] or state.get("base_commit") != m["run_base"]):
             raise HarnessError("Command source dispatch is no longer live")
         git.check_worktree_binding(Path(m["worktree"]), m["binding"])
         if git.head(Path(m["worktree"]), binding=m["binding"]) != m["expected_head"]:
@@ -434,7 +463,7 @@ class Broker:
 
     def tools(self):
         # delete_path exists only for a worker dispatch with a current task scope.
-        return TOOLS + ([DELETE_TOOL] if self._load()["delete_scope"] is not None else [])
+        return TOOLS + ([DELETE_TOOL, DELETE_LINES_TOOL] if self._load()["delete_scope"] is not None else [])
 
     def _prior_evidence(self, m):
         """Every earlier command or deletion must have exited with complete evidence."""
@@ -455,11 +484,12 @@ class Broker:
                         or receipt.get("journal_sha256") != prior["journal_digest"]
                         or receipt.get("exit_confirmed") != prior["exit_confirmed"]):
                     raise ValueError("receipt identity or completeness")
-                if prior["command_id"] == DELETE_COMMAND_ID:
-                    if receipt.get("operation") != "delete_path":
+                operation = prior["command_id"]
+                if operation in DELETE_OPERATIONS:
+                    if receipt.get("operation") != operation:
                         raise ValueError("deletion receipt kind")
                     if receipt["intent_path"] is not None:
-                        name = "delete-intent.json"
+                        name = DELETE_OPERATIONS[operation]
                         if receipt["intent_path"] != str(folder / name) or _evidence_digest(files, (name,)) != receipt["intent_sha256"]:
                             raise ValueError("deletion intent digest")
                     continue
@@ -561,6 +591,7 @@ class Broker:
         try:
             result["exit_code"] = run_process(command["command"]["argv"], Path(m["worktree"]), folder / "output",
                                                relative_cwd=command["command"]["cwd"], root_fd=root,
+                                               env=command_environment(m["run_base"]),
                                                timeout=timeout, on_start=started, on_outcome=outcome,
                                                execution_deadline=m["parent_deadline"] - m["cleanup_margin"],
                                                cleanup_deadline=m["parent_deadline"], checkpoint=signals.deliver)
@@ -584,7 +615,7 @@ class Broker:
 
     def _publish_receipt(self, folder, entry, result):
         journal = folder / "process.json"
-        deletion = entry["command_id"] == DELETE_COMMAND_ID
+        deletion = entry["command_id"] in DELETE_OPERATIONS
         prepared = None
         try:
             files = self.files.under("commands", folder.name)
@@ -624,21 +655,23 @@ class Broker:
             result.update(evidence_complete=False, exit_confirmed=entry["exit_confirmed"],
                           persistence_error=f"{operation} evidence persistence failed: {error}")
 
-    def _delete_scope(self, m):
+    def _delete_scope(self, m, operation=DELETE_COMMAND_ID):
         scope = m["delete_scope"]
         if scope is None:
-            raise HarnessError("delete_path is unavailable: this dispatch has no current task scope")
+            raise HarnessError(f"{operation} is unavailable: this dispatch has no current task scope")
         if m["run_path"] is not None:
             # _load already proved the dispatch live; its task scope must still match.
             state = _read_ledger(m["run_path"])
-            if _ledger_delete_scope(state, m["dispatch_id"]) != {k: scope[k] for k in ("task_id", "allowed_paths")}:
-                raise HarnessError("delete_path task scope no longer matches the run ledger")
+            entry = _ledger_worker_dispatch(state, m["dispatch_id"])
+            if entry is None or _worker_delete_scope(state, entry) != {k: scope[k] for k in ("task_id", "allowed_paths")}:
+                raise HarnessError(f"{operation} task scope no longer matches the run ledger")
         return scope
 
     def _delete_eligibility(self, m, scope, path):
+        """Check the path and scope, then return HEAD and the regular file mode if present."""
         _delete_syntax(path)
         if not any(git.path_matches(path, pattern) for pattern in scope["allowed_paths"]):
-            raise _DeleteRefused(f"{path[:160]!r} is outside the task scope {scope['allowed_paths']}")
+            raise _DeleteRefused("outside_scope", f"{path[:160]!r} is outside the task scope {scope['allowed_paths']}")
         worktree = Path(m["worktree"])
         # A run-bound broker already proved HEAD equals the ledger's expected head.
         head = m["expected_head"] if m["run_path"] is not None else git.head(worktree)
@@ -649,10 +682,11 @@ class Broker:
             if name == target:
                 mode, kind, _ = metadata.split()
                 if kind != b"blob" or mode not in (b"100644", b"100755"):
-                    raise _DeleteRefused(f"{path[:160]!r} is not a regular file in HEAD (mode {mode.decode()}); "
+                    raise _DeleteRefused("not_regular_file",
+                                         f"{path[:160]!r} is not a regular file in HEAD (mode {mode.decode()}); "
                                          "links and submodules are refused")
                 return head, mode.decode()
-        raise _DeleteRefused(f"{path[:160]!r} is not a file tracked in HEAD; untracked files and directories are refused")
+        return head, None
 
     def delete_path(self, arguments):
         """Delete one in-scope tracked regular file and record it like a command.
@@ -689,6 +723,7 @@ class Broker:
                   "concurrent_change": None, "intent_path": None, "intent_sha256": None,
                   "started_at": datetime.now(timezone.utc).isoformat()}
         facts = {"deleted": False}
+        intent_name = DELETE_OPERATIONS[DELETE_COMMAND_ID]
         def intent(found):
             # Written before the final check: the verified file that is
             # about to be removed. A refusal at that check keeps the
@@ -697,11 +732,15 @@ class Broker:
             value = {"call_id": entry["id"], "path": path, "head": result["head"],
                      "head_mode": result["head_mode"], "sha256": found["sha256"],
                      "bytes": found["bytes"], "time": datetime.now(timezone.utc).isoformat()}
-            write_json(folder / "delete-intent.json", value)
-            result.update(intent_path=str(folder / "delete-intent.json"),
-                          intent_sha256=_evidence_digest(files, ("delete-intent.json",)))
+            write_json(folder / intent_name, value)
+            result.update(intent_path=str(folder / intent_name),
+                          intent_sha256=_evidence_digest(files, (intent_name,)))
         try:
-            result["head"], result["head_mode"] = self._delete_eligibility(m, scope, path)
+            head, mode = self._delete_eligibility(m, scope, path)
+            if mode is None:
+                raise _DeleteRefused("not_candidate_file", f"{path[:160]!r} is not a file tracked in HEAD; "
+                                     "untracked files and directories are refused")
+            result.update(head=head, head_mode=mode)
             _remove_tracked_file(Path(m["worktree"]), m["root_identity"], path, facts, intent)
             result["concurrent_change"] = facts.get("concurrent_change")
             result["outcome"] = "concurrent_change" if result["concurrent_change"] else "deleted"
@@ -723,24 +762,98 @@ class Broker:
             raise fatal_error
         return result
 
+    def delete_lines(self, arguments):
+        with CallSignals() as signals:
+            if not isinstance(arguments, dict) or set(arguments) != {"path", "start_line", "end_line", "sha256"}:
+                raise HarnessError("delete_lines accepts only path, start_line, end_line and sha256")
+            path, start, end, digest = (arguments[key] for key in ("path", "start_line", "end_line", "sha256"))
+            if (not isinstance(path, str) or len(path) > MAX_DELETE_PATH_CHARS
+                    or type(start) is not int or type(end) is not int or not 1 <= start <= end
+                    or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+                raise HarnessError("delete_lines requires a literal path of at most 4096 characters, "
+                                   "1 <= start_line <= end_line as integers, and a lowercase SHA256")
+            return _with_admission(self.manifest["job"],
+                                   lambda: self._delete_lines(path, start, end, digest, signals))
+
+    def _delete_lines(self, path, start, end, digest, signals):
+        operation = DELETE_LINES_COMMAND_ID
+        m = self._load()
+        scope = self._delete_scope(m, operation)
+        self._prior_evidence(m)
+        signals.deliver()
+        folder, entry = self._publish_journal(m, operation, process_state="exited", exit_confirmed=True)
+        started_clock = time.monotonic()
+        result = {
+            "call_id": entry["id"], "command_id": operation, "operation": operation,
+            "path": path, "start_line": start, "end_line": end, "expected_sha256": digest,
+            "task_id": scope["task_id"], "head": None, "head_mode": None,
+            "outcome": None, "refusal": None, "deleted": False,
+            "sha256": None, "bytes": None, "line_count": None,
+            "removed_sha256": None, "removed_bytes": None, "removed_first_line": None, "removed_last_line": None,
+            "result_sha256": None, "result_bytes": None, "file_mode": None,
+            "error": None, "concurrent_change": None, "intent_path": None, "intent_sha256": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        intent_name = DELETE_OPERATIONS[operation]
+
+        def intent():
+            value = {key: result[key] for key in (
+                "call_id", "path", "head", "head_mode", "start_line", "end_line", "sha256", "bytes",
+                "removed_sha256", "removed_bytes", "result_sha256", "result_bytes", "file_mode",
+            )}
+            value["time"] = datetime.now(timezone.utc).isoformat()
+            write_json(folder / intent_name, value)
+            files = self.files.under("commands", folder.name)
+            result.update(intent_path=str(folder / intent_name),
+                          intent_sha256=_evidence_digest(files, (intent_name,)))
+
+        try:
+            head, mode = self._delete_eligibility(m, scope, path)
+            result.update(head=head, head_mode=mode)
+            root = Path(m["worktree"])
+            if mode is None:
+                names = git.git_bytes(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                                      "--", path, effect=git.READ, binding=m["binding"], literal_pathspecs=True)
+                if os.fsencode(path) not in names.split(b"\0"):
+                    raise _DeleteRefused("not_candidate_file", f"{path[:160]!r} is not a candidate file")
+            _replace_lines(root, m["root_identity"], folder, result, intent)
+            change = result["concurrent_change"]
+            result.update(outcome="concurrent_change" if change else "deleted", error=change)
+        except _DeleteRefused as error:
+            result.update(outcome="refused", refusal=error.reason, error=str(error))
+        except BaseException as error:
+            result.update(outcome="failed", error=str(error) or type(error).__name__)
+            if not isinstance(error, (Exception, KeyboardInterrupt, SystemExit)):
+                raise
+        finally:
+            result.update(finished_at=datetime.now(timezone.utc).isoformat(),
+                          duration_seconds=max(0.0, time.monotonic() - started_clock),
+                          exit_confirmed=True, evidence_complete=True, manifest_sha256=self.digest)
+            self._publish_receipt(folder, entry, result)
+        return result
+
 
 class _DeleteRefused(Exception):
-    """An admitted delete_path call refused before anything was unlinked."""
+    """An admitted deletion refused before modifying the worktree."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _delete_syntax(path):
     shown = repr(path[:160])
     if not path:
-        raise _DeleteRefused("empty path")
+        raise _DeleteRefused("path", "empty path")
     if "\0" in path:
-        raise _DeleteRefused(f"path contains NUL: {shown}")
+        raise _DeleteRefused("path", f"path contains NUL: {shown}")
     if path.startswith("/"):
-        raise _DeleteRefused(f"absolute path {shown}; use a literal repository-relative path")
+        raise _DeleteRefused("path", f"absolute path {shown}; use a literal repository-relative path")
     segments = path.split("/")
     if any(segment in ("", ".", "..") for segment in segments):
-        raise _DeleteRefused(f"empty, '.' or '..' segment in {shown}")
+        raise _DeleteRefused("path", f"empty, '.' or '..' segment in {shown}")
     if git.protected_name(segments[0]) or ".git" in map(fold_name, segments):
-        raise _DeleteRefused(f"protected path {shown}: .git, .harness, .codex and .claude are refused in any letter case")
+        raise _DeleteRefused("path", f"protected path {shown}: .git, .harness, .codex and .claude are refused in any letter case")
 
 
 # Filesystem primitives, kept separate so tests can interpose concurrent changes.
@@ -773,7 +886,11 @@ def _identity(value):
     return [value.st_dev, value.st_ino]
 
 
-def _chain_change(root, root_identity, held, segments, final=None):
+def _file_version(value):
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
+def _chain_change(root, root_identity, held, segments, final=None, *, check_version=False):
     """Describe how the held descriptors no longer name root/segments, if they do not."""
     try:
         current = os.stat(root, follow_symlinks=False)
@@ -795,7 +912,44 @@ def _chain_change(root, root_identity, held, segments, final=None):
             return f"{segments[-1]!r} was replaced or removed ({error.strerror})"
         if not stat.S_ISREG(current.st_mode) or _identity(current) != _identity(final):
             return f"{segments[-1]!r} was replaced"
+        if check_version and _file_version(current) != _file_version(final):
+            return f"{segments[-1]!r} changed after it was read"
     return None
+
+
+def _open_delete_parents(root, root_identity, segments, flags, held):
+    """Append descriptors to the caller's cleanup list as they are opened."""
+    try:
+        held.append(_openat(str(root), flags | os.O_DIRECTORY | os.O_NOFOLLOW))
+    except OSError as error:
+        raise _DeleteRefused("changed",
+                             f"worktree root cannot be opened without following links: {error.strerror}") from error
+    if _identity(os.fstat(held[0])) != root_identity:
+        raise _DeleteRefused("changed", "worktree root is not the directory bound when this dispatch started")
+    for segment in segments[:-1]:
+        try:
+            held.append(_openat(segment, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held[-1]))
+        except OSError as error:
+            raise _DeleteRefused("changed",
+                                 f"parent {segment!r} is missing, not a directory, or a link: {error.strerror}") from error
+
+
+def _inspect_delete_file(path, name, parent):
+    try:
+        before = _lstatat(name, parent)
+    except OSError as error:
+        raise _DeleteRefused("not_regular_file", f"cannot inspect {path[:160]!r}: {error.strerror}") from error
+    if not stat.S_ISREG(before.st_mode):
+        raise _DeleteRefused("not_regular_file", f"{path[:160]!r} is not a regular file in the worktree; "
+                             "directories, links and special files are refused")
+    return before
+
+
+def _open_delete_file(path, name, parent, flags):
+    try:
+        return _openat(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError as error:
+        raise _DeleteRefused("not_regular_file", f"cannot open {path[:160]!r} without following links: {error.strerror}") from error
 
 
 def _remove_tracked_file(root, root_identity, path, facts, before_unlink):
@@ -826,47 +980,27 @@ def _remove_tracked_file(root, root_identity, path, facts, before_unlink):
     """
     segments = path.split("/")
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    full = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     held, file_fd, opened = [], None, None
     try:
-        try:
-            held.append(_openat(str(root), flags | os.O_DIRECTORY | os.O_NOFOLLOW))
-        except OSError as error:
-            raise _DeleteRefused(f"worktree root cannot be opened without following links: {error.strerror}") from error
-        if _identity(os.fstat(held[0])) != root_identity:
-            raise _DeleteRefused("worktree root is not the directory bound when this dispatch started")
-        for segment in segments[:-1]:
-            try:
-                held.append(_openat(segment, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held[-1]))
-            except OSError as error:
-                raise _DeleteRefused(f"parent {segment!r} is missing, not a directory, or a link: {error.strerror}") from error
+        _open_delete_parents(root, root_identity, segments, flags, held)
         name = segments[-1]
-        try:
-            before = _lstatat(name, held[-1])
-        except OSError as error:
-            raise _DeleteRefused(f"cannot inspect {path[:160]!r}: {error.strerror}") from error
-        if not stat.S_ISREG(before.st_mode):
-            raise _DeleteRefused(f"{path[:160]!r} is not a regular file in the worktree; "
-                                 "directories, links and special files are refused")
-        try:
-            file_fd = _openat(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held[-1])
-        except OSError as error:
-            raise _DeleteRefused(f"cannot open {path[:160]!r} without following links: {error.strerror}") from error
+        before = _inspect_delete_file(path, name, held[-1])
+        file_fd = _open_delete_file(path, name, held[-1], flags)
         opened = os.fstat(file_fd)
-        if not stat.S_ISREG(opened.st_mode) or full(opened) != full(before):
-            raise _DeleteRefused(f"{path[:160]!r} changed before it was read")
+        if not stat.S_ISREG(opened.st_mode) or _file_version(opened) != _file_version(before):
+            raise _DeleteRefused("changed", f"{path[:160]!r} changed before it was read")
         digest, size = hashlib.sha256(), 0
         while chunk := os.read(file_fd, 1024 * 1024):
             size += len(chunk)
             digest.update(chunk)
-        if size != opened.st_size or full(os.fstat(file_fd)) != full(opened):
-            raise _DeleteRefused(f"{path[:160]!r} changed while it was read")
+        if size != opened.st_size or _file_version(os.fstat(file_fd)) != _file_version(opened):
+            raise _DeleteRefused("changed", f"{path[:160]!r} changed while it was read")
         # Record the intent before the final check, so that unlinkat directly
         # follows the check's last system call.
         before_unlink({"sha256": digest.hexdigest(), "bytes": size})
         change = _chain_change(root, root_identity, held, segments, opened)
         if change:
-            raise _DeleteRefused(change + "; nothing was deleted")
+            raise _DeleteRefused("changed", change + "; nothing was deleted")
         _unlinkat(name, held[-1])
         # The verified inode lost a link only if its own name was the one removed.
         facts["deleted"] = os.fstat(file_fd).st_nlink < opened.st_nlink
@@ -889,6 +1023,122 @@ def _remove_tracked_file(root, root_identity, path, facts, before_unlink):
             os.close(descriptor)
 
 
+def _line_result(raw, result):
+    original_digest = hashlib.sha256(raw).hexdigest()
+    if original_digest != result["expected_sha256"]:
+        raise _DeleteRefused("stale_sha256", "The file SHA256 differs from the supplied digest")
+    result.update(sha256=original_digest, bytes=len(raw))
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise _DeleteRefused("not_text", "The file is not UTF-8") from error
+    if b"\0" in raw or re.search(br"\r(?!\n)", raw):
+        raise _DeleteRefused("not_text", "The file contains NUL or a CR outside CRLF")
+
+    bom_end = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
+    line_count = raw.count(b"\n") + (len(raw) > bom_end and not raw.endswith(b"\n"))
+    result["line_count"] = line_count
+    start_line, end_line = result["start_line"], result["end_line"]
+    if end_line > line_count:
+        raise _DeleteRefused("out_of_range", f"The requested range exceeds the file's {line_count} lines")
+    cut_start = bom_end
+    for _ in range(start_line - 1):
+        cut_start = raw.index(b"\n", cut_start) + 1
+    cut_end = cut_start
+    for _ in range(end_line - start_line + 1):
+        newline = raw.find(b"\n", cut_end)
+        cut_end = len(raw) if newline == -1 else newline + 1
+    removed = raw[cut_start:cut_end]
+    excerpts = removed.removesuffix(b"\n")
+    first = excerpts.partition(b"\n")[0].removesuffix(b"\r").decode("utf-8")[:200]
+    last = excerpts.rpartition(b"\n")[2].removesuffix(b"\r").decode("utf-8")[:200]
+    replacement = raw[:cut_start] + raw[cut_end:]
+    result.update(removed_sha256=hashlib.sha256(removed).hexdigest(), removed_bytes=len(removed),
+                  removed_first_line=first, removed_last_line=last,
+                  result_sha256=hashlib.sha256(replacement).hexdigest(), result_bytes=len(replacement))
+    return replacement
+
+
+def _renameat(source, target, source_fd, target_fd):
+    os.rename(source, target, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+
+
+def _replace_lines(root, root_identity, folder, result, intent):
+    """Build the replacement privately, then rename it after rechecking the target."""
+    path = result["path"]
+    segments = path.split("/")
+    name = segments[-1]
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    held = []
+    file_fd = folder_fd = temp_fd = None
+    try:
+        _open_delete_parents(root, root_identity, segments, flags, held)
+        parent_fd = held[-1]
+        before = _inspect_delete_file(path, name, parent_fd)
+        file_fd = _open_delete_file(path, name, parent_fd, flags)
+        opened = os.fstat(file_fd)
+        if not stat.S_ISREG(opened.st_mode) or _file_version(opened) != _file_version(before):
+            raise _DeleteRefused("changed", f"{path[:160]!r} changed before it was read")
+        if opened.st_size > MAX_TEXT_BYTES:
+            raise _DeleteRefused("too_large", f"The file exceeds {MAX_TEXT_BYTES} bytes")
+        with os.fdopen(file_fd, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_TEXT_BYTES + 1)
+        if len(raw) != opened.st_size or _file_version(os.fstat(file_fd)) != _file_version(opened):
+            raise _DeleteRefused("changed", f"{path[:160]!r} changed while it was read")
+        replacement = _line_result(raw, result)
+        mode = stat.S_IMODE(opened.st_mode)
+        result["file_mode"] = f"{mode:04o}"
+
+        folder_fd = _openat(str(folder), DIRECTORY_FLAGS)
+        temp_fd = os.open(DELETE_LINES_RESULT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600, dir_fd=folder_fd)
+        with os.fdopen(temp_fd, "wb", closefd=False) as stream:
+            stream.write(replacement)
+            stream.flush()
+        os.fchmod(temp_fd, mode)
+        os.fsync(temp_fd)
+        replacement_identity = _identity(os.fstat(temp_fd))
+        intent()
+        os.fsync(folder_fd)
+
+        change = _chain_change(root, root_identity, held, segments, opened, check_version=True)
+        if change:
+            raise _DeleteRefused("changed", change)
+        try:
+            _renameat(DELETE_LINES_RESULT, name, folder_fd, parent_fd)
+            result["deleted"] = True
+        except BaseException:
+            # A fault may be reported after rename committed. Check before cleanup.
+            try:
+                _lstatat(DELETE_LINES_RESULT, folder_fd)
+            except FileNotFoundError:
+                result["deleted"] = True
+            except OSError:
+                pass
+            raise
+        os.fsync(parent_fd)
+        change = _chain_change(root, root_identity, held, segments)
+        if os.fstat(file_fd).st_nlink >= opened.st_nlink:
+            change = f"{name!r} was replaced before the rename"
+        elif change is None:
+            try:
+                current = _lstatat(name, parent_fd)
+            except FileNotFoundError:
+                change = f"{name!r} was removed after the rename"
+            else:
+                if _identity(current) != replacement_identity:
+                    change = f"{name!r} was replaced after the rename"
+        result["concurrent_change"] = change
+    finally:
+        if temp_fd is not None and not result["deleted"]:
+            with suppress(OSError):
+                _unlinkat(DELETE_LINES_RESULT, folder_fd)
+        descriptors = [temp_fd, folder_fd, file_fd, *reversed(held)]
+        for descriptor in descriptors:
+            if descriptor is not None:
+                os.close(descriptor)
+
+
 DELETE_TOOL = {
     "name": "delete_path",
     "description": (
@@ -909,6 +1159,40 @@ DELETE_TOOL = {
                     "additionalProperties": False}}
 
 
+DELETE_LINES_TOOL = {
+    "name": DELETE_LINES_COMMAND_ID,
+    "description": (
+        "Delete whole lines start_line..end_line (1-based, inclusive) from one text file of the current task, "
+        "keeping every other byte. path is a literal repository-relative path matching the task's allowed_paths, "
+        "using the literal path syntax and protected-name rules of delete_path. The file must be a regular file "
+        "tracked in HEAD or a candidate addition that Git does not ignore. Supply the lowercase SHA256 of the "
+        "bytes you numbered from harness.file_sha256 or from a previous delete_lines result_sha256 on this file. "
+        "A mismatched digest "
+        "leaves the file unchanged. Lines end at LF. CRLF stays together and the last line may lack LF. "
+        "The file must be UTF-8 of at most 8 MiB without NUL or CR outside CRLF. A leading BOM, permission bits "
+        "and the endings of kept lines stay. For several ranges in one file, remove the one nearest the end first. "
+        "The server prepares a complete replacement in this dispatch's private record directory and renames it "
+        "atomically. It checks the path without following links and verifies the file's identity, size and timestamps "
+        "before replacing it. A concurrent write or directory move after that check can affect the outcome. "
+        "Every admitted call records the range, before and after SHA256 and byte counts, the removed bytes' "
+        "SHA256 and first and last line excerpts, outcome, refusal and time. A prior receipt with "
+        "evidence_complete false blocks admission. Deletion takes effect immediately and review or acceptance "
+        "cannot undo it."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "start_line": {"type": "integer", "minimum": 1},
+            "end_line": {"type": "integer", "minimum": 1},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        },
+        "required": ["path", "start_line", "end_line", "sha256"],
+        "additionalProperties": False,
+    },
+}
+
+
 TOOLS = [{"name": "list_commands", "description": (
               "List exact authorized commands: each command_id with its cwd (relative to the worktree root, "
               "\".\" is the root) and argv."),
@@ -918,9 +1202,9 @@ TOOLS = [{"name": "list_commands", "description": (
               "attempts it anew. A receipt with termination_reason start_failed means the command did not start, "
               "for example because its cwd below the worktree root is missing, not a directory, a symlink, too long "
               "or not permitted; its error gives the reason, which the stderr tail can cut off. Admission of "
-              "run_command and delete_path checks the recorded receipts of earlier calls to either tool in this "
-              "dispatch, skipping journals in the prepared state, and any receipt with evidence_complete false blocks "
-              "every later call to either tool regardless of the earlier call's termination_reason, while "
+              "run_command, delete_path and delete_lines checks the recorded receipts of earlier calls to any of them "
+              "in this dispatch, skipping journals in the prepared state, and any receipt with evidence_complete false blocks "
+              "every later call to any of them regardless of the earlier call's termination_reason, while "
               "start_failed alone does not block admission."),
           "inputSchema": {"type": "object", "properties": {"command_id": {"type": "string"}}, "required": ["command_id"], "additionalProperties": False}}]
 
@@ -951,8 +1235,9 @@ def handle(request, broker):
             value = broker.list_commands()
         elif params.get("name") == "run_command":
             value = broker.run_command(args)
-        elif params.get("name") == "delete_path":
-            value = broker.delete_path(args)
+        elif params.get("name") in (DELETE_COMMAND_ID, DELETE_LINES_COMMAND_ID):
+            operation = broker.delete_lines if params["name"] == DELETE_LINES_COMMAND_ID else broker.delete_path
+            value = operation(args)
             # A recorded refusal or failure is a tool error; its receipt is the payload.
             return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=True)}],
                     "isError": value["outcome"] != "deleted"}

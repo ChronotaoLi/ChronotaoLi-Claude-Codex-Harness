@@ -136,7 +136,7 @@ def normalized(saved):
 def estimated_stop(saved):
     """``normalized`` without what a resume stopped by the whole-run estimate writes besides its stop: the
     configuration it adopted and the estimate's report."""
-    return normalized({key: value for key, value in saved.items() if key not in ("config_snapshot", "context_capacity")})
+    return normalized({key: value for key, value in saved.items() if key not in ("adopted_config", "context_capacity", "limit_raises")})
 
 
 def judged(result, kind):
@@ -492,7 +492,7 @@ class ReplayInputsTests(RepoCase):
         stopped, stop = stop_of(engine)
         self.assertEqual((stop, stopped["context_capacity"]["status"], model_calls(backend)),
                          (("budget", "context_capacity"), "required_overflow", calls))
-        self.assertEqual(stopped["config_snapshot"]["permissions"]["worker_commands"], grants)
+        self.assertEqual(stopped["adopted_config"]["worker_commands"], grants)
         self.assertEqual(estimated_stop(stopped), estimated_stop(saved))
         return saved
 
@@ -512,9 +512,9 @@ class ReplayInputsTests(RepoCase):
                 engine, backend, receipt = self.returned(kind, True)
                 self.over_budget(engine, backend, grants)
                 reviews = len(batches.calls(backend, kind=kind))
-                self.config.data["runtime"]["context_chars"] = budget * 4
                 with recomputed_elsewhere(ResultReceipts, "finish_review_receipt"):
-                    result = self.engine(backend).resume(engine.run["id"])
+                    result = self.engine(backend).resume(engine.run["id"],
+                        **self.raise_resume_limits({"context_chars": budget * 4}))
                 history = result["review_history"]["greet"] if kind == "review" else result["final_history"]
                 self.assertEqual(history[-1]["review_source"]["dispatch_id"], receipt["dispatch_id"])
                 self.assertEqual((judged(result, kind), len(batches.calls(backend, kind=kind))), (expected, reviews))
@@ -526,25 +526,23 @@ class ReplayInputsTests(RepoCase):
                 stream.write("# operator edit\n")
             saved = self.over_budget(engine, backend, grants)
             self.assertEqual(saved["pending_task"]["task_id"], "greet")
-            self.config.data["runtime"]["context_chars"] = budget * 4
-            self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
+            self.assertEqual(self.engine(backend).resume(engine.run["id"], **self.raise_resume_limits({"context_chars": budget * 4}))["status"], "completed")
 
-    def test_the_next_run_of_a_runtime_that_replayed_an_answered_review_is_estimated_once_its_plan_exists(self):
-        """Nothing of a replay stays on its runtime: the commander-planned run it starts next runs the start's estimate
-        once, after its first plan is recorded (the proposal's own capacity check is another)."""
+    def test_runtime_that_replayed_an_answered_review_checks_capacity_on_its_next_run(self):
+        """Reusing the runtime still checks both the empty lower bound and the candidate first plan."""
         engine, backend, _ = self.returned("final_review", True)
         runtime = self.engine(backend)
         self.assertEqual(runtime.resume(engine.run["id"])["status"], "completed")
-        estimates, estimate = [], PacketBuilder.preflight_final_context
+        estimates, estimate = [], PacketBuilder.final_context_capacity
         commanders = len(batches.calls(backend, role="commander"))
 
-        def estimated(service, *args, **kwargs):
-            estimates.append(bool(service.context.run["tasks"]))
-            return estimate(service, *args, **kwargs)
-        with patch.object(PacketBuilder, "preflight_final_context", autospec=True, side_effect=estimated):
+        def estimated(service, tasks=None, original_tasks=None):
+            estimates.append(len(tasks if tasks is not None else service.context.run["tasks"]))
+            return estimate(service, tasks, original_tasks)
+        with patch.object(PacketBuilder, "final_context_capacity", autospec=True, side_effect=estimated):
             result = runtime.start("Implement greet")
         self.assertNotEqual(result["id"], engine.run["id"])
-        self.assertEqual((result["status"], estimates), ("completed", [True]))
+        self.assertEqual((result["status"], estimates), ("completed", [0, 1]))
         self.assertGreater(len(batches.calls(backend, role="commander")), commanders)
 
 

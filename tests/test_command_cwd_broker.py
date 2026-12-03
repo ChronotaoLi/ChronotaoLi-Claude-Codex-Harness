@@ -127,12 +127,13 @@ class UnboundBrokerTests(unittest.TestCase):
             self.assertFalse(row["lifecycle"]["started"])
             self.assertIn(command["argv"][0], row["stderr"])
 
-    def test_manifest_version_3_lists_each_command_with_its_directory_and_records_the_root_once(self):
+    def test_manifest_version_4_lists_each_command_with_its_directory_and_records_the_root_once(self):
         sub, top = self.command("sub"), self.command(".")
         scope = {"task_id": "task", "allowed_paths": ["a.txt"]}
         broker = self.broker([sub, top, sub], delete_scope=scope)
         manifest = read_json(broker.path)
-        self.assertEqual(manifest["version"], 3)
+        self.assertEqual(manifest["version"], 4)
+        self.assertIsNone(manifest["run_base"])
         self.assertEqual(manifest["worktree"], str(self.root))
         self.assertNotIn("cwd", manifest)
         self.assertEqual(manifest["root_identity"], identity(self.root))
@@ -258,6 +259,7 @@ class UnboundBrokerTests(unittest.TestCase):
         for field in ("start_failed", "evidence_complete"):
             self.assertIn(field, described["run_command"])
         self.assertIn("evidence_complete", described["delete_path"])
+        self.assertIn("evidence_complete", described["delete_lines"])
         # (a) A directory failure with complete evidence: later calls run and delete, the same command's once it is corrected.
         failed, result = call(broker, "run_command", {"command_id": expected_id(absent)})
         self.assertFalse(failed)
@@ -423,9 +425,12 @@ class BoundBrokerTests(unittest.TestCase):
         # The ledger of a live worker dispatch, as test_command_server writes it, with the real binding and HEAD.
         run_path = self.base / "state.json"
         write_json(run_path, {"schema_version": RUN_SCHEMA_VERSION, "status": "running", "worktree": binding["worktree"],
+                              "base_commit": git.head(self.worktree, binding=binding),
                               "expected_head": git.head(self.worktree, binding=binding), "worktree_binding": binding,
                               "dispatches": [{"id": self.job.name, "role": "worker", "kind": "implement",
                                               "status": "running", "invoked": True,
+                                              "call_limits": {"agent_timeout_seconds": 120, "claude_max_turns": 10,
+                                                              "verify_timeout_seconds": 30},
                                               "command_directory": str(self.job / "commands")}]})
         self.report = {"cwd": "sub", "argv": [sys.executable, "-c", REPORT]}
         self.writes = {"cwd": "sub", "argv": [sys.executable, "-c", f"open({str(self.marker)!r}, 'w')"]}

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from harness import stops
 from harness.adapters import CLIBackend, provider_usage
 from harness.util import HarnessError, read_json
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, assert_stop
 from test_runtime_changes import set_review
 
 
@@ -142,8 +142,10 @@ class ProviderUsageTests(RepoCase):
         stub_provider_clis(self)
         backend = self.backend({"worker": {"exit_code": 9}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "before immutable seal"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "evidence", "unsealed_return",
+                    source={"task_id": "greet", "dispatch_id": engine.run["dispatches"][-1]["id"]})
         worker = engine.run["dispatches"][-1]
         self.assertEqual((engine.run["stop"]["kind"], engine.run["stop"]["reason"]), ("evidence", "unsealed_return"))
         self.assertIn("worker CLI exit=9", worker["error"])  # the call's own failure stays on its entry
@@ -153,8 +155,10 @@ class ProviderUsageTests(RepoCase):
         self.assertEqual((engine.run["accepted"], engine.run["attempts"]), ({}, {"greet": 1}))
         self.assertEqual([call["role"] for call in backend.calls], ["worker"])
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "before immutable seal"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "evidence", "unsealed_return",
+                        source={"task_id": "greet", "dispatch_id": worker["id"]})
         saved = read_json(engine.directory / "state.json")
         evidence = saved["dispatches"][-1]["worker_return_evidence"]
         self.assertEqual((evidence["state"], evidence["reason"]), ("returned", "non-error or ambiguous direct JSON output"))
@@ -165,11 +169,15 @@ class ProviderUsageTests(RepoCase):
         backend = self.backend({"worker": {"exit_code": 7, "envelope": {
             "is_error": True, "subtype": "error_max_turns"}}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "worker CLI exit=7"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "agent_turns",
+                    data={"limit_key": "claude_max_turns_by_role.worker", "attempt_charged": True})
         saved = read_json(engine.directory / "state.json")
         entry = saved["dispatches"][-1]
         self.assertEqual(entry["status"], "failed")
+        job = engine.directory / "dispatches" / entry["id"]
+        self.assertEqual(read_json(job / "process.outcome.json")["exit_code"], 7)
         self.assertEqual(entry["provider_usage"]["reported_cost_usd"], 0.25)
         self.assertEqual(sum(saved["attempts"].values()), 1)
         self.assertEqual(saved["agent_dispatches"], 1)
@@ -181,8 +189,11 @@ class ProviderUsageTests(RepoCase):
         self.config.data["runtime"]["max_attempts"] = 1
         engine = self.engine(self.backend({"worker": {"invalid_result": True}}))
         # An invalid result spends its attempt; the run stops at the limit.
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         self.assertEqual(engine.run["accepted"], {})
         workers = [entry for entry in engine.run["dispatches"] if entry["role"] == "worker"]
         self.assertEqual(len(workers), 1)
@@ -197,13 +208,18 @@ class ProviderUsageTests(RepoCase):
             "is_error": True, "subtype": "error_max_turns", "num_turns": 101,
             "errors": ["Reached maximum number of turns (100)"], "result": "MODEL_PRIVATE_BODY"}}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "error_max_turns") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "agent_turns",
+                    data={"limit_key": "claude_max_turns_by_role.worker", "limit_basis": "suggested",
+                          "attempt_charged": True})
         self.assertIn("Reached maximum number of turns (100)", str(caught.exception))
         self.assertNotIn("MODEL_PRIVATE_BODY", str(caught.exception))
         worker = next(entry for entry in engine.run["dispatches"] if entry["role"] == "worker")
         self.assertEqual(worker["error"], str(caught.exception))
-        self.assertEqual(engine.run["stop"]["data"]["detail"], stops.bounded(str(caught.exception)))
+        job = engine.directory / "dispatches" / worker["id"]
+        self.assertEqual(read_json(job / "process.outcome.json")["exit_code"], 1)
+        self.assertEqual(engine.run["stop"], stops.of(caught.exception))
         self.assertEqual(engine.run["accepted"], {})
         self.assertEqual(engine.run["attempts"], {"greet": 1})
         self.assertEqual(len(backend.calls), 1)
@@ -221,10 +237,13 @@ class ProviderUsageTests(RepoCase):
                 backend = self.backend({"worker": {"exit_code": 9, "envelope": {
                     "is_error": True, "subtype": subtype, "errors": ['error\n' + 'x' * 3000] * 10}}})
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, 'worker CLI exit=9') as caught:
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", self.plan())
+                assert_stop(self, caught.exception, "provider_failure", "invocation_failed",
+                            data={"provider": "claude", "role": "worker", "exit_confirmed": True, "attempt_charged": True})
                 self.assertLess(len(str(caught.exception)), 1500)
                 job = engine.directory / 'dispatches' / engine.run['dispatches'][-1]['id']
+                self.assertEqual(read_json(job / "process.outcome.json")["exit_code"], 9)
                 self.assertEqual(len(read_json(job / 'process.stdout')['errors']), 10)
                 self.assertEqual(engine.run['accepted'], {})
 
@@ -254,6 +273,7 @@ class ProviderUsageTests(RepoCase):
         engine = self.engine(backend)
         save = engine.context.save
         failed = []
+        injected = OSError("ledger store unavailable")
 
         def fail_judged_review_save(*args, **kwargs):
             # The ledger commit that would record the judged review fails; the
@@ -262,12 +282,13 @@ class ProviderUsageTests(RepoCase):
             if (not failed and entry.get("role") == "reviewer" and entry.get("status") == "completed"
                     and "artifact_digest" in engine.run["review_receipts"].get("reviewer:review:greet", {})):
                 failed.append(True)
-                raise OSError("ledger store unavailable")
+                raise injected
             return save(*args, **kwargs)
 
         with patch.object(engine.context, "save", side_effect=fail_judged_review_save):
-            with self.assertRaisesRegex(OSError, "ledger store unavailable"):
+            with self.assertRaises(OSError) as caught:
                 engine.start("Implement greet", self.plan())
+        self.assertIs(caught.exception, injected)
         self.assertTrue(failed)
         prior = copy.deepcopy(engine.run["dispatches"][-1])
         self.assertEqual(prior["role"], "reviewer")
@@ -284,8 +305,11 @@ class ProviderUsageTests(RepoCase):
         # Exit 7 with truncated output is an invalid delivery, judged at once; one attempt allowed.
         self.config.data["runtime"]["max_attempts"] = 1
         engine = self.engine(self.backend({"worker": {"malformed": True, "exit_code": 7}}))
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         worker = engine.run["dispatches"][-1]
         self.assertEqual((worker["worker_receipt_consumed"], worker["status"]), ("result_rejected", "invalid"))
         self.assertNotIn("provider_usage", worker)

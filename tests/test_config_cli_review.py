@@ -17,7 +17,7 @@ from harness.runtime import Runtime
 from harness.shared import toml_value
 from harness.util import HarnessError, read_json, run_process
 from test_dashboard import tree_snapshot
-from test_harness import ROOT, RepoCase, cli_notice, write_project_config
+from test_harness import ROOT, RepoCase, cli_notice, write_project_config, approve_first_plan, published_and_paused, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -200,7 +200,7 @@ class IndependentCLICommandsTests(RepoCase):
 class ExitConfirmationRecoveryTests(RepoCase):
     def paused_run(self, count=1):
         engine = self.engine()
-        engine.start("Implement greet", read_json(ROOT / "examples/plan.json"), pause_after_plan=True)
+        published_and_paused(engine, "Implement greet", read_json(ROOT / "examples/plan.json"))
         entries = [{"id": f"dispatch_old_{index}", "role": "verification", "task_id": "greet",
                     "process_record": f"verification/fixture/dispatch_old_{index}/check-0.outcome.json",
                     "status": "interrupted", "pgid": 2_000_000_000 + index, "exit_confirmed": False}
@@ -219,14 +219,15 @@ class ExitConfirmationRecoveryTests(RepoCase):
         backend = ScriptedBackend()
         with patch("harness.run_context.group_alive", return_value=True), \
                 patch("harness.util.os.killpg", side_effect=AssertionError("must not signal old groups")), \
-                self.assertRaisesRegex(HarnessError, other["id"]):
-            self.engine(backend).resume(engine.run["id"], approve_plan=True,
+                self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(engine.run["id"],
                                         confirm_exited=[selected["id"], selected["id"]])
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": other["id"]})
         saved = read_json(engine.directory / "state.json")
         self.assertTrue(saved["dispatches"][0]["exit_confirmed"])
         self.assertFalse(saved["dispatches"][1]["exit_confirmed"])
         self.assertEqual(saved["dispatches"][1], other)
-        self.assertEqual(saved["status"], "awaiting_approval")
+        self.assertEqual(saved["status"], "paused")
         self.assertEqual(backend.calls, [])
         events = self.confirmation_events(engine)
         self.assertEqual(len(events), 1)
@@ -243,9 +244,10 @@ class ExitConfirmationRecoveryTests(RepoCase):
         for action in ("resume", "abandon"):
             backend = ScriptedBackend()
             with self.subTest(action=action), patch("harness.run_context.group_alive") as observe, \
-                    self.assertRaisesRegex(HarnessError, "dispatch_unknown"):
+                    self.assertRaises(HarnessError) as caught:
                 getattr(self.engine(backend), action)(engine.run["id"],
                     confirm_exited=[entries[0]["id"], "dispatch_unknown"])
+            assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--confirm-exited"})
             observe.assert_not_called()
             self.assertEqual((state_path.read_bytes(), event_path.read_bytes()), before)
             self.assertEqual(backend.calls, [])
@@ -255,10 +257,11 @@ class ExitConfirmationRecoveryTests(RepoCase):
         old = entries[0]
         backend = ScriptedBackend()
         with patch("harness.run_context.group_alive", side_effect=lambda pgid: pgid == old["pgid"]):
-            with self.assertRaisesRegex(HarnessError, old["id"]):
-                self.engine(backend).resume(engine.run["id"], approve_plan=True)
+            with self.assertRaises(HarnessError) as caught:
+                self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": old["id"]})
             with patch("harness.util.os.killpg", wraps=os.killpg) as signal_group:
-                result = self.engine(backend).resume(engine.run["id"], approve_plan=True,
+                result = self.engine(backend).resume(engine.run["id"],
                                                      confirm_exited=[old["id"]])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(sum(result["attempts"].values()), 1)
@@ -280,8 +283,9 @@ class ExitConfirmationRecoveryTests(RepoCase):
         self.assertEqual(git.git(self.repo, "rev-parse", result["branch"]).strip(), result["expected_head"])
         self.assertTrue(read_json(engine.directory / "state.json")["dispatches"][0]["exit_confirmed"])
         self.assertEqual(self.confirmation_events(engine)[0]["dispatch_id"], entries[0]["id"])
-        with self.assertRaisesRegex(HarnessError, "已放弃"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine().resume(engine.run["id"], confirm_exited=[entries[0]["id"]])
+        assert_stop(self, caught.exception, "invalid_input", "run_state", data={"status": "abandoned"})
 
     def test_confirmation_does_not_bypass_resume_or_removal_head_gate(self):
         engine, entries = self.paused_run()
@@ -289,9 +293,10 @@ class ExitConfirmationRecoveryTests(RepoCase):
                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Unexpected HEAD")
         backend = ScriptedBackend()
         with patch("harness.run_context.group_alive", return_value=True):
-            with self.assertRaisesRegex(HarnessError, "HEAD"):
-                self.engine(backend).resume(engine.run["id"], approve_plan=True,
+            with self.assertRaises(HarnessError) as caught:
+                self.engine(backend).resume(engine.run["id"],
                                             confirm_exited=[entries[0]["id"]])
+            assert_stop(self, caught.exception, "workspace_mismatch", "head_changed", data={"expected_head": engine.run["expected_head"]})
         self.assertEqual(self.engine(backend).abandon(engine.run["id"])["status"], "abandoned")
         removal = cleanup_run(self.repo, engine.run["id"], remove=True)["worktree"]
         self.assertEqual(removal["status"], "blocked")

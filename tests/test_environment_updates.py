@@ -9,7 +9,7 @@ from harness.budgets import work_attempts
 from harness.cli import status_summary
 from harness.util import HarnessError, read_json, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import ROOT, RepoCase, walk_exit
+from test_harness import ROOT, RepoCase, walk_exit, assert_stop
 from test_runtime_changes import ScriptedBackend, revised, trigger_kind
 
 
@@ -323,8 +323,9 @@ class EnvironmentUpdateTests(RepoCase):
         write_json(engine.directory / 'state.json', state)
         calls = len(backend.calls)
         before = (engine.directory / 'state.json').read_bytes()
-        with self.assertRaisesRegex(HarnessError, '台账版本 8 不支持'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], environment_update=path)
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version", data={"schema_version": 8, "supported": RUN_SCHEMA_VERSION})
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual((engine.directory / 'state.json').read_bytes(), before)
 
@@ -354,8 +355,9 @@ class EnvironmentUpdateTests(RepoCase):
         write_json(engine.directory / 'state.json', state)
         calls = len(backend.calls)
         before = (engine.directory / 'state.json').read_bytes()
-        with self.assertRaisesRegex(HarnessError, '台账版本 8 不支持'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version", data={"schema_version": 8, "supported": RUN_SCHEMA_VERSION})
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual((engine.directory / 'state.json').read_bytes(), before)
 
@@ -413,21 +415,22 @@ class EnvironmentUpdateTests(RepoCase):
         engine, backend, path, _ = self.blocked()
         before = self.saved(engine)
         self.assertEqual((before['agent_dispatches'], work_attempts(before)), (1, {'greet': 0}))
-        with self.assertRaisesRegex(HarnessError, '模型派发次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], environment_update=path)
+        assert_stop(self, caught.exception, "budget", "agent_dispatches", data={"limit_key": "max_agent_dispatches", "limit": 1, "used": 1})
         saved = self.saved(engine)
         self.assertEqual(len(saved['environment_updates']), 1)
         for key in ('attempts', 'agent_dispatches', 'feedback', 'tasks', 'accepted'):
             self.assertEqual(saved[key], before[key])
         self.assertEqual(len(backend.calls), 1)
-        self.config.data['runtime']['max_agent_dispatches'] = 200
-        result = self.engine(backend).resume(engine.run['id'])
+        result = self.engine(backend).resume(engine.run['id'],
+            **self.raise_resume_limits({'max_agent_dispatches': 200}))
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(len(result['environment_updates']), 1)
         self.assertEqual(result['attempts'], {'greet': 2})
         self.assertEqual(work_attempts(result), {'greet': 1})
         self.assertEqual(result['agent_dispatches'], len(backend.calls))
-        self.assertEqual(status_summary(result)['budgets']['attempts_total'], 2)
+        self.assertEqual(status_summary(result)['budgets']['worker_invocations'], 2)
 
     def test_newer_update_replaces_checks_but_preserves_history_in_all_packets(self):
         engine, backend, path, value = self.blocked()

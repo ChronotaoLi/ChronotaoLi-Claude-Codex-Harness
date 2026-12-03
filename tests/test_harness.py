@@ -1,4 +1,5 @@
 import git_isolation  # first: no Git process of a test run may read the developer's Git configuration
+import launch_signals
 import copy
 import json
 import os
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 
 import stop_tripwire  # noqa: F401  importing it installs the stop tripwire in this test process
-from harness import git
+from harness import git, stops
 from harness.adapters import CLIBackend, DemoBackend
 from harness.config import Config
 from harness.context import compose
@@ -23,6 +24,21 @@ from harness.shared import mcp_configs, toml_value
 from harness.util import HarnessError, read_json, run_process, write_json
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def assert_stop(case, error, kind, reason, *, data=None, source=None):
+    """Check the stop identity and the supplied data and source fields."""
+    stop = stops.of(error)
+    case.assertEqual((stop["kind"], stop["reason"]), (kind, reason))
+    for section, expected in (("data", data), ("source", source)):
+        for key, value in (expected or {}).items():
+            with case.subTest(section=section, key=key):
+                case.assertIn(key, stop[section])
+                case.assertEqual(stop[section][key], value)
+
+
+def result_identity(result):
+    return {key: result[key] for key in ("commit", "tree", "snapshot_digest", "attempts", "verification_mode", "finding_waivers")}
 
 
 def interrupt_started_agent(kwargs):
@@ -59,6 +75,7 @@ def add_worker_dispatch(run, directory, dispatch_id, task_id, *, required=(), **
         inputs[field + "_artifact"] = str(path)
         inputs[field + "_artifact_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
     entry = {"id": dispatch_id, "role": "worker", "kind": "implement", "task_id": task_id, "invoked": True,
+             "call_limits": {"agent_timeout_seconds": 60, "claude_max_turns": 10, "verify_timeout_seconds": 30},
              "worker_receipt": {"dispatch_id": dispatch_id, "artifact": str(job / "returned-result.json"),
                                 "seal": str(job / "worker-seal.json"), **inputs, "attempt": 1, "phase": "invoking"},
              **fields}
@@ -154,13 +171,21 @@ def review_bound(kind):
     return predicate
 
 
-def prepared_entry(role=None):
-    """Predicate: the last dispatch entry (of ``role``, or any) is saved as prepared, before its local checks."""
-    def predicate(run):
-        last = run["dispatches"][-1] if run["dispatches"] else {}
-        return (role is None or last.get("role") == role) and last.get("process_state") == "prepared"
-    return predicate
+def after_role_input(engine, role, action, *, when=lambda run: True):
+    """Inject once after role input is assembled and before dispatch gates."""
+    from unittest.mock import patch
+    packets = engine.services.packets
+    original = packets.role_input
+    state = {"fired": False}
 
+    def assemble(**kwargs):
+        result = original(**kwargs)
+        if kwargs["role"] == role and not state["fired"] and when(engine.run):
+            state["fired"] = True
+            action()
+        return result
+
+    return patch.object(packets, "role_input", assemble), state
 
 def decide_bound(run):
     """Predicate: the returned decide original is bound by its digest."""
@@ -182,6 +207,31 @@ class ExitReportingBackend(DemoBackend):
             kwargs["on_outcome"](ProcessOutcome(started=True, startup_state="started", exit_code=0,
                                                 exit_confirmed=True))
         return result
+
+
+def approve_first_plan(runtime, ident, **options):
+    """Resume with the first plan approved, forwarding the other resume inputs."""
+    state = read_json(runtime.context.state / "runs" / ident / "state.json")
+    return runtime.resume(ident, approve_plan=first_plan_approval_id(state), **options)
+
+
+def approve_first_plan_args(case, ident):
+    """Return the CLI approval options for the saved stop."""
+    state = read_json(case.repo / ".harness" / "runs" / ident / "state.json")
+    return ["--approve-plan", first_plan_approval_id(state)]
+
+
+def first_plan_approval_id(state):
+    stop = state.get("stop") or {}
+    if stop.get("kind") in ("plan_approval", "scope_extension"):
+        return stop["source"]["request_id"]
+    return state["plan_approvals"][-1]
+
+
+def published_and_paused(runtime, goal, plan=None, **options):
+    """Publish the first plan and leave the run stopped before its first task."""
+    pending = runtime.start(goal, plan, pause_after_plan=True, **options)
+    return approve_first_plan(runtime, pending["id"], no_dispatch=True)
 
 
 # ---- exit-table rows (spec 14.3): a stop, the exit its projection lists, the next state -----
@@ -251,20 +301,24 @@ def cli_notice(errors):
     return body.get("stop")
 
 
-def run_exit(case, text, *, backend, directory, expect_status, expect_code, fill):
+def run_exit(case, text, *, backend, directory, expect_status, expect_code, fill, limits=None):
     import shlex
     # Split first, then fill whole words: a value with spaces stays one argument, and a placeholder
     # inside a word (or one the exit no longer names) fails here instead of running another command.
     fill, words = {name: str(value) for name, value in (fill or {}).items()}, shlex.split(text)
     case.assertEqual(sorted(set(fill) - set(words)), [], f"placeholders not whole words of {text!r}")
-    code, errors = run_cli(case, backend, [fill.get(word, word) for word in words])
+    argv = [fill.get(word, word) for word in words]
+    if limits:
+        case.assertEqual(argv[0], "resume")
+        argv.extend(case.raise_resume_limits(limits, cli=True))
+    code, errors = run_cli(case, backend, argv)
     case.assertEqual(code, expect_code, text + "\n" + errors)
     after = read_json(Path(directory) / "state.json")
     case.assertEqual(after["status"], expect_status, text + "\n" + errors)
     return after
 
 
-def walk_exit(case, directory, row, *, backend, expect_status, expect_code=0, choose=0, fill=None):
+def walk_exit(case, directory, row, *, backend, expect_status, expect_code=0, choose=0, fill=None, limits=None):
     """Assert the saved stop is ``row``, execute its listed exit number ``choose``, assert the next state.
 
     The exit text comes from the ledger's projection, so an exit removed from the
@@ -275,8 +329,16 @@ def walk_exit(case, directory, row, *, backend, expect_status, expect_code=0, ch
     case.assertEqual((saved["stop"]["kind"], saved["stop"]["reason"]), tuple(row))
     exits = stops.project_ledger(saved)["exits"]
     case.assertTrue(len(exits) > choose, f"{row} lists no exit number {choose}: {exits}")
-    return run_exit(case, exits[choose], backend=backend, directory=directory, expect_status=expect_status,
-                    expect_code=expect_code, fill=fill)
+    command = exits[choose]
+    after = run_exit(case, command, backend=backend, directory=directory, expect_status=expect_status,
+                     expect_code=expect_code, fill=fill, limits=limits)
+    if " --limit " in command:
+        data = saved["stop"]["data"]
+        key, old, new = data["limit_key"], data["limit"], data["limit_value"]
+        case.assertEqual(command, f"resume {saved['id']} --limit {key}={new}")
+        case.assertGreater(new, old)
+        case.assertIn({"key": key, "old": old, "new": new}, after["limit_raises"][-1]["changes"])
+    return after
 
 
 def refused_by_cli(case, backend, argv, row, code, *, load=False):
@@ -291,12 +353,12 @@ def refused_by_cli(case, backend, argv, row, code, *, load=False):
     return notice
 
 
-def walk_notice_exit(case, notice, row, *, backend, directory, expect_status, expect_code=0, choose=0, fill=None):
+def walk_notice_exit(case, notice, row, *, backend, directory, expect_status, expect_code=0, choose=0, fill=None, limits=None):
     """Execute exit number ``choose`` of a refusal's projection (stderr, operation record); assert the next state."""
     case.assertEqual((notice["kind"], notice["reason"]), tuple(row))
     case.assertTrue(len(notice["exits"]) > choose, f"{row} lists no exit number {choose}: {notice['exits']}")
     return run_exit(case, notice["exits"][choose], backend=backend, directory=directory,
-                    expect_status=expect_status, expect_code=expect_code, fill=fill)
+                    expect_status=expect_status, expect_code=expect_code, fill=fill, limits=limits)
 
 
 def no_command_exit(case, value, row):
@@ -529,6 +591,16 @@ class RepoCase(unittest.TestCase):
         git.git(repo, "add", ".")
         git.git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
 
+    def raise_resume_limits(self, changes, *, cli=False):
+        """Prepare absolute limit increases for a Runtime.resume or CLI resume call.
+
+        Send the same absolute keys through either entry point.
+        """
+        arguments = [f"{key}={value}" for key, value in changes.items()]
+        if cli:
+            return [word for argument in arguments for word in ("--limit", argument)]
+        return {"limit": arguments}
+
     def engine(self, backend=None):
         return Runtime(self.config, self.repo, backend=backend or DemoBackend())
 
@@ -699,8 +771,10 @@ class RuntimeTests(RepoCase):
                     (kwargs["cwd"] / "oops.txt").write_text("should not write")
                 return result
         engine = self.engine(MutatingReviewer())
-        with self.assertRaisesRegex(HarnessError, "修改了代码"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet")
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed",
+                    source={"dispatch_id": next(d["id"] for d in engine.run["dispatches"] if d["role"] == "reviewer")})
         self.assertEqual(engine.memory.export(), [])
 
     def test_out_of_scope_changes_stop_run(self):
@@ -710,8 +784,10 @@ class RuntimeTests(RepoCase):
                 if kwargs["role"] == "worker":
                     (kwargs["cwd"] / "unrelated.py").write_text("pass")
                 return result
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(Escaping()).start("Implement greet")
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope",
+                    source={"task_id": "greet"}, data={"path": "unrelated.py"})
 
     def test_dirty_original_is_not_stashed_or_modified(self):
         (self.repo / "test_hello.py").write_text("user work")
@@ -765,11 +841,10 @@ class RuntimeTests(RepoCase):
                 self.assertEqual(dispatch["process_state"], "running")
                 self.assertEqual(dispatch["pgid"], process.pid)
                 self.assertFalse(dispatch.get("exit_confirmed", False))
-                with self.assertRaisesRegex(HarnessError, "进程组仍存在") as raised:
+                with self.assertRaises(HarnessError) as raised:
                     self.engine().resume(run["id"])
-                stop = raised.exception.stop
-                self.assertEqual((stop["kind"], stop["reason"]), ("process_unconfirmed", "dispatch_exit"))
-                self.assertEqual(stop["source"]["dispatch_id"], dispatch["id"])
+                assert_stop(self, raised.exception, "process_unconfirmed", "dispatch_exit",
+                            source={"dispatch_id": dispatch["id"]})
                 self.assertEqual(ledger.read_bytes(), before)
                 self.assertIsNone(process.poll())
             finally:
@@ -786,8 +861,10 @@ class RuntimeTests(RepoCase):
     def test_verification_must_not_rewrite_review_candidate(self):
         self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": [sys.executable, "-c", "from pathlib import Path; Path('hello.py').write_text('bad')"]}]
         engine = self.engine()
-        with self.assertRaisesRegex(HarnessError, "验证命令修改"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet")
+        assert_stop(self, caught.exception, "verification", "checks_modified_files",
+                    source={"task_id": "greet"}, data={"scope": "task", "phase": "checks"})
         self.assertEqual(engine.run["accepted"], {})
 
     def test_dependent_tasks_receive_separate_dispatches_and_bounded_handoffs(self):
@@ -838,8 +915,9 @@ class RuntimeTests(RepoCase):
         engine.start("Implement greet", pause_after_plan=True)
         self.assertEqual(engine.run["status"], "awaiting_approval")
         self.config.data["roles"]["reviewer"]["model"] = "changed-model"
-        with self.assertRaisesRegex(HarnessError, "配置已改变"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine().resume(engine.run["id"])
+        assert_stop(self, caught.exception, "config_mismatch", "immutable_config")
         # Row config-changed: refused before any write (2); restoring the value, the listed resume works.
         before = (engine.directory / "state.json").read_bytes()
         notice = refused_by_cli(self, DemoBackend(), ["resume", engine.run["id"]],

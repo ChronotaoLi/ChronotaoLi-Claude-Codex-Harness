@@ -1,18 +1,20 @@
 """Dispatch events observe the ledger: prepared, invoked and finished, never a budget source."""
 import copy
+from contextlib import ExitStack
 import io
 import json
 import unittest
 from unittest.mock import patch
 
-from harness import observe, run_context
+from harness import limits, observe, run_context, worker_receipts
 from harness.cli import status_summary
 from harness.diagnostics import remaining_model_calls
-from harness.util import HarnessError, read_json
+from harness.scheduler import Step
+from harness.util import HarnessError, read_json, write_json
 from harness.watch_cli import watch_run
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, assert_stop
 from test_observe import StateCase, dispatch, ledger
-from test_runtime_changes import ScriptedBackend
+from test_runtime_changes import ScriptedBackend, decided
 
 DISPATCH_EVENTS = ("dispatch_prepared", "dispatch_started", "dispatch_finished")
 
@@ -58,22 +60,150 @@ class DispatchEventLifecycleTests(RepoCase):
         self.assertTrue(verification)
         self.assertFalse(verification & {e.get("dispatch_id") for e in records})
 
-    def test_exhausted_dispatch_budget_prepares_without_starting(self):
-        self.config.data["runtime"]["max_agent_dispatches"] = 0
+    @staticmethod
+    def block_first_worker(backend, kwargs, packet, result):
+        if kwargs["role"] == "worker" and len(backend.calls) == 1:
+            result.update(status="blocked", blocker_kind="task", blockers=["Need another attempt"])
+        elif kwargs["role"] == "commander" and packet["trigger"].get("current_task"):
+            decided(result, "implement", selected_task="greet", instruction="Complete greet")
+
+    def test_exhausted_dispatch_budget_leaves_only_context_report(self):
+        self.assert_budget_refused("max_agent_dispatches", "agent_dispatches")
+
+    def test_exhausted_worker_attempt_budget_leaves_only_context_report(self):
+        self.assert_budget_refused("max_attempts", "task_attempts")
+
+    def assert_budget_refused(self, config_key, reason):
+        self.config.data["runtime"][config_key] = 1
+        backend = ScriptedBackend(self.block_first_worker)
+        engine = self.engine(backend)
+        dispatch = engine.services.dispatch
+        budgets = engine.services.budgets
+        original_dispatch = dispatch.dispatch_once
+        original_attempt = budgets.require_task_attempt
+        refused = []
+
+        def dispatch_once(*args, **kwargs):
+            before = read_json(engine.directory / "state.json")
+            jobs = set((engine.directory / "dispatches").glob("*"))
+            records = [event for event in events(engine) if event["event"] in DISPATCH_EVENTS]
+            try:
+                with patch.object(budgets, "require_task_attempt", wraps=original_attempt):
+                    return original_dispatch(*args, **kwargs)
+            except HarnessError:
+                refused.append((before, jobs, records))
+                raise
+
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(dispatch, "dispatch_once", side_effect=dispatch_once))
+            if reason == "task_attempts":
+                # Give the dispatcher a second worker request after the first spent
+                # the budget. The real last gate still runs within dispatch_once.
+                patches.enter_context(patch.object(budgets, "require_task_attempt"))
+                scheduler = engine.services.scheduler
+                next_step = scheduler._next_step
+
+                def worker_step(**kwargs):
+                    step = next_step(**kwargs)
+                    if engine.run["attempts"] and step.kind == "decide":
+                        task, = engine.run["tasks"]
+                        return Step("worker", (task, {"instruction": None}))
+                    return step
+
+                patches.enter_context(patch.object(scheduler, "_next_step", side_effect=worker_step))
+            with self.assertRaises(HarnessError) as caught:
+                engine.start("Implement greet", self.plan())
+
+        self.assertEqual(caught.exception.stop["reason"], reason)
+        ((before, jobs, records),) = refused
+        self.assertEqual((caught.exception.stop["data"]["used"], caught.exception.stop["data"]["limit"]), (1, 1))
+        saved = read_json(engine.directory / "state.json")
+        for key in ("dispatches", "agent_dispatches", "attempts", "worker_receipts"):
+            self.assertEqual(saved[key], before[key])
+        self.assertEqual(saved["attempts"], {"greet": 1})
+        self.assertEqual([call["role"] for call in backend.calls], ["worker"])
+        self.assertEqual([e for e in events(engine) if e["event"] in DISPATCH_EVENTS], records)
+        job, = set((engine.directory / "dispatches").iterdir()) - jobs
+        self.assertEqual({path.name for path in job.iterdir()}, {"context-report.json"})
+
+        self.assertEqual(saved["config_snapshot"]["runtime"][config_key], 1)
+        key, raised = ("task_attempts.greet", 2) if reason == "task_attempts" else (config_key, 5)
+        saved["limit_raises"].append(limits.prepare(saved, {key: raised}))
+        write_json(engine.directory / "state.json", saved)
+        result = self.engine(backend).resume(saved["id"])
+        self.assertEqual(result["status"], "completed")
+        first, second = [entry for entry in result["dispatches"] if entry["role"] == "worker"]
+        self.assertTrue(first["invoked"] and second["invoked"])
+        self.assertNotEqual(second["id"], job.name)
+
+    def test_review_candidate_gate_leaves_no_prepared_entry(self):
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        packets = engine.services.packets
+        assemble = packets.role_input
+        review_jobs = []
+
+        def wrong_candidate(**kwargs):
+            contract, required = assemble(**kwargs)
+            if kwargs["kind"] == "review":
+                review_jobs.append(kwargs["dispatch_id"])
+                required["packet"]["diff_artifact"] = str(engine.directory / "wrong.diff")
+            return contract, required
+
+        with patch.object(packets, "role_input", wrong_candidate), self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
-        saved = read_json(engine.directory / "state.json")
-        entry, = saved["dispatches"]
-        self.assertIs(entry["invoked"], False)
-        self.assertEqual(saved["agent_dispatches"], 0)
-        self.assertEqual(backend.calls, [])
-        records = [e for e in events(engine) if e["event"] in DISPATCH_EVENTS]
-        self.assertEqual([(e["event"], e["dispatch_id"]) for e in records],
-                         [("dispatch_prepared", entry["id"]), ("dispatch_finished", entry["id"])])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("evidence", "runtime_integrity"))
+        ident, = review_jobs
+        saved, records = self.review_preparation_state(engine, backend, ident)
+        self.assertNotIn(ident, {entry["id"] for entry in saved["dispatches"]})
+        self.assertEqual(records, [])
+        self.assert_fresh_review_on_resume(engine, backend, ident)
+
+    def test_review_request_write_failure_finishes_prepared_entry(self):
+        backend = ScriptedBackend()
+        engine = self.engine(backend)
+        write_json = worker_receipts.write_json
+        review_jobs = []
+
+        def fail_request(path, value):
+            if path.name == "request.json":
+                review_jobs.append(path.parent.name)
+                raise OSError("injected review request write failure")
+            return write_json(path, value)
+
+        with patch.object(worker_receipts, "write_json", fail_request), self.assertRaises(HarnessError) as caught:
+            engine.start("Implement greet", self.plan())
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("runtime_failure", "io"))
+        ident, = review_jobs
+        saved, records = self.review_preparation_state(engine, backend, ident)
+        entry, = [row for row in saved["dispatches"] if row["id"] == ident]
+        self.assertEqual((entry["status"], entry["invoked"], entry["exit_confirmed"]), ("failed", False, True))
+        self.assertNotIn("review_request", entry)
+        self.assertNotIn("call_limits", entry)
+        self.assertEqual([e["event"] for e in records], ["dispatch_prepared", "dispatch_finished"])
         self.assertIs(records[-1]["invoked"], False)
-        self.assertEqual(records[-1]["status"], "failed")
+        self.assert_fresh_review_on_resume(engine, backend, ident)
+
+    def review_preparation_state(self, engine, backend, ident):
+        saved = read_json(engine.directory / "state.json")
+        self.assertEqual(saved["agent_dispatches"], 1)
+        self.assertEqual(saved["attempts"], {"greet": 1})
+        self.assertEqual(saved["review_receipts"], {})
+        self.assertEqual([call["role"] for call in backend.calls], ["worker"])
+        job = engine.directory / "dispatches" / ident
+        self.assertEqual({path.name for path in job.iterdir()}, {"context-report.json"})
+        records = [e for e in events(engine) if e.get("dispatch_id") == ident and e["event"] in DISPATCH_EVENTS]
+        return saved, records
+
+    def assert_fresh_review_on_resume(self, engine, backend, old_id):
+        result = self.engine(backend).resume(engine.run["id"])
+        self.assertEqual(result["status"], "completed")
+        review, = [entry for entry in result["dispatches"]
+                   if entry["role"] == "reviewer" and entry["kind"] == "review" and entry["invoked"]]
+        self.assertNotEqual(review["id"], old_id)
+        self.assertEqual(result["attempts"], {"greet": 1})
 
     def test_failed_event_appends_change_neither_invocation_nor_outcome(self):
         real = run_context.append_event
@@ -124,20 +254,23 @@ class DispatchEventLifecycleTests(RepoCase):
         self.assertEqual(sum(e["dispatch_id"] == worker for e in started), 1)
 
     def test_dispatch_limit_stop_reports_lower_bound_for_two_unaccepted_tasks(self):
-        self.config.data["runtime"]["max_agent_dispatches"] = 0
-        engine = self.engine(ScriptedBackend())
+        self.config.data["runtime"]["max_agent_dispatches"] = 1
+        backend = ScriptedBackend(self.block_first_worker)
+        engine = self.engine(backend)
         with self.assertRaises(HarnessError) as raised:
             engine.start("Implement greet twice", two_tasks())
-        self.assertIn("至少还需 5 次", str(raised.exception))
-        self.assertIn("下界", str(raised.exception))
+        assert_stop(self, raised.exception, "budget", "agent_dispatches",
+                    data={"minimum_remaining_calls": 5, "limit_basis": "lower_bound"})
         saved = read_json(engine.directory / "state.json")
-        self.assertIn("至少还需 5 次", saved["stop"]["data"]["detail"])
         summary = status_summary(saved)
         self.assertEqual(summary["remaining_model_calls"]["lower_bound"], 5)
         self.assertEqual(summary["remaining_model_calls"]["tasks"], {"greet": 2, "polish": 2})
-        self.assertIn("至少还需 5 次", summary["stop"]["detail"])
-        self.assertEqual(saved["config_snapshot"]["runtime"]["max_agent_dispatches"], 0)
+        self.assertEqual(summary["stop"]["data"]["minimum_remaining_calls"], 5)
+        self.assertEqual(saved["config_snapshot"]["runtime"]["max_agent_dispatches"], 1)
         self.assertEqual(saved["stop"]["data"]["minimum_remaining_calls"], 5)
+        saved["limit_raises"].append(limits.prepare(saved, {"max_agent_dispatches": 10}))
+        write_json(engine.directory / "state.json", saved)
+        self.assertEqual(self.engine(backend).resume(saved["id"])["status"], "completed")
 
     def test_dispatch_limit_stop_with_candidate_awaiting_review_reports_two(self):
         # Worker returns, local verification passes, then the task review exceeds the limit.
@@ -146,15 +279,15 @@ class DispatchEventLifecycleTests(RepoCase):
         engine = self.engine(backend)
         with self.assertRaises(HarnessError) as raised:
             engine.start("Implement greet", self.plan())
-        self.assertIn("至少还需 2 次", str(raised.exception))
+        assert_stop(self, raised.exception, "budget", "agent_dispatches",
+                    data={"minimum_remaining_calls": 2, "limit_basis": "lower_bound"})
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["pending_task"]["stage"], "reviewing")
         self.assertEqual([call["role"] for call in backend.calls], ["worker"])
         bound = status_summary(saved)["remaining_model_calls"]
         self.assertEqual((bound["lower_bound"], bound["tasks"], bound["final_review"]), (2, {"greet": 1}, 1))
         # Raising only the dispatch limit finishes in exactly the reported calls.
-        self.config.data["runtime"]["max_agent_dispatches"] = 3
-        resumed = self.engine(backend).resume(saved["id"])
+        resumed = self.engine(backend).resume(saved["id"], **self.raise_resume_limits({"max_agent_dispatches": 3}))
         self.assertEqual(resumed["status"], "completed")
         self.assertEqual(len(backend.calls) - 1, 2)
 

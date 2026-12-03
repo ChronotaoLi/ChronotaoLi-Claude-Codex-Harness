@@ -93,8 +93,7 @@ class CandidateSizeTests(RepoCase):
         # No role receives the size through prior reviews: the second worker's and the second review's packets.
         later = [calls(backend, role="worker")[1], calls(backend, kind="review")[1]]
         for call in later:
-            self.assertTrue(call["packet"]["prior_reviews"])
-            self.assertFalse([item for item in call["packet"]["prior_reviews"] if "candidate_size" in item])
+            self.assertNotIn("candidate_size", call["packet"]["latest_prior_review"])
 
     def test_an_interruption_after_the_diff_is_written_measures_the_regenerated_diff(self):
         backend = self.backend()

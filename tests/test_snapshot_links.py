@@ -13,7 +13,7 @@ from unittest.mock import patch
 from harness import git, stops, util
 from harness.util import HarnessError, read_json
 from test_command_directory import closed, interrupting
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, approve_first_plan
 from test_provider_failures import FifoWatchdog, saved
 from test_runtime_changes import ScriptedBackend
 
@@ -436,13 +436,13 @@ class UnreadableAncestorLifecycleTests(RepoCase):
         os.chmod(locked, 0)
         self.addCleanup(os.chmod, locked, 0o755)
         with self.assertRaises(PermissionError):
-            self.engine(backend).resume(engine.run["id"], approve_plan=True)
+            approve_first_plan(self.engine(backend), engine.run["id"])
         state = saved(engine)
         self.assertEqual((state["status"], state["stop"]["kind"], state["stop"]["reason"],
                           state["stop"]["data"]["error_type"]), ("blocked", "runtime_failure", "io", "PermissionError"))
-        # The worker's dispatch stopped at its candidate snapshot, before any call or budget.
-        worker = [entry for entry in state["dispatches"] if entry["role"] == "worker"]
-        self.assertEqual([(entry["invoked"], "snapshot_digest" in entry) for entry in worker], [(False, False)])
+        # The plan published, but the worker's candidate check failed before any dispatch publication.
+        self.assertEqual(len(state["plan_history"]), 1)
+        self.assertEqual(state["dispatches"], [])
         self.assertEqual(backend.calls, [])
         self.assertEqual(state["agent_dispatches"], 0)
 

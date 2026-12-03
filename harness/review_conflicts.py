@@ -337,11 +337,11 @@ def prepare_choice(context, conflict_id, choice, reason=None):
     return {"conflict": found, "record": record, "reference": reference, "adopted": saved is not None}
 
 
-def publish_choice(context, prepared, relaxed_config=None):
+def publish_choice(context, prepared, *, adopted=None, limit_raise=None):
     """Check the conflict once more as ``prepare_choice`` did, then write the choice file and save the choice, its
-    effect and this resume's adopted configuration relaxation together: a stale choice writes nothing at all.
+    effect, configuration adoption and limit increase together: a stale choice writes nothing at all.
 
-    The same choice already saved (``adopted``) is checked the same way and saves only the relaxation. Accepting
+    The same choice already saved (``adopted``) is checked the same way and saves only the new adoption and increase. Accepting
     writes only the choice: every gate still runs, and replays it. Rejecting voids the approval in the same save
     and leaves the conflict and its reason on its record, in either history, so a record without them is one no
     rejection voided: a task's pending acceptance ends, its approval record is invalidated and the commander
@@ -352,10 +352,16 @@ def publish_choice(context, prepared, relaxed_config=None):
     conflict, record, reference = prepared["conflict"], prepared["record"], prepared["reference"]
     again, _ = _standing(context, conflict.ident, record["choice"])
     run, approval = context.run, conflict.approval["dispatch_id"]
+    def apply_resume_inputs():
+        if adopted is not None:
+            run["adopted_config"] = adopted
+        if limit_raise is not None:
+            run["limit_raises"] = [*run["limit_raises"], limit_raise]
+
     if prepared["adopted"]:
-        if relaxed_config is not None:
+        if adopted is not None or limit_raise is not None:
             with context.publish():
-                run["config_snapshot"] = deepcopy(relaxed_config)
+                apply_resume_inputs()
         return
     write_report(context, again)
     path = _choice_path(context, reference["artifact_digest"])
@@ -370,8 +376,7 @@ def publish_choice(context, prepared, relaxed_config=None):
         voided = next(item for item in run["final_history"]
                       if item.get("status") == "approved" and (item.get("review_source") or {}).get("dispatch_id") == approval)
     with context.publish():
-        if relaxed_config is not None:
-            run["config_snapshot"] = deepcopy(relaxed_config)
+        apply_resume_inputs()
         entry["review_conflict"] = dict(reference)
         if rejected and conflict.scope == "task":
             voided.update(status="invalidated", review_conflict=dict(link))

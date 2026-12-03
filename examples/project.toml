@@ -8,6 +8,10 @@
 # 确定性验证命令；run 要求至少一条。换成目标项目自己的测试命令。
 # 每条命令是 { cwd, argv }，两键都必填：argv 不经 shell；cwd 是执行目录，相对仓库根，"." 是根。
 # 工程在子目录时把那个目录写成 cwd（例如 cwd = "app"），不要写 cd 的 shell 脚本；同一 argv 在两个目录是两条命令。
+# 正式验证、准备命令和 worker 经命令 MCP 执行的命令都可从环境读取 HARNESS_RUN_BASE（run 的起点提交）。
+# 固定 argv 中的 "$HARNESS_RUN_BASE" 会按字面传递。可使用 README 中的仓库脚本，或固定 shell 脚本：
+# { cwd = ".", argv = ["/bin/sh", "scripts/check-whitespace.sh"] }
+# { cwd = ".", argv = ["/bin/sh", "-c", 'exec git diff --check "${HARNESS_RUN_BASE:?}"'] }
 commands = [{ cwd = ".", argv = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"] }]
 # 显式开启后，整体验证在仓库之外的全新 detached worktree 中执行。
 fresh_checkout = false
@@ -24,6 +28,8 @@ setup_commands = []
 worker_commands = []
 
 # 按项目覆盖操作者配置里的 runtime 键：只能写已知键，每个键的值整体替换（表和数组不合并）。
+# 上限键只给新 run 设置起始值。启动后，用 resume RUN --limit KEY=VALUE 调高该 run 的上限。
 # [runtime]
+# max_final_rejections = 3  # 恢复键是 final_rejections
 # verify_timeout_seconds = 900
 # claude_max_turns_by_role = { worker = 300 }

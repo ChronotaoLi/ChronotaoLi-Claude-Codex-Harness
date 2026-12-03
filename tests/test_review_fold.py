@@ -8,10 +8,11 @@ from unittest.mock import patch
 from harness import packets, review_progress
 from harness.recovery import run_files
 from harness.review_progress import fold, validate_review_source, verify_history
-from harness.util import HarnessError, read_json, write_json
+from harness.util import EvidenceError, HarnessError, read_json, write_json
 from test_harness import RepoCase, crash_after_save
 import test_derived_approval as derived   # by module: a TestCase imported by name is collected again here
 import test_review_batches as batches
+from test_dispatch_local_keys import index_records
 from test_runtime_changes import ScriptedBackend, finding, finding_key, set_review
 
 
@@ -65,6 +66,41 @@ class FoldTests(unittest.TestCase):
     def admits(*dispatches):
         return lambda entry, approval: entry["review_source"]["dispatch_id"] in dispatches
 
+    def test_same_candidate_restarts_coverage_when_scope_waivers_change(self):
+        findings = [("raised", index, f"issue-{index}") for index in range(70)]
+        before = rows(*findings[:60])
+        rejected = rows(*findings[60:])
+
+        def checked(ident, batch, status):
+            return record(ident, "same", mapping=(batch, {item["key"]: status for item in batch}))
+
+        history = [record("raised", "initial", [blocking(label) for _, _, label in findings]),
+                   checked("approved-before", before, "resolved"),
+                   checked("rejected-before", rejected, "open")]
+        waiver_id = "waiver-1"
+        waived = {("raised", 60): waiver_id}
+        current = (waiver_id,), waived
+
+        def deduction(entry):
+            ident = entry["review_source"]["dispatch_id"]
+            return current if ident.endswith("-after") else ((), {})
+
+        # With ten open issues, the next batch prioritizes the nine survivors,
+        # then fills from the first 51 issues resolved in the previous round.
+        after = rows(*findings[:51], *findings[61:])
+        remaining = rows(*findings[51:60])
+        history.extend([checked("first-after", after, "resolved"), checked("last-after", remaining, "resolved")])
+        result = fold(history, deduction=deduction, current=current)
+        old_key = "same", ()
+        new_key = "same", (waiver_id,)
+        self.assertEqual([step.round_key for step in result.steps],
+                         [("initial", ()), old_key, old_key, new_key, new_key])
+        self.assertEqual(result.steps[-1].waived, {("raised", 60)})
+        self.assertEqual(result.waived, waived)
+        self.assertEqual(result.status["raised", 60], "open")
+        self.assertEqual(len(result.closed[old_key]), 60)
+        self.assertEqual(len(result.closed[new_key]), 69)
+
     def test_counted_follows_the_entry_conclusions_and_resolved_closes_only_its_snapshot(self):
         result = fold(self.history(), check=self.admits("r1", "r2", "r3"))
         counted = [[(judgment.identity[1], judgment.written, judgment.counted) for judgment in step.judgments]
@@ -82,7 +118,7 @@ class FoldTests(unittest.TestCase):
                          [(True, True), (True, True), (True, False), (False, False)])
         self.assertEqual(result.status, {("r1", 0): "open", ("r1", 1): "open", ("r1", 2): "open",
                                          ("r1", 3): "resolved", ("r3", 0): "open"})
-        self.assertEqual(result.closed, {"c2": {("r1", 0), ("r1", 3)}, "c3": set(), "c4": set()})
+        self.assertEqual(result.closed, {("c2", ()): {("r1", 0), ("r1", 3)}, ("c3", ()): set(), ("c4", ()): set()})
         self.assertEqual(result.steps[1].judgments[0].evidence, ["r2 f1"])
         self.assertEqual([row["dispatch_id"] for row in result.keyed], ["r2", "r3", "r4"])
         # Each record's rows name the finding each disposition judged, never the key it was written under.
@@ -120,7 +156,7 @@ class FoldTests(unittest.TestCase):
         self.assertEqual(seen, [("w1", False), ("w2", True)])
         step = result.steps[1]
         self.assertEqual((step.entry["snapshot_digest"], step.entry["attempt"]), ("c2", 2))
-        self.assertEqual((result.status, result.closed), ({("w1", 0): "resolved"}, {"c2": {("w1", 0)}}))
+        self.assertEqual((result.status, result.closed), ({("w1", 0): "resolved"}, {("c2", ()): {("w1", 0)}}))
 
 
 class LedgerFoldTests(RepoCase):
@@ -151,7 +187,8 @@ class LedgerFoldTests(RepoCase):
         self.assertIn("review", kept)
         shell = verify_history(run, task_id, files=files, whole_run=whole_run)
         # Only the shell reads originals: it alone carries their digests, one per authenticated entry.
-        self.assertEqual(fold(history, whole_run=whole_run), replace(shell, digests={}))
+        self.assertEqual(shell.history, tuple(history))
+        self.assertEqual(fold(history, whole_run=whole_run), replace(shell, digests={}, review_records=[], history=()))
         self.assertEqual(set(shell.digests), {step.entry["review_source"]["dispatch_id"] for step in shell.steps})
         step, = [step for step in shell.steps if step.entry is kept]
         self.assertEqual((step.admissible, step.usable, step.raised), (False, False, []))
@@ -164,10 +201,56 @@ class LedgerFoldTests(RepoCase):
         self.assertEqual({(judgment.written, judgment.counted) for judgment in step.judgments},
                          {("open", False), ("resolved", False)})
 
+    def test_a_source_only_invalidated_dispatch_is_indexed_on_the_next_worker(self):
+        _, kept = self.invalidated(derived.CandidateChangeTests.unreadable)
+        backend, _ = self.last
+        packet = batches.calls(backend, role="worker")[3]["packet"]
+        earlier, _, invalidated = index_records(packet)
+        self.assertNotIn("dispositions", earlier)
+        self.assertNotIn("review", kept)
+        latest = packet["latest_prior_review"]
+        self.assertEqual(latest["review_source"], kept["review_source"])
+        self.assertEqual(latest["status"], "invalidated")
+        self.assertNotIn("review", latest)
+        self.assertNotIn("worker_source", latest)
+        self.assertEqual(invalidated, {**kept["review_source"], "attempt": kept["attempt"], "status": "invalidated",
+                                       "diff_artifact": kept["diff_artifact"], "verification": kept["verification"]})
+        for field in ("diff_artifact", "verification"):
+            self.assertEqual(latest[field], invalidated[field])
+        self.assertNotIn("summary", read_json(Path(invalidated["artifact"])))
+
     def test_a_whole_run_history_with_a_left_unqualified_original(self):
         backend, engine, _, _ = self.left(derived.WholeRunLeaveTests.rejects_without_evidence)
         self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
         self.unqualified_step("final", True)
+
+    def test_a_left_rejection_keeps_its_status_and_candidate_evidence_in_the_next_review_index(self):
+        backend, engine, left, _ = self.left(derived.WholeRunLeaveTests.rejects)
+        self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
+        packet = batches.calls(backend, kind="final_review")[1]["packet"]
+        self.assertEqual(index_records(packet), [{**left["review_source"], "status": "left_rejected",
+                                                  **{key: left[key] for key in ("attempt", "head", "diff_artifact",
+                                                                                "verification")}}])
+        for field in ("head", "diff_artifact", "verification"):
+            self.assertEqual(packet["latest_prior_review"][field], index_records(packet)[0][field])
+
+    def test_candidate_reference_copies_must_match_the_frozen_dispatch(self):
+        engine = self.engine()
+        run = engine.start("Implement greet", batches.plan())
+        files = run_files(engine.context)
+        for task_id, whole_run, record, changes in (
+            ("greet", False, run["review_history"]["greet"][0],
+             {"diff_artifact": "", "verification": None, "worker_source": {}, "attempt": True}),
+            ("final", True, run["final_history"][0], {"head": ""}),
+        ):
+            row, = verify_history(run, task_id, files=files, whole_run=whole_run).review_records
+            self.assertEqual(row["verification"], record["verification"])
+            for field, wrong_value in changes.items():
+                with self.subTest(task_id=task_id, field=field), patch.dict(record, {field: wrong_value}):
+                    with self.assertRaises(EvidenceError) as caught:
+                        verify_history(run, task_id, files=files, whole_run=whole_run)
+                    self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                                     ("evidence", "runtime_integrity"))
 
 
 class PacketEvidenceTests(RepoCase):
@@ -204,7 +287,7 @@ class PacketEvidenceTests(RepoCase):
         """Resume once: the stop, the roles whose packet builds began (and "raised" where one stopped), and the
         review dispatches whose originals the history check judged."""
         built, judged = [], []
-        build, admissible = packets.PacketBuilder.runtime_packet, review_progress.findings_admissible
+        build, judgment = packets.PacketBuilder.runtime_packet, review_progress._historical_judgment
 
         def building(service, packet, *, role, kind, task_id):
             built.append(role)
@@ -216,10 +299,11 @@ class PacketEvidenceTests(RepoCase):
 
         def judging(run, entry, *, files):
             judged.append(entry["review_source"]["dispatch_id"])
-            return admissible(run, entry, files=files)
+            return judgment(run, entry, files=files)
         calls, indexes = len(backend.calls), self.indexes(engine)
         with patch.object(packets.PacketBuilder, "runtime_packet", building), \
-                patch.object(review_progress, "findings_admissible", judging), \
+                patch.object(review_progress, "_historical_judgment", judging), \
+                patch.object(packets, "latest_review_view", side_effect=AssertionError("compacted an unchecked history")), \
                 self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
         self.assertEqual(derived.stop_of(caught.exception), ("evidence", "runtime_integrity"))
@@ -249,7 +333,7 @@ class PacketEvidenceTests(RepoCase):
         self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
         packet = backend.calls[calls]["packet"]
         self.assertEqual(backend.calls[calls]["role"], "worker")
-        published = Path(packet["input_evidence_indexes"][packet["prior_dispositions_index"]["input_index"]]["artifact"])
+        published = Path(packet["input_evidence_indexes"][packet["prior_reviews_index"]["input_index"]]["artifact"])
         self.assertIn(published, indexes)
 
     def test_a_changed_original_and_copy_stop_at_source_authentication(self):

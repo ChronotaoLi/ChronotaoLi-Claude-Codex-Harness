@@ -152,7 +152,7 @@ def ledger_stage(run):
     return stage
 
 
-def budget_explanation(run, work):
+def budget_explanation(run):
     entries = run.get('dispatches', [])
     entries = entries if isinstance(entries, list) else []
     unique, duplicate = {}, 0
@@ -172,11 +172,12 @@ def budget_explanation(run, work):
                 continue
             source = record.get('worker_source', {})
             ident = source.get('dispatch_id') if isinstance(source, dict) else None
-            if (ident in workers and workers[ident].get('task_id') == task_id
+            if (isinstance(ident, str) and ident in workers and workers[ident].get('task_id') == task_id
                     and isinstance(source.get('artifact_digest'), str) and len(source['artifact_digest']) == 64):
                 reviewed.add(ident)
             else:
-                unlinked.add((task_id, record.get('artifact')))
+                artifact = record.get('artifact')
+                unlinked.add((task_id, artifact if isinstance(artifact, str) else None))
     from .provider_failures import CODES, EXEMPT
     # Judged worker failures, by the provider code their judgment record carries.
     verdicts = dict.fromkeys((*CODES, 'malformed'), 0)
@@ -197,16 +198,7 @@ def budget_explanation(run, work):
                      and Path(exempt['artifact']).parent.name == entry['id'])
             known = bound and isinstance(kind, str) and kind in exemptions and kind != 'unknown'
             exemptions[kind if known else 'unknown'] += 1
-    config = run.get('config_snapshot', {})
-    limits = config.get('runtime', {}) if isinstance(config, dict) else {}
-    limits = limits if isinstance(limits, dict) else {}
-    def budget(used, key):
-        limit = limits.get(key)
-        valid = type(used) is int and type(limit) is int
-        return {'used': used, 'limit': limit, 'remaining': max(0, limit-used) if valid else None}
     started = sum(type(d.get('pgid')) is int and d['pgid'] > 0 for d in workers.values())
-    shown = {'task_work': {tid: budget(count, 'max_attempts') for tid, count in work.items()},
-             'agent_dispatches': budget(run.get('agent_dispatches'), 'max_agent_dispatches')}
     dimensions = {'actual_worker_invocations': started,
                   'charged_worker_invocations': len(workers),
                   'process_start_unconfirmed': len(workers) - started,
@@ -216,10 +208,8 @@ def budget_explanation(run, work):
                   'duplicate_dispatch_ids': duplicate}
     invalid = dict.fromkeys(('commander', 'worker', 'reviewer'), 0)
     for entry in unique.values():
-        if entry.get('status') == 'invalid' and entry.get('role') in invalid:
-            invalid[entry['role']] += 1
+        role = entry.get('role')
+        if entry.get('status') == 'invalid' and isinstance(role, str) and role in invalid:
+            invalid[role] += 1
     dimensions['invalid_outputs'] = invalid
-    return {'dimensions': dimensions,
-            'limits': shown,
-            'evidence_basis': 'recorded_ledger_links_not_revalidated_artifacts',
-            'acceptance_basis': 'accepted_tasks', 'recovery_command': 'status ' + str(run.get('id'))}
+    return {'dimensions': dimensions}

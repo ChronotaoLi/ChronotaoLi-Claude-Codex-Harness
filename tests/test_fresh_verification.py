@@ -4,12 +4,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from harness import git
 from harness.config import Config
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, walk_exit
+from test_harness import RepoCase, ROOT, walk_exit, approve_first_plan, assert_stop, crash_after_save
 from test_runtime_changes import ScriptedBackend
 
 
@@ -70,8 +71,10 @@ class FreshVerificationTests(RepoCase):
         backend = ScriptedBackend(self.helper_worker)
         engine = self.engine(backend)
         # The failure is decided by the commander; the demo commander asks.
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", source={
+            "task_id": "final", "request_id": engine.run["decision_requests"][-1]["id"]})
         trigger = [c for c in backend.calls if c["kind"] == "decide"][-1]["packet"]["trigger"]
         self.assertEqual(trigger["final_review"]["status"], "verification_failed")
         self.assertEqual(set(engine.run["accepted"]), {"greet"})
@@ -115,6 +118,48 @@ class FreshVerificationTests(RepoCase):
         self.assertEqual(setup_evidence[0]["phase"], "setup")
         self.assertEqual(len(self.final_checks(result)), 2)
 
+    def test_resume_reclaims_saved_successful_round_before_review(self):
+        removals = []
+        git_process = git.git_process
+
+        def record_removal(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                removals.append(args[2])
+            return git_process(repo, *args, **kwargs)
+
+        def check_reclaimed_checkout(backend, kwargs, packet, result):
+            if kwargs["kind"] == "final_review":
+                checkout = read_json(artifact)["worktree"]
+                self.assertEqual(removals, [checkout])
+                self.assertFalse(Path(checkout).exists())
+                receipt = read_json(artifact.with_name("cleanup.json"))
+                self.assertEqual((receipt["status"], receipt["by"]), ("removed", "runtime"))
+
+        backend = ScriptedBackend(check_reclaimed_checkout)
+        engine = self.engine(backend)
+        interrupt, reached = crash_after_save(engine, lambda run: (
+            bool(run["final_history"]) and run["final_history"][-1]["phase"] == "reviewing"))
+        with patch.object(git, "git_process", side_effect=record_removal):
+            with interrupt, self.assertRaises(KeyboardInterrupt):
+                engine.start("Implement greet", self.plan())
+            self.assertTrue(reached["fired"])
+            held = read_json(engine.directory / "state.json")
+            [attempt] = held["final_history"]
+            [verification] = attempt["verification_rounds"]
+            self.assertEqual(verification["status"], "completed")
+            [artifact] = self.checkout_artifacts(engine)
+            checkout = Path(read_json(artifact)["worktree"])
+            self.assertTrue(checkout.exists())
+            self.assertFalse(artifact.with_name("cleanup.json").exists())
+            self.assertEqual(removals, [])
+
+            completed = self.engine(backend).resume(held["id"])
+            self.assertEqual(completed["status"], "completed")
+            self.assertEqual(completed["final_history"][0]["verification_rounds"], [verification])
+            self.assertEqual(self.final_checks(completed), self.final_checks(held))
+            self.assertEqual(self.engine(backend).resume(held["id"])["result"], completed["result"])
+            self.assertEqual(removals, [str(checkout)])
+
     def assert_reclaims_checkout_using_state(self, state):
         def worker_journal(backend, kwargs, packet, result):
             if kwargs["role"] == "worker":
@@ -150,8 +195,9 @@ class FreshVerificationTests(RepoCase):
             "from pathlib import Path; Path('hello.py').write_text('tampered')"]}]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "依赖准备.*修改.*受检文件"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "checks_modified_files", data={"scope": "final", "phase": "setup"})
         self.assertEqual(engine.run["status"], "blocked")
         self.assertEqual(engine.run["final_history"][-1]["phase"], "verifying")
         self.assertFalse(any(call["kind"] == "final_review" for call in backend.calls))
@@ -168,8 +214,9 @@ class FreshVerificationTests(RepoCase):
         self.config.data["runtime"]["max_attempts"] = 1
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed", data={"attempt": 1})
         first_artifact = self.checkout_artifacts(engine)[0]
         first = read_json(first_artifact)
         self.assertEqual(first["status"], "setup_failed")
@@ -192,14 +239,17 @@ class FreshVerificationTests(RepoCase):
         self.assertEqual(read_json(first_artifact), first)
 
     def test_final_reviewer_service_recovery_reuses_finished_fresh_verification(self):
+        failure = HarnessError("Reviewer service unavailable")
+
         def fail_once(backend, kwargs, packet, result):
             if kwargs["kind"] == "final_review" and sum(call["kind"] == "final_review" for call in backend.calls) == 1:
-                raise HarnessError("Reviewer service unavailable")
+                raise failure
 
         backend = ScriptedBackend(fail_once)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "Reviewer service unavailable"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        self.assertIs(caught.exception, failure)
         before = self.final_checks(engine.run)
         artifacts = self.checkout_artifacts(engine)
         self.assertEqual(len(artifacts), 1)
@@ -222,8 +272,9 @@ class FreshVerificationTests(RepoCase):
         ]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed", data={"attempt": 1})
         self.assertFalse(sentinel.exists())
         self.assertFalse(any(call["kind"] == "final_review" for call in backend.calls))
         first_artifact = self.checkout_artifacts(engine)[0]
@@ -264,8 +315,10 @@ class FreshVerificationTests(RepoCase):
             "file = source / 'hello.py'; file.write_text(file.read_text() + '# source modified by setup\\n')"]}]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "原工作树发生变化"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
+        self.assertTrue((engine.worktree / "hello.py").read_text().endswith("# source modified by setup\n"))
         self.assertEqual(engine.run["status"], "blocked")
         self.assertFalse(any(call["kind"] == "final_review" for call in backend.calls))
 
@@ -278,9 +331,11 @@ class FreshVerificationTests(RepoCase):
                         {**saved, "setup_commands": [{"cwd": ".", "argv": [sys.executable, "-c", "pass"]}]}]
         for verification in alternatives:
             self.config.data["verification"] = verification
-            with self.subTest(verification=verification), self.assertRaisesRegex(HarnessError, "配置已改变"):
-                self.engine(backend).resume(engine.run["id"], approve_plan=True)
-            self.assertEqual(backend.calls, [])
+            with self.subTest(verification=verification):
+                with self.assertRaises(HarnessError) as caught:
+                    approve_first_plan(self.engine(backend), engine.run["id"])
+                assert_stop(self, caught.exception, "config_mismatch", "immutable_config")
+                self.assertEqual(backend.calls, [])
 
     def test_normal_verification_exposes_a_bounded_ignored_listing_without_claiming_content_coverage(self):
         self.config.data["verification"]["fresh_checkout"] = False

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from harness.context import compose, ContextCapacityError, prompt_json
-from harness.input_projection import project_history, project_commands, validate_indexes
+from harness.input_projection import project_history, project_commands, publish_index, require_verification_projection, validate_indexes
 from harness import stops
 from harness.util import EvidenceError, HarnessError
 
@@ -86,6 +86,38 @@ class InputProjectionTests(unittest.TestCase):
         with self.assertRaises(HarnessError):
             project_history(packet, self.root)
         self.assertEqual(path.read_bytes(), b'{}')
+
+    def test_frozen_verification_requires_exact_command_and_result_evidence(self):
+        command = {'cwd': '.', 'argv': ['python3', '-c', 'pass']}
+        another = {'cwd': 'tools', 'argv': command['argv']}
+        record = {'id': rule5_id(command), 'command': command}
+        original = [{'command': command, 'exit_code': 0}]
+        packet = {'verification': [{'command': ref(command), 'exit_code': 0}], 'exact_command_catalog': [record]}
+        require_verification_projection(self.root, packet, original)
+        mismatches = {
+            'no catalog': {'verification': packet['verification']},
+            'missing entry': {**packet, 'exact_command_catalog': []},
+            'mismatched id': {**packet, 'exact_command_catalog': [{**record, 'command': another}]},
+            'different command': {**packet, 'verification': [{'command': ref(another), 'exit_code': 0}],
+                                  'exact_command_catalog': [{'id': rule5_id(another), 'command': another}]},
+            'different unprojected command': {'verification': [{'command': another, 'exit_code': 0}]},
+            'different numeric type': {**packet, 'verification': [{'command': ref(command), 'exit_code': False}]},
+        }
+        for name, mismatch in mismatches.items():
+            with self.subTest(name=name), self.assertRaises(HarnessError):
+                require_verification_projection(self.root, mismatch, original)
+        index = publish_index(self.root, [record])
+        digest = index['artifact_digest']
+        external = {**packet, 'exact_command_catalog': {'input_index': digest, 'count': 1},
+                    'input_evidence_indexes': {digest: index}}
+        require_verification_projection(self.root, external, original)
+        for state in ('changed', 'missing'):
+            if state == 'changed':
+                Path(index['artifact']).write_text('{}')
+            else:
+                Path(index['artifact']).unlink()
+            with self.subTest(state=state), self.assertRaises(HarnessError):
+                require_verification_projection(self.root, external, original)
 
     def test_long_exact_commands_are_retrievable_without_changing_source_grants(self):
         argv = {'cwd': '.', 'argv': ['python3', '-c', 'long exact command ' * 2000]}

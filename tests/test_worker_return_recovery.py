@@ -7,17 +7,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from harness import stops, worker_returns
+from harness import limits, stops, worker_returns
 from harness.adapters import CLIBackend, DemoBackend
 from harness.process_runtime import ProcessOutcome
 from harness.recovery import worker_recovery_context
 from harness.util import HarnessError, ProcessTimeout, json_bytes, read_json, write_json
 from harness.worker_returns import SOURCES, inspect_return, validate_return_evidence
-from test_harness import RepoCase, ROOT, walk_exit
+from test_harness import assert_stop, RepoCase, ROOT, walk_exit
 import test_worker_receipts as receipt_tests
 import test_terminal_capture_recovery as terminal_tests
 
@@ -113,8 +115,9 @@ class WorkerReturnClassificationTests(unittest.TestCase):
                     source: hashlib.sha256((job / source).read_bytes()).hexdigest() if (job / source).exists() else None
                     for source in SOURCES})
                 validate_return_evidence(job, record)
-                with self.assertRaisesRegex(HarnessError, 'invalid worker return evidence record'):
+                with self.assertRaises(HarnessError) as caught:
                     validate_return_evidence(job, {**record, 'capture': {'provider': 'claude', 'mode': 'legacy_json'}})
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity")
 
 
     def test_json_bytes_match_published_bytes(self):
@@ -172,8 +175,10 @@ class WorkerReturnRecoveryTests(RepoCase):
         with self.assertRaises(KeyboardInterrupt):
             engine.start('Implement greet', self.plan())
         first = engine.run['dispatches'][-1]
-        with self.assertRaisesRegex(HarnessError, '无法确认'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                    source={"dispatch_id": first["id"]})
         self.assertEqual(backend.calls, 1)
         run = engine.resume(engine.run['id'], confirm_exited=[first['id']])
         self.assertEqual(run['status'], 'completed')
@@ -193,14 +198,16 @@ class WorkerReturnRecoveryTests(RepoCase):
                 return result
         engine = self.engine(Invalid())
         # Each semantic rejection spends one attempt; scheduling continues to the limit.
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         limit = self.config.data['runtime']['max_attempts']
         self.assertEqual(engine.run['attempts']['greet'], limit)
         self.assertFalse(engine.run['worker_receipts'])
         self.assertFalse(engine.run['accepted'])
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         workers = [d for d in engine.run['dispatches'] if d['role'] == 'worker']
         self.assertEqual(len(workers), limit)
         self.assertTrue(all(d['worker_receipt_consumed'] == 'result_rejected' and d['status'] == 'invalid'
@@ -228,9 +235,11 @@ class WorkerReturnRecoveryTests(RepoCase):
         original = deepcopy(engine.run['worker_recovery']['greet'])
         timed_out = next(d for d in engine.run['dispatches'] if d['id'] == original['dispatch_id'])
         self.assertEqual(process_facts(timed_out), ('timeout', True, 'timeout', True, -9))
-        with patch.object(engine.services.tasks, 'task_attempt', side_effect=HarnessError('stop before new work')):
-            with self.assertRaisesRegex(HarnessError, 'stop before new work'):
+        failure = HarnessError('stop before new work')
+        with patch.object(engine.services.tasks, 'task_attempt', side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 engine.resume(engine.run['id'])
+        self.assertIs(caught.exception, failure)
         self.assertEqual(engine.run['worker_recovery']['greet'], original)
         # The timeout stays on the failed entry after the retry retired it as a provider failure,
         # and the recovery projection reads it from there.
@@ -257,8 +266,10 @@ class WorkerReturnRecoveryTests(RepoCase):
             engine.start('Implement greet', self.plan())
         first = engine.run['dispatches'][-1]
         self.assertFalse(first['exit_confirmed'])
-        with self.assertRaisesRegex(HarnessError, '进程组仍存在'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                    source={"dispatch_id": first["id"]})
         self.assertEqual(engine.run['attempts']['greet'], 1)
         backend.release()
         run = engine.resume(engine.run['id'])
@@ -266,7 +277,7 @@ class WorkerReturnRecoveryTests(RepoCase):
         self.assertEqual(run['attempts']['greet'], 2)
         self.assertEqual(run['dispatches'][0]['worker_return_evidence']['state'], 'retryable')
 
-    def test_worker_timeout_with_empty_output_is_retried_by_plain_resume(self):
+    def test_worker_timeout_with_empty_output_is_retried_with_the_listed_limit(self):
         """The JSON-mode counterpart of the stream timeout dead end: a real child times out."""
         stub_provider_clis(self)
         self.config.data['runtime']['agent_timeout_seconds'] = 1
@@ -279,21 +290,25 @@ class WorkerReturnRecoveryTests(RepoCase):
                     self.first = False
                     cli = CLIBackend(config, repo / '.harness')
                     cli.command = lambda *args: [sys.executable, '-c', 'import time; time.sleep(30)']
+                    # The adapter and the failure judgment must use the durable invocation value.
+                    config.data['runtime']['agent_timeout_seconds'] = 60
                     return cli.invoke(**kwargs)
                 return super().invoke(**kwargs)
         backend = TimeoutOnce()
         engine = self.engine(backend)
         with self.assertRaises(ProcessTimeout):
             engine.start('Implement greet', self.plan())
+        config.data['runtime']['agent_timeout_seconds'] = 1
         first = engine.run['dispatches'][-1]
+        self.assertEqual(first['call_limits']['agent_timeout_seconds'], 1)
         self.assertEqual(first['worker_receipt_consumed'], 'provider_failure')  # judged at once, before any resume
         job = engine.directory / 'dispatches' / first['id']
         self.assertEqual((job / 'process.stdout').read_bytes(), b'')
         self.assertFalse((job / 'capture-manifest.json').exists())
-        self.assertEqual(engine.run['stop']['data']['limit_seconds'], 1)
-        # Row agent-timeout: the listed plain resume is a new counted attempt.
+        self.assertEqual(engine.run['stop']['data']['limit'], 1)
+        # Row agent-timeout: the listed --limit exit is a new counted attempt.
         run = walk_exit(self, engine.directory, ('budget', 'agent_timeout'), backend=backend,
-                        expect_status='completed')
+                        expect_status='completed', choose=1)
         self.assertEqual(run['attempts'], {'greet': 2})
         entry = run['dispatches'][0]
         self.assertEqual((entry['worker_return_evidence']['state'], entry['worker_return_evidence']['reason']),
@@ -306,6 +321,44 @@ class WorkerReturnRecoveryTests(RepoCase):
         verdicts = status_summary(run)['budget_explanation']['dimensions']['worker_failure_verdicts']
         self.assertEqual(verdicts['agent_timeout'], 1)
 
+    def test_deadline_exhausted_during_adapter_preparation_has_a_timeout_exit(self):
+        stub_provider_clis(self)
+        self.config.data["runtime"]["agent_timeout_seconds"] = 7
+
+        class TimeoutBeforeLaunch(DemoBackend):
+            first = True
+
+            def invoke(backend, **kwargs):
+                if kwargs["role"] != "worker" or not backend.first:
+                    return super().invoke(**kwargs)
+                backend.first = False
+                cli = CLIBackend(self.config, self.repo / ".harness")
+                never_started = kwargs["job"] / "started"
+                # Expire the deadline in adapter preparation. The real supervisor
+                # should retain an outcome without starting this command.
+                def command(*args):
+                    return [sys.executable, "-c", f"from pathlib import Path; Path({str(never_started)!r}).touch()"]
+
+                cli.command = command
+                expired = time.monotonic() - 60
+                with patch("harness.adapters.time", SimpleNamespace(monotonic=lambda: expired)):
+                    return cli.invoke(**kwargs)
+
+        backend = TimeoutBeforeLaunch()
+        engine = self.engine(backend)
+        with self.assertRaises(ProcessTimeout):
+            engine.start("Implement greet", self.plan())
+        first = engine.run["dispatches"][-1]
+        job = engine.directory / "dispatches" / first["id"]
+        outcome = read_json(job / "process.outcome.json")
+        self.assertEqual((outcome["termination_reason"], outcome["started"], outcome["exit_confirmed"]),
+                         ("timeout", False, True))
+        self.assertFalse((job / "started").exists())
+        self.assertEqual(engine.run["stop"]["data"]["limit"], 7)
+        run = walk_exit(self, engine.directory, ("budget", "agent_timeout"), backend=backend,
+                        expect_status="completed", choose=1)
+        self.assertEqual(run["dispatches"][1]["call_limits"]["agent_timeout_seconds"], 14)
+
     def test_unsealed_result_cannot_be_deleted_to_turn_into_retry(self):
         class ReturnedThenInterrupted(DemoBackend):
             def invoke(self, **kwargs):
@@ -317,22 +370,28 @@ class WorkerReturnRecoveryTests(RepoCase):
         with self.assertRaises(KeyboardInterrupt):
             engine.start('Implement greet', self.plan())
         first = engine.run['dispatches'][-1]
-        with self.assertRaisesRegex(HarnessError, 'before immutable seal'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'], confirm_exited=[first['id']])
+        assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         entry = engine.run['dispatches'][0]
         self.assertEqual(entry['worker_return_evidence']['state'], 'returned')
         self.assertIn('before immutable seal', entry['error'])
         self.assertEqual(engine.run['stop']['data']['detail'], stops.bounded(entry['error']))
         (engine.directory / 'dispatches' / first['id'] / 'response.json').unlink()
-        with self.assertRaisesRegex(HarnessError, 'return evidence changed'):
+        ledger = engine.directory / 'state.json'
+        before = ledger.read_bytes()
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "load_integrity")
+        self.assertEqual(ledger.read_bytes(), before)
         self.assertEqual(engine.run['attempts']['greet'], 1)
 
     def test_sealed_replay_records_candidate_error_without_new_dispatch(self):
         engine = receipt_tests.WorkerReceiptTests.interrupted(self, 'after_seal')
         (engine.worktree / 'hello.py').write_text('tampered = True\n')
-        with self.assertRaisesRegex(HarnessError, 'candidate changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
         worker = engine.run['dispatches'][-1]
         self.assertIn('candidate changed', worker['error'])
         self.assertEqual(engine.run['stop']['data']['detail'], stops.bounded(worker['error']))
@@ -343,6 +402,7 @@ class WorkerReturnRecoveryTests(RepoCase):
         script = r'''
 import json, os, signal, sys
 from pathlib import Path
+from types import SimpleNamespace
 from harness.adapters import CLIBackend, DemoBackend
 from harness.config import Config
 from harness.runtime import Runtime
@@ -350,6 +410,8 @@ from harness.util import HarnessError, read_json
 root, repo, boundary = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 config = Config.load(root / 'harness.toml')
 config.data['verification']['commands'] = [{'cwd': '.', 'argv': [sys.executable, '-m', 'unittest', '-v']}]
+if boundary == 'timeout':
+    config.data['runtime']['agent_timeout_seconds'] = 1
 if boundary == 'before_publication':
     # The child's complete terminal is in process.stdout; nothing derived from it is published.
     def killed(self, job, provider):
@@ -365,6 +427,8 @@ class Stub(DemoBackend):
         program = ('import json; print(' + repr(json.dumps(terminal)) + ', flush=True)')
         if boundary == 'no_output':
             program = 'import sys; sys.exit(1)'
+        if boundary == 'timeout':
+            program = 'import time; time.sleep(15)'
         if boundary == 'truncated':
             program = 'print(\'{"type":"result","subtype":"succ\', end="", flush=True)'
         if boundary == 'quota':
@@ -376,7 +440,7 @@ class Stub(DemoBackend):
             return cli.invoke(**kwargs)
         except HarnessError:
             # Killed after the adapter's verdict, before any judgment is saved.
-            if boundary in ('no_output', 'truncated', 'quota'):
+            if boundary in ('no_output', 'truncated', 'quota', 'timeout'):
                 os.kill(os.getpid(), signal.SIGKILL)
             raise
 Runtime(config, repo, backend=Stub()).start('Implement greet', read_json(root / 'examples/plan.json'))
@@ -394,9 +458,11 @@ Runtime(config, repo, backend=Stub()).start('Implement greet', read_json(root / 
         run, directory = self.crash_controller('no_output')
         engine = self.engine()
         # Observe the atomic successor before the next task can erase recovery.
-        with patch.object(engine.services.tasks, 'task_attempt', side_effect=HarnessError('stop before new work')):
-            with self.assertRaisesRegex(HarnessError, 'stop before new work'):
+        failure = HarnessError('stop before new work')
+        with patch.object(engine.services.tasks, 'task_attempt', side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 engine.resume(run['id'])
+        self.assertIs(caught.exception, failure)
         saved = read_json(directory / 'state.json')
         self.assertFalse(saved['worker_receipts'])
         self.assertEqual(saved['worker_recovery']['greet']['dispatch_id'], run['dispatches'][0]['id'])
@@ -404,6 +470,25 @@ Runtime(config, repo, backend=Stub()).start('Implement greet', read_json(root / 
         result = engine.resume(run['id'])
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(result['attempts']['greet'], 2)
+
+    def test_controller_death_after_timeout_retains_spent_limits_and_judgment(self):
+        stub_provider_clis(self)
+        run, directory = self.crash_controller('timeout')
+        first = run['dispatches'][0]
+        self.assertNotIn('worker_return_evidence', first)
+        self.assertEqual(first['call_limits']['agent_timeout_seconds'], 1)
+        self.config.data['runtime']['agent_timeout_seconds'] = 1
+        run['limit_raises'].append(limits.prepare(run, {'agent_timeout_seconds': 30}))
+        write_json(directory / 'state.json', run)
+
+        result = self.engine().resume(run['id'])
+        self.assertEqual(result['status'], 'completed')
+        retired, successor = [entry for entry in result['dispatches'] if entry['role'] == 'worker']
+        self.assertEqual(retired['id'], first['id'])
+        self.assertEqual(retired['call_limits'], first['call_limits'])
+        self.assertEqual(retired['worker_return_evidence']['provider'], {'code': 'agent_timeout', 'http_status': None})
+        self.assertEqual(successor['call_limits']['agent_timeout_seconds'], 30)
+        self.assertEqual(result['attempts'], {'greet': 2})
 
     def test_controller_death_after_quota_failure_reaches_the_same_exemption(self):
         """Window A (spec-5 3.5): killed after the adapter raised, before the failure was even recorded."""
@@ -430,8 +515,9 @@ Runtime(config, repo, backend=Stub()).start('Implement greet', read_json(root / 
         self.assertFalse((job / 'provider-result.json').exists())
         engine = self.engine()
         for confirm in ([worker['id']], ()):
-            with self.assertRaisesRegex(HarnessError, 'before immutable seal'):
+            with self.assertRaises(HarnessError) as caught:
                 engine.resume(run['id'], confirm_exited=confirm)
+            assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         entry = engine.run['dispatches'][0]
         self.assertEqual((entry['worker_return_evidence']['state'], entry['worker_return_evidence']['reason']),
                          ('returned', 'non-error or ambiguous direct JSON output'))
@@ -504,10 +590,14 @@ Runtime(config, repo, backend=Stub()).start('Implement greet', read_json(root / 
                 return super().invoke(**kwargs)
         backend = ErrorOnce()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, 'CLI exit=1'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', self.plan())
-        self.assertEqual(engine.run['stop']['data']['provider'], 'claude')
+        worker = engine.run['dispatches'][0]
+        assert_stop(self, caught.exception, "provider_failure", "invocation_failed",
+                    source={"dispatch_id": worker["id"], "task_id": "greet"}, data={"provider": "claude"})
+        self.assertEqual(worker['process_outcome']['exit_code'], 1)
         # Row provider-failed: the listed plain resume is a new counted attempt.
+        self.assertEqual(stops.project_ledger(engine.run)['exits'], [f"resume {engine.run['id']}"])
         run = walk_exit(self, engine.directory, ('provider_failure', 'invocation_failed'), backend=backend,
                         expect_status='completed')
         self.assertEqual(run['attempts']['greet'], 2)

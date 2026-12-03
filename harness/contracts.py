@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import PurePosixPath
 
 from . import git
-from .commands import CWD_MAX_CHARS, command_key, validate_commands
+from .commands import CWD_MAX_CHARS, validate_commands
 from .util import HarnessError, fold_name
 
 
@@ -181,6 +181,13 @@ class ScopeExtensionRequired(HarnessError):
                          + json.dumps(self.gaps, ensure_ascii=False))
 
 
+def _shared_field_schema(properties):
+    values = list(properties.values())
+    if len(values) >= 2 and all(value == values[0] for value in values[1:]):
+        return values[0]
+    return None
+
+
 def output_constraints(schema, path="response"):
     """Derive the local constraints omitted from the providers' schema subset.
 
@@ -192,11 +199,12 @@ def output_constraints(schema, path="response"):
     if schema.get("minLength", 0):
         bounds["non_blank"] = True
     result = [{"path": path, **bounds}] if bounds else []
-    values = list(schema.get("properties", {}).values())
-    if len(values) >= 2 and all(value == values[0] for value in values[1:]):
-        result.extend(output_constraints(values[0], f"{path}.*"))
+    properties = schema.get("properties", {})
+    shared = _shared_field_schema(properties)
+    if shared is not None:
+        result.extend(output_constraints(shared, f"{path}.*"))
     else:
-        for key, field in schema.get("properties", {}).items():
+        for key, field in properties.items():
             result.extend(output_constraints(field, f"{path}.{key}"))
     if "items" in schema:
         result.extend(output_constraints(schema["items"], f"{path}[]"))
@@ -251,7 +259,7 @@ def review_output_constraints(schema, proposed_keys, task_ids, constraint_ids):
 
 
 def validate_structure(value, schema, path="response"):
-    """Check types, enums and exact object fields; bounds are checked separately."""
+    """Check types, enums and exact object fields."""
     expected = {"object": dict, "array": list, "string": str, "integer": int}[schema["type"]]
     if not isinstance(value, expected) or (expected is int and type(value) is not int):
         raise HarnessError(f"{path}: expected {schema['type']}")
@@ -268,33 +276,60 @@ def validate_structure(value, schema, path="response"):
             validate_structure(item, schema["items"], f"{path}[{i}]")
 
 
-def _validate_format(value, schema, path):
-    if schema["type"] == "string":
-        if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", float("inf")):
-            raise HarnessError(f"{path}: string length exceeds permitted bounds")
-        if schema.get("minLength", 0) and not value.strip():
-            raise HarnessError(f"{path}: string must not be blank")
-        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
-            raise HarnessError(f"{path}: invalid identifier")
-    if schema["type"] == "object":
-        for key, field in schema["properties"].items():
-            if key in value:
-                _validate_format(value[key], field, f"{path}.{key}")
-    if schema["type"] == "integer":
-        if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
-            raise HarnessError(f"{path}: integer exceeds permitted bounds")
-    if schema["type"] == "array":
-        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", float("inf")):
-            raise HarnessError(f"{path}: array length exceeds permitted bounds")
-        if schema.get("uniqueItems") and any(item in value[:i] for i, item in enumerate(value)):
-            raise HarnessError(f"{path}: duplicate entries")
-        for i, item in enumerate(value):
-            _validate_format(item, schema["items"], f"{path}[{i}]")
+def format_errors(value, schema, path="response"):
+    """Group violations in traversal order after the output's structure has been checked."""
+    groups = {}
+
+    def collect(value, schema, path, constraint_path):
+        def record(reason):
+            first, count = groups.get((constraint_path, reason), (path, 0))
+            groups[constraint_path, reason] = (first, count + 1)
+
+        kind = schema["type"]
+        if kind == "string":
+            minimum = schema.get("minLength", 0)
+            if not minimum <= len(value) <= schema.get("maxLength", float("inf")):
+                record("string length exceeds permitted bounds")
+            if minimum and len(value) >= minimum and not value.strip():
+                record("string must not be blank")
+            if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
+                record("invalid identifier")
+        elif kind == "object":
+            properties = schema["properties"]
+            shared = _shared_field_schema(properties) is not None
+            for key, field in properties.items():
+                if key in value:
+                    constraint_key = "*" if shared else key
+                    collect(value[key], field, f"{path}.{key}", f"{constraint_path}.{constraint_key}")
+        elif kind == "integer":
+            if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
+                record("integer exceeds permitted bounds")
+        elif kind == "array":
+            if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", float("inf")):
+                record("array length exceeds permitted bounds")
+            if schema.get("uniqueItems"):
+                # Structure validation restricts items to JSON types. Sorting keys
+                # gives equal objects the same representation regardless of input order.
+                keys = {json.dumps(item, sort_keys=True, ensure_ascii=False) for item in value}
+                if len(keys) != len(value):
+                    record("duplicate entries")
+            for index, item in enumerate(value):
+                collect(item, schema["items"], f"{path}[{index}]", f"{constraint_path}[]")
+
+    collect(value, schema, path, path)
+    errors = []
+    for (constraint_path, reason), (first, count) in groups.items():
+        error = f"{first}: {reason}"
+        if count > 1:
+            error += f"（同一约束 {constraint_path} 共 {count} 处）"
+        errors.append(error)
+    return errors
 
 
 def validate(value, schema, path="response"):
     validate_structure(value, schema, path)
-    _validate_format(value, schema, path)
+    if errors := format_errors(value, schema, path):
+        raise HarnessError("；".join(errors))
 
 
 def validate_commit_message(message, state_root):
@@ -360,10 +395,10 @@ def quote_matches(quote, text):
     return needle in source if len(needle) >= QUOTE_MIN_CHARS else bool(needle) and needle == source
 
 
-def basis_path_error(path):
+def basis_path_error(path, *, field="basis.ref"):
     """Why ``path`` is not a canonical repository-relative path a basis may name, or None.
 
-    The rule of evidence_requirements, plus no NUL; checked before any Git process starts. A Git file name that is
+    Also used for plan evidence requirements, before any Git process starts. A Git file name that is
     not UTF-8 keeps its bytes as escaped surrogates (os.fsdecode), and a path is taken only in the one spelling
     os.fsdecode gives its bytes: an escaped spelling of decodable bytes names the same tree entry while the rules
     below, which compare characters, would not see the name it decodes to.
@@ -373,11 +408,11 @@ def basis_path_error(path):
     except UnicodeEncodeError:
         canonical = False
     if not canonical:
-        return f"basis.ref {path!r} 不是文件名字节的规范写法（能按 UTF-8 解码的字节必须写成解码后的字符）"
+        return f"{field} {path!r} 不是文件名字节的规范写法（能按 UTF-8 解码的字节必须写成解码后的字符）"
     parts = PurePosixPath(path).parts
     if (not parts or "\0" in path or PurePosixPath(path).is_absolute() or ".." in parts
             or path != str(PurePosixPath(path)) or "\\" in path or any(git.protected_name(part) for part in parts)):
-        return f"basis.ref {path!r} 不是规范的仓库相对路径（相对、无 ..、无反斜杠、无受保护段、无 NUL）"
+        return f"{field} {path!r} 不是规范的仓库相对路径（相对、无 ..、无反斜杠、无受保护段、无 NUL）"
     return None
 
 
@@ -455,7 +490,7 @@ def basis_error(basis, sources):
 def review_output_errors(result):
     """What a review's output alone violates, read from no source: every blocking finding has evidence, resolved and
     open dispositions have evidence, and not_checked stands only beside a reason to rework (a blocking finding or an
-    open row). Each violation is named with its path and reason."""
+    open row)."""
     errors, blocking = [], False
     for index, finding in enumerate(result["findings"]):
         if finding["severity"] == "blocking":
@@ -482,17 +517,15 @@ def review_basis_errors(result, sources):
 def validate_review(result, schema, sources):
     """The whole review contract except the optional memory approvals; ``sources`` are its bases' (review_sources).
 
-    The output's own checks are reported with its first bound error, so one redo can fix both; the bases are read
+    The output's own checks are reported with its format errors so one redo can fix both. The bases are read
     only within the bounds, so no unbounded field reaches a process.
     """
     core, contract = core_value(result, REVIEW_OPTIONAL), core_schema(schema, REVIEW_OPTIONAL)
     validate_structure(core, contract)
-    try:
-        _validate_format(core, contract, "response")
-    except HarnessError as error:
-        errors = [str(error), *review_output_errors(core)]
-    else:
-        errors = [*review_output_errors(core), *review_basis_errors(core, sources)]
+    bounds = format_errors(core, contract)
+    errors = [*bounds, *review_output_errors(core)]
+    if not bounds:
+        errors.extend(review_basis_errors(core, sources))
     if errors:
         raise HarnessError("；".join(errors))
     return result
@@ -515,7 +548,8 @@ def validate_work_core(result, schema, state_root):
 
 def validate_work_bounds(result, schema):
     """Length, count, pattern and range bounds of a worker result's core (work_core_value)."""
-    _validate_format(work_core_value(result), core_schema(schema, WORK_OPTIONAL), "response")
+    if errors := format_errors(work_core_value(result), core_schema(schema, WORK_OPTIONAL)):
+        raise HarnessError("；".join(errors))
 
 
 class Judgment:
@@ -583,12 +617,15 @@ def judge_work(result, schema, state_root):
 
 
 def validate_required_commands(task):
+    fields = [(f"task.{key}", task.get(key, [])) for key in ("required_commands", "self_checks")]
+    for path, commands in fields:
+        validate_structure(commands, REQUIRED_COMMANDS, path)
+    errors = [error for path, commands in fields for error in format_errors(commands, REQUIRED_COMMANDS, path)]
+    if errors:
+        raise HarnessError("；".join(errors))
     result = []
-    for field in ("required_commands", "self_checks"):
-        commands = task.get(field, [])
-        validate_structure(commands, REQUIRED_COMMANDS, "task." + field)
-        validate_commands(commands, "task." + field)
-        _validate_format(commands, REQUIRED_COMMANDS, "task." + field)
+    for path, commands in fields:
+        validate_commands(commands, path)
         result.extend(command for command in commands if command not in result)
     return result
 
@@ -596,6 +633,19 @@ def validate_required_commands(task):
 def validate_plan(plan):
     validate_structure(plan, PLAN)
     tasks = plan["tasks"]
+    errors = format_errors(plan, PLAN)
+    try:
+        _validate_plan_semantics(tasks)
+    except HarnessError as error:
+        if not errors:
+            raise
+        raise HarnessError("；".join([str(error), *errors])) from error
+    if errors:
+        raise HarnessError("；".join(errors))
+    return tasks
+
+
+def _validate_plan_semantics(tasks):
     ids = [t["id"] for t in tasks]
     # Task IDs name evidence directories (verification/tasks/<id>, preflight/<id>): IDs one
     # filesystem may resolve to one entry are duplicates, judged by name on every platform.
@@ -603,56 +653,37 @@ def validate_plan(plan):
     for ident in ids:
         spellings.setdefault(fold_name(ident), []).append(ident)
     clashes = [group for group in spellings.values() if len(group) > 1]
-    if not tasks or clashes:
-        raise HarnessError("计划必须至少有 1 个任务，且 ID 唯一（不区分大小写等折叠后比较）"
-                           + (f"：重复的 ID {clashes}" if clashes else ""))
+    if clashes:
+        raise HarnessError(f"计划必须至少有 1 个任务，且 ID 唯一（不区分大小写等折叠后比较）：重复的 ID {clashes}")
     reserved = sorted(set(ids) & set(RESERVED_TASK_IDS))
     if reserved:
         raise HarnessError(f"任务 ID 不得使用保留名：{reserved}")
     for task in tasks:
-        commands = task.get("required_commands", [])
-        validate_commands(commands, "task.required_commands")
-        # Changing prerequisites is a plan correction, not a text format repair.
-        if len(commands) > REQUIRED_COMMANDS["maxItems"]:
-            raise HarnessError(f"任务 {task['id']} 的 required_commands 最多 {REQUIRED_COMMANDS['maxItems']} 条")
-        if len({command_key(command) for command in commands}) != len(commands):
-            raise HarnessError(f"任务 {task['id']} 的 required_commands 不得重复")
-        validate_required_commands(task)
+        for field in ("required_commands", "self_checks"):
+            validate_commands(task.get(field, []), f"task.{field}")
         requirement_ids = set()
         for requirement in task.get("evidence_requirements", []):
-            path = requirement["path"]
-            parts = PurePosixPath(path).parts
             if (requirement["id"] in requirement_ids
-                    or not 0 <= requirement["acceptance_index"] < len(task["acceptance"])
-                    or not parts or PurePosixPath(path).is_absolute() or ".." in parts
-                    or path != str(PurePosixPath(path)) or "\\" in path
-                    or any(git.protected_name(p) for p in parts)):
-                raise HarnessError("任务证据要求必须有唯一 ID、有效验收索引和普通相对文件路径")
+                    or not 0 <= requirement["acceptance_index"] < len(task["acceptance"])):
+                raise HarnessError("任务证据要求必须有唯一 ID 和有效验收索引")
+            error = basis_path_error(requirement["path"], field="evidence_requirements.path")
+            if error:
+                raise HarnessError(f"任务 {task['id']} 的证据要求 {requirement['id']}：{error}")
             requirement_ids.add(requirement["id"])
-        if not re.fullmatch(TASK_ID["pattern"], task["id"]):
-            raise HarnessError("任务 ID 只能含字母、数字、下划线和连字符")
         if not task["description"].strip() or not task["title"].strip():
             raise HarnessError("任务标题和描述不能为空")
-        if not task["acceptance"] or not task["allowed_paths"]:
-            raise HarnessError("每个任务必须指定验收条件和文件范围")
-        if any(not criterion.strip() for criterion in task["acceptance"]):
-            raise HarnessError("验收条件不能为空白")
         for path in task["allowed_paths"]:
-            if not path.strip() or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts:
+            if PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts:
                 raise HarnessError(f"无效文件范围：{path}")
             git.validate_scope_pattern(path)
         if any(d not in ids or d == task["id"] for d in task["depends_on"]):
             raise HarnessError("任务依赖不存在或依赖自身")
-        if any(not re.fullmatch(SKILL_NAME["pattern"], s) for s in task["skills"]):
-            raise HarnessError("无效 skill 名称")
     done = set()
     while len(done) < len(tasks):
         ready = {t["id"] for t in tasks if set(t["depends_on"]) <= done} - done
         if not ready:
             raise HarnessError("任务依赖包含环")
         done |= ready
-    _validate_format(plan, PLAN, "response")
-    return tasks
 
 
 def apply_revision(current_tasks, result, accepted_ids, *, scope=(), gaps=None):

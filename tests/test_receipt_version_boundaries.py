@@ -5,7 +5,7 @@ from harness.cleanup import cleanup_run
 from harness.util import HarnessError, read_json, write_json
 from harness.versions import RUN_SCHEMA_VERSION
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT
+from test_harness import assert_stop, RepoCase, ROOT, approve_first_plan
 
 
 class ReceiptVersionBoundaryTests(RepoCase):
@@ -17,8 +17,10 @@ class ReceiptVersionBoundaryTests(RepoCase):
         path = runtime.directory / 'state.json'
         write_json(path, state)
         before = path.read_bytes()
-        with self.assertRaisesRegex(HarnessError, f'台账版本 {RUN_SCHEMA_VERSION - 1} 不支持'):
-            self.engine(backend).resume(state['id'], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(backend), state['id'])
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version",
+                    data={"schema_version": RUN_SCHEMA_VERSION - 1, "supported": RUN_SCHEMA_VERSION})
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(backend.calls, [])
 
@@ -40,8 +42,9 @@ class ReceiptVersionBoundaryTests(RepoCase):
         path = self.repo / '.harness' / 'runs' / paused['id'] / 'state.json'
         write_json(path, paused)
         before = path.read_bytes()
-        with self.assertRaisesRegex(HarnessError, '未知配置键：runtime.claude_output_mode'):
-            self.engine().resume(paused['id'], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(), paused['id'])
+        assert_stop(self, caught.exception, "evidence", "load_integrity")
         self.assertEqual(path.read_bytes(), before)
 
     def test_current_schema_missing_receipts_blocks_terminal_resume_and_cleanup(self):
@@ -57,8 +60,9 @@ class ReceiptVersionBoundaryTests(RepoCase):
         calls = len(backend.calls)
         with self.assertRaises(HarnessError):
             self.engine(backend).resume(state["id"])
-        with self.assertRaisesRegex(HarnessError, "worker receipts"):
+        with self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, state["id"], remove=True)
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"artifact": str(path)})
         self.assertTrue(runtime.worktree.exists())
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(path.read_bytes(), before)

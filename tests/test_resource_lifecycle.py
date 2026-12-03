@@ -20,7 +20,7 @@ from harness.versions import RUN_SCHEMA_VERSION
 from harness.cleanup import cleanup_run
 from harness.cli import main
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, crash_after_save, crash_point
+from test_harness import assert_stop, RepoCase, ROOT, crash_after_save, crash_point
 from test_readonly_cleanup import nonregular, tree_bytes
 from test_runtime_changes import ScriptedBackend
 from test_state_files import FakeOs
@@ -372,14 +372,17 @@ class ReclamationTests(RepoCase):
                     finally:
                         state["inside"] = False
 
+                failure = HarnessError(f"simulated {gate} failure")
+
                 def failing(*args, **kwargs):
                     if state["inside"]:
-                        raise HarnessError(f"simulated {gate} failure")
+                        raise failure
                     return original(*args, **kwargs)
                 with patch.object(FinalAcceptance, "reclaim_verified_checkout", flagged), \
                         patch.object(owner, gate, side_effect=failing), \
-                        self.assertRaisesRegex(HarnessError, f"simulated {gate} failure"):
+                        self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", self.plan())
+                self.assertIs(caught.exception, failure)
                 # Neither gate is a resource failure: the run stops, nothing is removed or reviewed.
                 self.assertEqual(engine.run["status"], "blocked")
                 self.assertFalse(any(c["kind"] == "final_review" for c in backend.calls))
@@ -568,8 +571,10 @@ class ReclamationTests(RepoCase):
         self.config.data["verification"]["setup_commands"] = [
             {"cwd": ".", "argv": [sys.executable, "-c", "raise SystemExit(1)"]}]
         engine = self.engine(ScriptedBackend())
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed",
+                    data={"attempt": 1}, source={"artifact": str(self.artifacts(engine)[0].with_name("setup") / "results.json")})
         artifact, = self.artifacts(engine)
         own = Path(read_json(artifact)["worktree"])
         other, record = self.foreign_record(read_json(artifact)["head"])
@@ -593,8 +598,10 @@ class ReclamationTests(RepoCase):
             f"from pathlib import Path; assert Path({str(marker)!r}).exists()"]}]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed",
+                    data={"attempt": 1}, source={"artifact": str(self.artifacts(engine)[0].with_name("setup") / "results.json")})
         marker.write_text("ready")
         resumed = self.engine(backend)
         crash, _ = crash_after_save(resumed, reviewing)
@@ -626,8 +633,10 @@ class ReclamationTests(RepoCase):
             f"assert Path({str(marker)!r}).exists()"]}]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed",
+                    data={"attempt": 1}, source={"artifact": str(self.artifacts(engine)[0].with_name("setup") / "results.json")})
         marker.write_text("ready")
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
@@ -647,8 +656,10 @@ class ReclamationTests(RepoCase):
         self.config.data["verification"]["setup_commands"] = [
             {"cwd": ".", "argv": [sys.executable, "-c", "raise SystemExit(1)"]}]
         engine = self.engine(ScriptedBackend())
-        with self.assertRaisesRegex(HarnessError, "依赖准备失败"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "setup_failed",
+                    data={"attempt": 1}, source={"artifact": str(self.artifacts(engine)[0].with_name("setup") / "results.json")})
         artifact, = self.artifacts(engine)
         checkout = Path(read_json(artifact)["worktree"])
         notes = checkout / "notes.txt"

@@ -125,10 +125,11 @@ class CommandServerTests(unittest.TestCase):
 
     def test_live_source_binding_and_dispatch_tamper(self):
         run_path = self.root / 'run.json'
-        state = {'schema_version': RUN_SCHEMA_VERSION, 'status': 'running', 'worktree': str(self.root), 'expected_head': 'head',
+        state = {'schema_version': RUN_SCHEMA_VERSION, 'status': 'running', 'base_commit': 'base', 'worktree': str(self.root), 'expected_head': 'head',
                  'worktree_binding': {'fixture': True}, 'dispatches': [
                      {'id': self.job.name, 'role': 'worker', 'kind': 'implement', 'status': 'running',
-                      'invoked': True, 'command_directory': str(self.job / 'commands')}]}
+                      'invoked': True, 'command_directory': str(self.job / 'commands'),
+                      'call_limits': {'agent_timeout_seconds': 10, 'claude_max_turns': 10, 'verify_timeout_seconds': 1}}]}
         write_json(run_path, state)
         config = {'verification': {'commands': []}, 'permissions': {'worker_commands': []},
                   'runtime': {'verify_timeout_seconds': 1}}

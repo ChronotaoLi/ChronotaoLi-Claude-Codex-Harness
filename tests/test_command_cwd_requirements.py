@@ -166,7 +166,7 @@ class SubprojectGrantTests(CommandCase):
         for grants in rounds:
             self.grant(*grants)
             again, _ = self.reported(engine, backend, self.listed(engine), row, data, {})
-            self.assertEqual(again["config_snapshot"]["permissions"]["worker_commands"], grants)
+            self.assertEqual(again["adopted_config"]["worker_commands"], grants)
         # Moving a saved grant to another directory is no relaxation: refused before any write.
         before = (engine.directory / "state.json").read_bytes()
         self.grant(at("b/app"), at("."), at("B/app"))
@@ -402,7 +402,7 @@ class HeldProposalCommandTests(CommandCase):
         entry = next(entry for entry in after["dispatches"] if entry["id"] == dispatch)
         record = read_json(Path(entry["proposal_rejection"]["artifact"]))
         self.assertEqual((record["request_id"], record["kind"], record["reason"]), (request_id, row[1], self.REASON))
-        told = [call for call in backend.calls if call["role"] == "commander"][-1]["packet"]["rejected_revision"]
+        told = [call for call in backend.calls if call["role"] == "commander"][-1]["packet"]["rejected_proposals"][0]
         self.assertEqual((told["request_id"], told["dispatch_id"], told["reason"]), (request_id, dispatch, self.REASON))
         self.assertEqual(len(after["plan_history"]), len(run["plan_history"]))
         self.same_stop(again, after, row, data, self.held)

@@ -7,21 +7,21 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 
-from . import interrupts, stops, task_constraints
+from . import finding_waivers, interrupts, limits, stops, task_constraints
 from .adapters import provider_usage, UndecodableOutput, _CompletedResultReadError
 from .context import compose
 from .continuation import validate_continuation_rejection
 from .receipts import ERROR_EXCERPT_CHARS, InvalidOutput, judged_decide, RetainedProposal
-from .input_projection import validate_dispatch_indexes as validate_input_dispatch_indexes
+from .input_projection import (validate_dispatch_indexes as validate_input_dispatch_indexes,
+                               validate_indexes as validate_input_indexes)
 from .path_evidence import validate_dispatch_indexes, validate_indexes
-from .planning import attempt_limit_error
 from .provider_failures import LIMIT, classify, stop_facts
 from .recovery import bound_bytes, run_files, snapshot_digest
 from .services import RuntimeService
 from .shared import validate_mcp
 from .state_files import StateFiles
 from .util import EvidenceError, HarnessError, group_alive, run_process, write_json
-from .worker_receipts import publish_input
+from .worker_receipts import publish_input, require_candidate_handoff
 
 MODEL_ROLES = ("commander", "worker", "reviewer")
 JUDGED = ("invalid", "invalid_asked", "invalid_blocked")
@@ -77,7 +77,7 @@ def _original_facts(code, provider, artifacts):
     return facts
 
 
-def failure_stop(code, http_status, *, role, provider, dispatch_id, task_id, timeout, artifacts, attempt_charged=None):
+def failure_stop(code, http_status, *, role, provider, dispatch_id, task_id, call_limits, artifacts, attempt_charged=None):
     """The stop of a classified call failure (spec-5 8.3); ``artifacts`` maps file name to digest or None.
 
     The facts from the originals are display only: whether they read again never changes the type.
@@ -91,9 +91,11 @@ def failure_stop(code, http_status, *, role, provider, dispatch_id, task_id, tim
     if artifacts.get(decisive):
         source.update(artifact=str(artifacts["job"] / decisive), artifact_digest=artifacts[decisive])
     if code == "agent_timeout":
-        data = {"role": role, "config_key": "runtime.agent_timeout_seconds", "limit_seconds": timeout}
+        data = {"role": role, **stops.limit_data("agent_timeout_seconds", call_limits["agent_timeout_seconds"],
+                                                 "suggested")}
     elif code == "agent_turns":
-        data = {"role": role, "config_key": "runtime.claude_max_turns"}
+        data = {"role": role, **stops.limit_data(f"claude_max_turns_by_role.{role}",
+                                                 call_limits["claude_max_turns"], "suggested")}
     else:
         data = {"role": role, "provider": provider}
     if http_status is not None and code not in ("agent_timeout", "local_start"):
@@ -104,7 +106,7 @@ def failure_stop(code, http_status, *, role, provider, dispatch_id, task_id, tim
     return stops.make(kind, reason, data=data, source=source)
 
 
-def invocation_stop(failure, *, job, role, provider, dispatch_id, task_id, timeout, files=None):
+def invocation_stop(failure, *, job, role, provider, dispatch_id, task_id, call_limits, files=None):
     """The type of a failed commander or reviewer invocation (spec-4 4.3, spec-5 6.1).
 
     Process facts first (persistence or cleanup faults, unconfirmed exit, start
@@ -117,10 +119,10 @@ def invocation_stop(failure, *, job, role, provider, dispatch_id, task_id, timeo
     if value is not None:
         return value
     outcome = getattr(failure, "outcome", None)
-    if isinstance(failure, ProcessStartError) or (outcome is not None and not outcome.started):
-        code = "local_start"
-    elif isinstance(failure, ProcessTimeout):
+    if isinstance(failure, ProcessTimeout):
         code = "agent_timeout"
+    elif isinstance(failure, ProcessStartError) or (outcome is not None and not outcome.started):
+        code = "local_start"
     else:
         code = None
     job = Path(job)
@@ -132,7 +134,7 @@ def invocation_stop(failure, *, job, role, provider, dispatch_id, task_id, timeo
     digests = {name: hashlib.sha256(data).hexdigest() if data is not None else None for name, data in read.items()}
     artifacts = {"job": job, "files": files, **digests}
     return failure_stop(code or found["code"], None if code else found["http_status"], role=role, provider=provider,
-                        dispatch_id=dispatch_id, task_id=task_id, timeout=timeout, artifacts=artifacts)
+                        dispatch_id=dispatch_id, task_id=task_id, call_limits=call_limits, artifacts=artifacts)
 
 
 def dispatch_key(entry):
@@ -200,8 +202,13 @@ class Dispatcher(RuntimeService):
         if role != "reviewer":
             packet = self.services.packets.runtime_packet(packet, role=role, kind=kind, task_id=task_id)
         elif key in self.context.run["review_receipts"]:
-            self.services.packets.verified_histories(packet, role=role, kind=kind, task_id=task_id)
+            self.services.packets.verified_histories(packet, role=role, kind=kind, task_id=task_id,
+                                                     project_candidates=False)
         projected = role != "reviewer"
+        planning_first = role == "commander" and kind == "decide" and not self.context.run["tasks"]
+        # The scheduler checked a new planning call. Check again if settling a
+        # receipt leaves no result, or an invalid result needs a fresh redo.
+        recheck_planning = planning_first and key in self.context.run["commander_receipts"]
         while True:
             self.context.ensure_exited()
             receipts = self.context.run[{"commander": "commander_receipts", "worker": "worker_receipts"}.get(role, "review_receipts")]
@@ -221,6 +228,9 @@ class Dispatcher(RuntimeService):
                     if not projected:
                         packet = self.services.packets.runtime_packet(packet, role=role, kind=kind, task_id=task_id)
                         schema, projected = schema(), True
+                    if recheck_planning:
+                        self.services.packets.preflight_final_context([], [], empty_plan=True)
+                    recheck_planning = planning_first
                     previous, retry_of = (None, None) if role == "worker" else self.redo_basis(key)
                     result = self.dispatch_once(role, kind, task_id, schema, packet, task,
                                                 retry_of=retry_of, previous_invalid=previous)
@@ -286,7 +296,7 @@ class Dispatcher(RuntimeService):
         files = run_files(self.context).under("dispatches", dispatch_id)
         error.stop = failure_stop(evidence["provider"]["code"], evidence["provider"]["http_status"], role="worker",
                                   provider="claude", dispatch_id=dispatch_id, task_id=entry["task_id"],
-                                  timeout=self.context.config.data["runtime"]["agent_timeout_seconds"],
+                                  call_limits=entry["call_limits"],
                                   artifacts={"job": job, "files": files, **evidence["sources"]},
                                   attempt_charged="attempt_exemption" not in entry)
         raise error
@@ -306,7 +316,7 @@ class Dispatcher(RuntimeService):
         """
         run = self.context.run
         batch = run["final_history"][-1] if kind == "final_review" else run["pending_task"]
-        source = {"dispatch_id": entry["id"], "task_id": entry["task_id"]}
+        source = {"task_id": entry["task_id"]}
         if digest != batch["snapshot_digest"]:
             raise HarnessError("审阅派发前候选已变化，与本批必需问题对照所属的快照不同；未调用模型",
                                stop=stops.make("workspace_mismatch", "candidate_changed", source=source))
@@ -314,6 +324,27 @@ class Dispatcher(RuntimeService):
         if (bound and bound["dispatch_id"]) != (previous_invalid and previous_invalid["dispatch_id"]):
             raise HarnessError("审阅派发前候选已变化，按绑定的快照推导的重做判定与组包时不同；未调用模型",
                                stop=stops.make("workspace_mismatch", "candidate_changed", source=source))
+
+    @stops.reads_evidence
+    def _review_candidate_evidence(self, kind, task_id, digest, packet, before):
+        """Bind the runtime references that the reviewer packet does not carry."""
+        run = self.context.run
+        whole_run = kind == "final_review"
+        batch = run["final_history"][-1] if whole_run else run["pending_task"]
+        candidate = {"attempt": batch["attempt"], "verification": batch["verification"]}
+        # The lifecycle has already read these results at its canonical round path.
+        verification = Path(candidate["verification"])
+        folder = verification.parents[1] if whole_run else verification.parent
+        if (packet.get("diff_artifact") != str(folder / "change.diff")
+                or (whole_run and packet.get("head") != before["head"])):
+            raise HarnessError("审阅包的候选引用与待派发快照不符；保留证据")
+        if not whole_run:
+            artifact = batch["worker_artifact"]
+            ident = Path(artifact).parent.name
+            source = {"dispatch_id": ident, "artifact": artifact, "artifact_digest": batch["worker_artifact_digest"]}
+            require_candidate_handoff(run, task_id, source, batch["attempt"], digest)
+            candidate["worker_source"] = source
+        return candidate
 
     def dispatch_once(self, role, kind, task_id, schema, packet, task=None, *, retry_of=None, previous_invalid=None):
         if self.context.no_dispatch_requested:
@@ -347,9 +378,10 @@ class Dispatcher(RuntimeService):
                                          diagnostics=memory_diagnostics)
         from .context import ContextCapacityError
         hint_omitted = False
+        context_chars = self.context.limits().value("context_chars")
         try:
             try:
-                prompt, report = compose(required, memories, self.context.config.data["runtime"]["context_chars"],
+                prompt, report = compose(required, memories, context_chars,
                                          memory_diagnostics=memory_diagnostics)
             except ContextCapacityError:
                 if previous_invalid is None:
@@ -360,7 +392,7 @@ class Dispatcher(RuntimeService):
                 contract, required = self.services.packets.role_input(
                     role=role, kind=kind, task_id=task_id, schema=schema,
                     dispatch_id=dispatch_id, packet=packet, task=task)
-                prompt, report = compose(required, memories, self.context.config.data["runtime"]["context_chars"],
+                prompt, report = compose(required, memories, context_chars,
                                          memory_diagnostics=memory_diagnostics)
                 hint_omitted = True
         except ContextCapacityError as error:
@@ -379,13 +411,64 @@ class Dispatcher(RuntimeService):
         input_evidence = list(required["packet"].get("input_evidence_indexes", {}).values())
         if input_evidence:
             entry["input_evidence"] = input_evidence
+        # Reject local preparation failures before publishing a dispatch.
+        from .workspace_inputs import validate_inputs
+        validate_inputs(self.context.run, self.context.directory)
+        validate_indexes(self.context.directory, path_evidence)
+        validate_input_indexes(self.context.directory, input_evidence)
+        validate_mcp(self.context.config, roles=(role,))
+        if previous_invalid is not None:
+            # The invalid original this call refers to (as a redo, or as the
+            # hint of a new request) is checked by digest once before registration.
+            previous_id = previous_invalid["dispatch_id"]
+            files = run_files(self.context).under("dispatches", previous_id)
+            # Invalid output may be a judged result or the provider's undecodable original.
+            names = ("returned-result.json", "response.json", "process.stdout")
+            artifact = previous_invalid.get("artifact")
+            name = Path(artifact).name if isinstance(artifact, str) else None
+            if name not in names:
+                raise EvidenceError("无效输出证据路径与派发不符；保留证据",
+                                    stop=stops.make("evidence", "runtime_integrity",
+                                                    source={"dispatch_id": previous_id}))
+            bound_bytes(files.under(name), previous_invalid, "无效输出")
+        before = self.context.snapshot()
+        digest = snapshot_digest(before)
+        if role == "reviewer":
+            self.require_review_candidate(kind, entry, digest, previous_invalid)
+            candidate = self._review_candidate_evidence(kind, task_id, digest, required["packet"], before)
+            if binding := finding_waivers.review_dispatch_binding(self.context.run, kind, before):
+                entry.update(deepcopy(binding))
+                candidate["rereview_binding"] = binding
+        rejection = validate_continuation_rejection(self.context, before,
+                                                   worker_task=task_id if role == "worker" else None)
+        if rejection and role != "worker":
+            raise HarnessError("continuation revision requires a fresh worker before other model calls")
+        if self.context.run.get("pending_directive"):
+            if role != "worker":
+                raise HarnessError("待派发指令存在时不得派发其他模型调用；保留现场")
+            # Check the saved directive against the prepared snapshot once,
+            # before the directive or any budget is consumed.
+            self.services.planning.check_directive(task_id, before)
+        elif role == "worker" and task_constraints.decision_owed(self.context.run, task_id):
+            # The scheduler's rule, read again where the worker would be counted.
+            raise HarnessError("任务约束已作废该任务的指挥指令，派发 worker 之前须先有新的指挥决定；保留现场",
+                               stop=stops.make("runtime_failure", "invariant"))
+        self.services.budgets.validate_attempt_accounting()
+        self.services.budgets.require_dispatch()
+        run = self.context.run
+        receipt_key = f"{role}:{kind}:{task_id}"
+        receipts = run["review_receipts" if role == "reviewer" else f"{role}_receipts"]
+        if role == "worker":
+            attempt = run["attempts"].get(task_id, 0) + 1
+            self.services.budgets.require_task_attempt(task_id)
+
+        interrupts.deliver()
         if role == "worker":
             (job / "commands").mkdir()
             entry["command_directory"] = str(job / "commands")
         with self.context.publish():
             self.context.run["dispatches"].append(entry)
-        # Events observe the ledger; the saved invoked flag stays authoritative.
-        self.context.observe("dispatch_prepared", task_id=task_id, dispatch_id=dispatch_id, role=role)
+
         def on_start(pgid):
             entry["pgid"] = pgid
             entry["process_state"] = "running"
@@ -426,62 +509,9 @@ class Dispatcher(RuntimeService):
         startup_interrupted = False
         direct_worker = False
         try:
-            from .workspace_inputs import validate_inputs
-            validate_inputs(self.context.run, self.context.directory)
-            validate_indexes(self.context.directory, path_evidence)
-            validate_mcp(self.context.config, roles=(role,))
-            if previous_invalid is not None:
-                # The invalid original this call refers to (as a redo, or as the
-                # hint of a new request) is read by digest once, after local
-                # preparation; damage stops before the call is accounted.
-                previous_id = previous_invalid["dispatch_id"]
-                files = run_files(self.context).under("dispatches", previous_id)
-                # Invalid output may be a judged result or the provider's undecodable original.
-                names = ("returned-result.json", "response.json", "process.stdout")
-                artifact = previous_invalid.get("artifact")
-                name = Path(artifact).name if isinstance(artifact, str) else None
-                if name not in names:
-                    raise EvidenceError("无效输出证据路径与派发不符；保留证据",
-                                        stop=stops.make("evidence", "runtime_integrity",
-                                                        source={"dispatch_id": previous_id}))
-                bound_bytes(files.under(name), previous_invalid, "无效输出")
-            before = self.context.snapshot()
-            digest = snapshot_digest(before)
-            if role == "reviewer":
-                self.require_review_candidate(kind, entry, digest, previous_invalid)
-            rejection = validate_continuation_rejection(self.context, before,
-                                                       worker_task=task_id if role == "worker" else None)
-            if rejection and role != "worker":
-                raise HarnessError("continuation revision requires a fresh worker before other model calls")
-            if self.context.run.get("pending_directive"):
-                if role != "worker":
-                    raise HarnessError("待派发指令存在时不得派发其他模型调用；保留现场")
-                # The one check of the saved directive: after every local
-                # preparation step, before the directive or any budget is consumed.
-                self.services.planning.check_directive(task_id, before)
-            elif role == "worker" and task_constraints.decision_owed(self.context.run, task_id):
-                # The scheduler's rule, read again where the worker would be counted.
-                raise HarnessError("任务约束已作废该任务的指挥指令，派发 worker 之前须先有新的指挥决定；保留现场",
-                                   stop=stops.make("runtime_failure", "invariant"))
-            self.services.budgets.validate_attempt_accounting()
-            limit = self.context.config.data["runtime"]["max_agent_dispatches"]
-            if self.context.run["agent_dispatches"] >= limit:
-                from .diagnostics import remaining_model_calls
-                remaining = remaining_model_calls(self.context.run)
-                raise HarnessError(
-                    f"已达 run 模型派发次数上限（已用 {self.context.run['agent_dispatches']}，上限 {limit}）；"
-                    + (remaining["message"] + "；" if remaining else "")
-                    + "可显式增大 max_agent_dispatches 后恢复", stop=stops.make("budget", "agent_dispatches", data={"config_key": "runtime.max_agent_dispatches", "used": self.context.run["agent_dispatches"], "limit": limit, **({"minimum_remaining_calls": remaining["lower_bound"]} if remaining else {})}))
-            # Prepare all invocation accounting. Provider failures still count;
-            # local context, MCP, snapshot, and receipt preparation failures do not.
-            run = self.context.run
-            receipt_key = f"{role}:{kind}:{task_id}"
-            receipts = run["review_receipts" if role == "reviewer" else f"{role}_receipts"]
+            # Events observe the ledger; the saved invoked flag stays authoritative.
+            self.context.observe("dispatch_prepared", task_id=task_id, dispatch_id=dispatch_id, role=role)
             if role == "worker":
-                attempt = run["attempts"].get(task_id, 0) + 1
-                used, attempt_limit = self.services.budgets.task_budget_used(task_id), self.context.config.data["runtime"]["max_attempts"]
-                if used >= attempt_limit:
-                    raise attempt_limit_error(task_id, attempt_limit, used)
                 # Publish and verify the immutable packet and contract before any
                 # budget, receipt or invoked mutation; a failed write charges nothing.
                 inputs = self.services.worker_receipts.publish_inputs(entry, contract, required["packet"])
@@ -502,7 +532,10 @@ class Dispatcher(RuntimeService):
                 else:
                     # Every judgment of this review reads the request it receives, published before any accounting.
                     receipt["review_request"] = publish_input(self.context, dispatch_id, "request.json",
-                                                              {"schema": contract, "input": required}, "review request")
+                                                              {"schema": contract, "input": required,
+                                                               "candidate": candidate}, "review request")
+            model = self.context.config.role(role, self.context.commander)
+            call_limits = limits.effective(run).call_limits(role, model["cli"])
             invoked_at = time.time()
             interrupts.deliver()
             with self.context.publish():
@@ -524,17 +557,22 @@ class Dispatcher(RuntimeService):
                         entry["previous_invalid_omitted"] = True
                 entry["process_state"] = "starting"
                 entry["invoked"] = True
+                entry["call_limits"] = call_limits
+                waivers = finding_waivers.applicable(run, role, kind, task_id)
+                if waivers:
+                    entry["finding_waivers"] = [row["id"] for row in waivers]
                 entry["invoked_at"] = invoked_at
                 if rejection:
                     entry["continuation_rejection_id"] = rejection["id"]
             invoked = True
-            self.services.quota.mark_used(self.context.config.role(role, self.context.commander)["cli"])
+            self.services.quota.mark_used(model["cli"])
             # Only after the durable invoked=True; a failed append never blocks the call.
             self.context.observe("dispatch_started", task_id=task_id, dispatch_id=dispatch_id, role=role, invoked=True)
             try:
-                result = self.context.backend.invoke(role=role, model=self.context.config.role(role, self.context.commander), cwd=self.context.worktree,
-                                             job=job, schema=contract, prompt=prompt, run_path=self.context.directory / "state.json",
-                                             on_start=on_start, task=task, kind=kind, on_outcome=on_outcome)
+                result = self.context.backend.invoke(
+                    role=role, model=model, cwd=self.context.worktree, job=job, schema=contract, prompt=prompt,
+                    run_path=self.context.directory / "state.json", on_start=on_start, task=task, kind=kind,
+                    on_outcome=on_outcome, call_limits=entry["call_limits"].copy())
             except Exception as failure:
                 # The call boundary (spec 4.3): an untyped failure, or any failure carrying
                 # process facts, gets its type here; typed failures keep theirs. A worker's
@@ -546,8 +584,8 @@ class Dispatcher(RuntimeService):
                     raise
                 stop = None if role == "worker" else invocation_stop(
                     failure, job=job, role=role, dispatch_id=dispatch_id, task_id=task_id,
-                    provider=self.context.config.role(role, self.context.commander)["cli"], files=job_files,
-                    timeout=self.context.config.data["runtime"]["agent_timeout_seconds"])
+                    provider=model["cli"], files=job_files,
+                    call_limits=entry["call_limits"])
                 if isinstance(failure, HarnessError):
                     failure.stop = stop
                     raise
@@ -593,7 +631,7 @@ class Dispatcher(RuntimeService):
             # recovery record is published by its judgment (spec-5 7.1), not here.
             bound = {}
             receipt = None
-            if role in ("reviewer", "commander"):
+            if entry["invoked"] and role in ("reviewer", "commander"):
                 receipt = self.context.run["review_receipts" if role == "reviewer" else "commander_receipts"].get(f"{role}:{kind}:{task_id}")
                 if receipt:
                     marker = ("terminal-capture.json",)
@@ -633,7 +671,10 @@ class Dispatcher(RuntimeService):
         finally:
             # Stop handling rebases after a failed publication body.
             if not self.context.store.poisoned:
-                if process_outcome is None:
+                if not entry["invoked"]:
+                    # Preparation published no process, so no exit evidence is owed.
+                    entry.update(exit_confirmed=True, process_state="exited")
+                elif process_outcome is None:
                     observe_fallback()
                 else:
                     # Supervision can add callback/persistence failures after the
@@ -653,4 +694,4 @@ class Dispatcher(RuntimeService):
                         pass
                 self.context.save()
                 self.context.observe("dispatch_finished", task_id=task_id, dispatch_id=dispatch_id, role=role,
-                                     status=entry["status"], invoked=invoked, provider_usage=entry.get("provider_usage"))
+                                     status=entry["status"], invoked=entry["invoked"], provider_usage=entry.get("provider_usage"))

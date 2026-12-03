@@ -1,7 +1,7 @@
 """Cross-stage policy for handoffs, decisions, and stopping."""
 from __future__ import annotations
 from pathlib import Path
-from . import git, quota_wait, stops
+from . import git, quota_wait, review_progress, stops
 from .decisions import validate_handoff_question
 from .operations import observe_terminal, warn_kept_terminal
 from .run_store import RunStore
@@ -152,8 +152,15 @@ class Workflow(RuntimeService):
         return recovery
 
     def decision_required(self, request):
-        data = {"request_kind": request["kind"]}
-        if request["kind"] == "commander" and request["task_id"] == "final":
+        scope = request["task_id"]
+        run = self.context.run
+        whole = scope == "final"
+        records = run["final_history"] if whole else run["review_history"].get(scope, [])
+        progress = review_progress.fold(records, whole_run=whole, **review_progress.fold_deductions(run, scope))
+        data = {"request_kind": request["kind"],
+                "findings_open": any(status == "open" and ident not in progress.waived
+                                     for ident, status in progress.status.items())}
+        if request["kind"] == "commander" and whole:
             data["reverify_available"] = self.reverify_available()
         return HarnessError(f"等待操作者决定：task_id={request['task_id']} request_id={request['id']}；"
                             "使用 resume --operator-decision FILE 提供决定，不改变验收或工具权限",

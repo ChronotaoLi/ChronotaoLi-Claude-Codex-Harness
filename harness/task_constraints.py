@@ -12,8 +12,8 @@ from . import stops
 from .budgets import work_attempts
 from .continuation import _identity, _write
 from .contracts import TASK_ID
-from .recovery import bound_result, run_files, snapshot_digest
-from .util import EvidenceError, HarnessError, strict_json_loads
+from .recovery import bound_result, run_files
+from .util import EvidenceError, HarnessError, same_json, strict_json_loads
 
 CATEGORY = 'task-constraints'
 OPTION = 'constrain FILE'
@@ -161,8 +161,7 @@ def validate(context):
             raise HarnessError('task constraint superseded directive invalid')
         record = {key: value for key, value in row.items() if key not in REFERENCE_KEYS}
         stored, _ = bound_result(run_files(context).under(CATEGORY, row['id'] + '.json'), row, '任务约束记录')
-        # Canonical JSON keeps true apart from 1, which Python equality does not.
-        if (snapshot_digest(stored) != snapshot_digest(record)
+        if (not same_json(stored, record)
                 or row['id'] != _identity(CATEGORY, {k: v for k, v in stored.items() if k != 'id'})):
             raise HarnessError('task constraint record disagrees with ledger')
         last[row['task_id']], count = row, row['dispatch_count']

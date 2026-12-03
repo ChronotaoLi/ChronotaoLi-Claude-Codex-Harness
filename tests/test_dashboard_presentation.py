@@ -167,9 +167,12 @@ def change(since, added, deleted=0):
     return {"from_attempt": since, "added_lines": added, "deleted_lines": deleted, "diff_bytes": 100 * added}
 
 
-def batch(attempt, number=1, approved=False, *, status=None, usable=True):
-    return {"batch": number, "review_dispatch_id": review_id(attempt, number), "approved": approved, "usable": usable,
-            "status": status}
+def batch(attempt, number=1, approved=False, *, status=None, usable=True, round_number=1):
+    row = {"batch": number, "review_dispatch_id": review_id(attempt, number), "approved": approved, "usable": usable,
+           "status": status}
+    if round_number is not None:
+        row["round"] = round_number
+    return row
 
 
 def decision(attempt, reason="Keep the gate; drop the extra recovery steps", action="implement"):
@@ -178,9 +181,10 @@ def decision(attempt, reason="Keep the gate; drop the extra recovery steps", act
 
 def attempt_row(attempt, outcome="rejected", *, sized=None, changed=None, decided=None, reviews=None, exempt=False, **counts):
     row = {"attempt": attempt, "worker_dispatch_id": f"worker-{attempt}", "exempt": exempt, "worker_outcome": "completed",
-           "outcome": outcome, "operator_choice": None, "decision": decided, "snapshot_digest": f"s{attempt}", "size": sized,
+           "outcome": outcome, "termination_reason": None, "operator_choice": None, "decision": decided,
+           "snapshot_digest": f"s{attempt}", "size": sized,
            "change": changed, "reviews": [batch(attempt)] if reviews is None else reviews, "new_blocking": 0, "new_by_basis": {},
-           "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0, "open_after": 0}
+           "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0, "waived": 0, "open_after": 0}
     return {**row, **counts}
 
 
@@ -208,18 +212,27 @@ def latest(attempt, evidence=("still fails",), written="open"):
 
 def task_record(attempts, findings=(), *, used=None, limit=5, accepted=False):
     used = len(attempts) if used is None else used
+    findings = list(findings)
     return {"accepted": accepted, "work_attempts": {"used": used, "limit": limit, "remaining": max(limit - used, 0)},
-            "attempts": list(attempts), "findings": list(findings), "advisory": []}
+            "attempts": list(attempts), "findings": findings, "advisory": [],
+            "open_findings": [row for row in findings if row["status"] == "open"]}
 
 
 def final_row(attempt, outcome="rejected", **counts):
-    row = {"attempt": attempt, "head": f"{attempt}" * 40, "outcome": outcome, "operator_choice": None, "reviews": [batch(attempt)],
-           "new_blocking": 0, "new_by_basis": {}, "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0, "open_after": 0}
+    row = {"attempt": attempt, "head": f"{attempt}" * 40, "outcome": outcome, "operator_choice": None,
+           "rereview_of": None, "reviews": [batch(attempt, round_number=None)],
+           "new_blocking": 0, "new_by_basis": {}, "resolved": 0, "reopened": 0, "still_open": 0, "unobserved": 0,
+           "waived": 0, "open_after": 0}
     return {**row, **counts}
 
 
 def final_record(attempts, findings=()):
-    return {"attempts": list(attempts), "findings": list(findings), "advisory": []}
+    attempts = list(attempts)
+    findings = list(findings)
+    used = sum(row["outcome"] in ("rejected", "left_rejected") and not row["operator_choice"] for row in attempts)
+    return {"attempts": attempts, "findings": findings, "advisory": [],
+            "open_findings": [row for row in findings if row["status"] == "open"],
+            "final_rejections": {"used": used, "limit": 3, "remaining": max(0, 3 - used)}}
 
 
 def rework_view(tasks=(), final=None):
@@ -237,6 +250,12 @@ def rejected_task(task="t2", count=5, **fields):
     return {task: task_record(rows, [open_row], used=count + 1, **fields)}
 
 
+def count_budget(used, limit, *, initial=None):
+    initial = limit if initial is None else initial
+    return {"used": used, "limit": limit, "initial": initial, "added": limit - initial,
+            "remaining": max(0, limit - used)}
+
+
 def detail(run_id, goal, *, status="running", summary=None, dispatches=(), events=(), stop=None, quota_view=None,
            observed=OBSERVED):
     rows = list(dispatches)
@@ -244,7 +263,15 @@ def detail(run_id, goal, *, status="running", summary=None, dispatches=(), event
     last = records[-1]["time"] if records else None
     base = {"id": run_id, "status": status, "goal": goal, "branch": "harness/" + run_id, "worktree": "/tmp/wt",
             "current_task": "t2", "accepted_tasks": ["t1"],
-            "budgets": {"work_attempts": {"t1": 1, "t2": 2}},
+            "budgets": {"tasks": {"t1": {**count_budget(1, 4), "accepted": True, "exempt": 0, "interrupted": 0},
+                                  "t2": {**count_budget(2, 6, initial=4), "accepted": False, "exempt": 1, "interrupted": 1}},
+                        "final_rejections": count_budget(4, 3), "agent_dispatches": count_budget(5, 40),
+                        "limits": {"context_chars": {"initial": 120000, "limit": 240000},
+                                   "agent_timeout_seconds": {"initial": 600, "limit": 600},
+                                   "verify_timeout_seconds": {"initial": 300, "limit": 300},
+                                   "claude_max_turns": {"initial": 50, "limit": 50},
+                                   "claude_max_turns_by_role": {"worker": {"initial": 200, "limit": 200}}},
+                        "raises": 1, "worker_invocations": 4},
             "rework": rework_view(),
             "worker_outcomes": {"completed": 1, "task_blocked": 0, "environment_blocked": 0, "operator_blocked": 0,
                                 "continuation_blocked": 0, "runtime_failed": 0, "unknown": 0}}
@@ -257,8 +284,6 @@ def detail(run_id, goal, *, status="running", summary=None, dispatches=(), event
            "base_commit": "def", "worktree_removed": False}
     return {"id": run_id, "sampled_at": 2000.0, "sampled_at_utc": "2026-11-09T00:00:00Z", "ledger_error": None,
             "summary": base, "summary_error": None, "schema_version": RUN_SCHEMA_VERSION, "unavailable": [], "run": run,
-            "budgets": {"agent_dispatches": 5, "attempts": {"t1": 1, "t2": 2}, "attempts_total": 3,
-                        "limits": {"max_attempts": 4, "max_agent_dispatches": 40, "agent_timeout_seconds": 600}},
             "tasks": [{"id": "t1", "title": "Prepare schema", "depends_on": [], "accepted": True},
                       {"id": "t2", "title": "Build service", "depends_on": ["t1"], "accepted": False}],
             "invalid_tasks": 0, "dispatches": rows, "invalid_dispatches": 0,
@@ -1030,10 +1055,18 @@ class DashboardPresentationTests(unittest.TestCase):
         interrupted = detail("run_int", "Ship it", status="interrupted", stop=stop_value(
             "STOP-DETAIL-MARKER", kind="interrupted", reason="signal", title="运行被中断", exit_code=130,
             exits=["resume run_int", "abandon run_int"]))
+        request_id = "proposal_" + "a" * 64
         waiting = detail("run_wait", "Ship it", status="awaiting_approval", stop=stop_value(
             None, kind="plan_approval", reason="initial_plan", title="计划等待明确批准", exit_code=0,
-            exits=["status run_wait --full", "resume run_wait --approve-plan"]))
-        self.run_browser({"interrupted": interrupted, "waiting": waiting}, r'''
+            exits=["status run_wait", f"resume run_wait --approve-plan {request_id}"]))
+        waiting["summary"]["pending_plan"] = {
+            "kind": "model", "request_id": request_id, "reason": "Draft rationale", "approved": False,
+            "tasks": [{"id": "ready", "allowed_paths": ["src/**"]}],
+        }
+        damaged = detail("run_damaged", "Ship it", status="awaiting_approval", stop=waiting["summary"]["stop"])
+        damaged["summary"]["pending_plan"] = {"error": "原件摘要不符"}
+        damaged["unavailable"] = ["pending_plan", "scope_summary"]
+        self.run_browser({"interrupted": interrupted, "waiting": waiting, "damaged": damaged}, r'''
   navigate("#/runs/run_int");
   await respond("/api/runs/run_int", D.interrupted);
   const attention = one(attrIs("data-attention", "true"));
@@ -1051,6 +1084,15 @@ class DashboardPresentationTests(unittest.TestCase):
   const waitingText = visibleText(one(attrIs("data-attention", "true")));
   assert.ok(waitingText.includes("计划等待批准"), "the approval item stays");
   assert.ok(!waitingText.includes("停止："), "plan approval is not shown twice");
+  for (const expected of ["Draft rationale", "src/**", "--approve-plan " + D.waiting.summary.pending_plan.request_id]) {
+    assert.ok(waitingText.includes(expected), "approval shows: " + expected);
+  }
+  navigate("#/runs/run_damaged");
+  await respond("/api/runs/run_damaged", D.damaged);
+  const damagedText = visibleText(one(attrIs("data-attention", "true")));
+  assert.ok(damagedText.includes("原件摘要不符"));
+  assert.ok(damagedText.includes("计划等待批准"));
+  assert.ok(!damagedText.includes("--approve-plan"));
 ''')
 
     def test_call_failure_stop_shows_its_facts_after_the_excerpt(self):
@@ -1103,7 +1145,7 @@ class DashboardPresentationTests(unittest.TestCase):
 
     def test_damaged_ledger_and_pending_grants_stay_prominent_with_diagnostics_reachable(self):
         damaged = detail("run_dmg", "unused")
-        damaged.update(run=None, summary=None, budgets=None, tasks=[], dispatches=[], schema_version=None,
+        damaged.update(run=None, summary=None, tasks=[], dispatches=[], schema_version=None,
                        ledger_error="state.json 无法解析：JSONDecodeError: LEDGER-BROKEN",
                        events={"exists": True, "tail_bytes": 65536, "size": 10, "truncated": False,
                                "changed_while_reading": False, "records": [], "unparsed_tail": True,
@@ -1154,8 +1196,8 @@ class DashboardPresentationTests(unittest.TestCase):
                  projected_grant({"kind": "constructor", "commands": [], "minimum_timeout_seconds": 0, "reason": "other"})]
         project, grant, timeout = ".harness/project.toml", "permissions.worker_commands", "runtime.agent_timeout_seconds"
         # Per case: identifiers the hint names and identifiers it must not name.
-        expected = [([project, grant], [timeout]), ([project, grant], [timeout]), ([project, timeout, "5400"], [grant]),
-                    ([project, grant, timeout], [])]
+        expected = [([project, grant], [timeout]), ([project, grant], [timeout]), (["resume run_budget --limit agent_timeout_seconds=5400"], [project, grant, timeout]),
+                    (["续作请求的类型或内容无法识别"], [project, grant, timeout, "--limit"])]
         self.run_browser({"cases": cases, "expected": expected}, r'''
   for (let i = 0; i < D.cases.length; i++) {
     const item = D.cases[i], names = D.expected[i][0], absent = D.expected[i][1];
@@ -1231,7 +1273,7 @@ class DashboardPresentationTests(unittest.TestCase):
   const hints = [];
   for (const item of D.cases) { hints.push(await hintOf(item)); }
   for (let i = 0; i < hints.length; i++) {
-    for (const name of [".harness/project.toml", "runtime.agent_timeout_seconds"]) {
+    for (const name of ["minimum_timeout_seconds", "agent_timeout_seconds"]) {
       assert.ok(hints[i].includes(name), D.cases[i].id + " names " + name + ": " + hints[i]);
     }
     assert.ok(!hints[i].includes("permissions.worker_commands"), D.cases[i].id + ": " + hints[i]);
@@ -1261,17 +1303,16 @@ class DashboardPresentationTests(unittest.TestCase):
         self.run_browser({"cases": cases}, self.CONTINUATION_HINT + r'''
   for (const entry of D.cases) {
     const hint = await hintOf(entry.item), label = entry.item.id + ": " + hint;
-    assert.ok(hint.includes("runtime.agent_timeout_seconds"), label);
+    assert.ok(hint.includes("agent_timeout_seconds"), label);
     if (entry.accepted) {
-      assert.ok(hint.includes("resume") && hint.includes(String(entry.seconds)), label);
+      assert.ok(hint.includes("resume " + entry.item.id + " --limit agent_timeout_seconds=" + entry.seconds), label);
     } else {
       assert.ok(!hint.includes("resume") && !/\d/.test(hint), label);
     }
   }
 ''')
 
-    def test_an_unrecognized_continuation_request_lists_both_keys_without_a_resume(self):
-        # continuation_gate refuses a kind it does not know, so no setting lets a plain resume go on.
+    def test_an_unrecognized_continuation_request_offers_diagnosis_without_a_grant_or_limit(self):
         cases = [self.continuation_detail("run_" + name, request) for name, request in {
             "scope": {"kind": "scope", "commands": [], "minimum_timeout_seconds": 0, "reason": "other"},
             "nokind": {"commands": [], "minimum_timeout_seconds": 0, "reason": "other"},
@@ -1280,10 +1321,10 @@ class DashboardPresentationTests(unittest.TestCase):
         self.run_browser({"cases": cases}, self.CONTINUATION_HINT + r'''
   for (const item of D.cases) {
     const hint = await hintOf(item);
-    for (const name of [".harness/project.toml", "permissions.worker_commands", "runtime.agent_timeout_seconds"]) {
-      assert.ok(hint.includes(name), item.id + " names " + name + ": " + hint);
+    assert.ok(hint.includes("续作请求的类型或内容无法识别"), item.id + ": " + hint);
+    for (const name of [".harness/project.toml", "permissions.worker_commands", "agent_timeout_seconds", "--limit", "resume"]) {
+      assert.ok(!hint.includes(name), item.id + " offers no " + name + ": " + hint);
     }
-    assert.ok(!hint.includes("resume"), item.id + ": " + hint);
   }
 ''')
 
@@ -1412,17 +1453,41 @@ class DashboardPresentationTests(unittest.TestCase):
         # A supplement only: the element-by-element test above is what catches any conversion.
         self.assertIsNone(re.search(r"(Number|parseFloat|parseInt)\s*\(|(balance|first|last|net_change)\s*[-*/]", script))
 
-    def test_budget_panel_shows_attempt_sum_without_run_wide_limit(self):
-        data = {"current": detail("run_new", "Current")}
-        self.run_browser(data, r'''
-  navigate("#/runs/run_new");
-  await respond("/api/runs/run_new", D.current);
-  fire(one(attrIs("data-tab", "budget")), "click");
-  const panel = visibleText(one(attrIs("data-panel", "budget")));
-  assert.ok(panel.includes("worker 尝试总数"), "the summed attempts are shown");
-  assert.ok(panel.includes("各任务 attempts 之和"));
-  assert.ok(panel.includes("5 / 40"), "model dispatches against their limit");
-  assert.ok(!panel.includes("历史台账"), "no saved counter or policy of another ledger version");
+    def test_budget_panel_shows_effective_counts_and_scoped_damage(self):
+        current = detail("run_new", "Current")
+        budget = current["summary"]["budgets"]
+        damaged = detail("run_partial", "Partial", summary={"budgets": {
+            **budget, "tasks": {**budget["tasks"], "t1": {"unavailable": "bad attempt"}},
+            "final_rejections": {"unavailable": "bad final"},
+            "worker_invocations": {"unavailable": "bad attempt"}}})
+        unavailable = detail("run_bad", "Bad", summary={"budgets": {"unavailable": "bad raise"}})
+        self.run_browser({"current": current, "damaged": damaged, "unavailable": unavailable}, r'''
+  async function budgetPanel(item) {
+    navigate("#/runs/" + item.id);
+    await respond("/api/runs/" + item.id, item);
+    fire(one(attrIs("data-tab", "budget")), "click");
+    return one(attrIs("data-panel", "budget"));
+  }
+  const panel = await budgetPanel(D.current);
+  const taskTable = one(attrIs("data-scroll-key", "table:budget-tasks"), panel);
+  const rows = all(tagIs("tr"), taskTable).slice(1);
+  assert.deepEqual(rows.map(row => all(tagIs("td"), row).map(visibleText)), [
+    ["t1", "已接受", "1 / 4", "4", "0", "3", "0", "0"],
+    ["t2", "未接受", "2 / 6", "4", "2", "4", "1", "1"]
+  ]);
+  const final = one(attrIs("aria-label", "整体否决 4 / 3"), panel);
+  assert.deepEqual([final.value, final.max], [3, 3]);
+  assert.equal(one(attrIs("aria-label", "模型派发 5 / 40"), panel).value, 5);
+  const values = all(tagIs("dt"), panel).map((term, i) => [visibleText(term), visibleText(all(tagIs("dd"), panel)[i])]);
+  const byName = Object.fromEntries(values);
+  assert.equal(byName["提高次数"], "1");
+  assert.equal(byName["worker 调用总数"], "4");
+  assert.equal(byName.context_chars, "120000 → 240000");
+  const partial = await budgetPanel(D.damaged);
+  assert.ok(visibleText(partial).includes("预算不可用：bad attempt"));
+  assert.ok(visibleText(partial).includes("预算不可用：bad final"));
+  assert.equal(one(attrIs("aria-label", "模型派发 5 / 40"), partial).value, 5);
+  assert.ok(visibleText(await budgetPanel(D.unavailable)).includes("预算不可用：bad raise"));
 ''')
 
     def test_other_ledger_versions_are_listed_by_path_and_refused_in_detail(self):
@@ -1487,7 +1552,8 @@ class DashboardPresentationTests(unittest.TestCase):
                                    [finding_row("F-2", review_dispatch_id=review_id(1, 2))]),
                  "t3": task_record([attempt_row(1), attempt_row(2, "approved")], accepted=True),
                  "t4": task_record([attempt_row(1, "approval_not_accepted"), attempt_row(2, "verifying", reviews=[])]),
-                 "t5": task_record([attempt_row(1, "no_review", reviews=[]), attempt_row(2, "approved")]),
+                 "t5": task_record([attempt_row(1, "no_review", reviews=[], termination_reason="cancelled"),
+                                    attempt_row(2, "approved")]),
                  "t6": task_record([attempt_row(1, "invalidated", reviews=[batch(1, approved=None, usable=False,
                                                                                    status="invalidated")]),
                                     attempt_row(2, "running", reviews=[])])}
@@ -1512,6 +1578,14 @@ class DashboardPresentationTests(unittest.TestCase):
     const ended = status === "completed" || status === "abandoned";
     assert.deepEqual(items(), ended ? [] : ["task:t2", "task:t5", "task:t6", "final"], status);
     assert.equal(all(attrIs("data-rework", "true")).length, ended ? 0 : 1, status);
+    if (!ended) {
+      const task = one(attrIs("data-rework-item", "task:t5"));
+      const taskTable = one(attrIs("data-scroll-key", "table:rework-task:t5"), task);
+      const attemptCells = all(tagIs("tr"), taskTable).slice(1).map(row => visibleText(row.childNodes[0]));
+      assert.deepEqual(attemptCells, ["1 · 这次调用期间 Harness 被中断（已计一次）", "2"]);
+      const final = one(attrIs("data-rework-item", "final"));
+      assert.equal(visibleText(one(tagIs("h3"), final)), "整体否决 已用 1 / 上限 3（剩余 2）");
+    }
     // Every batch of every task, accepted ones included, whether or not the run has ended.
     fire(one(attrIs("data-tab", "meta")), "click");
     const table = one(attrIs("data-scroll-key", "table:review-batches"));
@@ -1526,6 +1600,19 @@ class DashboardPresentationTests(unittest.TestCase):
   navigate("#/runs/run_calm");
   await respond("/api/runs/run_calm", D.calm);
   assert.equal(all(attrIs("data-rework", "true")).length, 0, "no rejection: no rework section");
+''')
+
+    def test_globally_unavailable_rework_shows_the_diagnostic_on_run_details(self):
+        problem = "config_snapshot：<runtime.max_attempts>"
+        data = {"detail": detail("run_damage", "Ship it", status="completed",
+                                 summary={"rework": {**rework_view({}), "unavailable": problem}}),
+                "problem": problem}
+        self.run_browser(data, r'''
+  navigate("#/runs/run_damage");
+  await respond("/api/runs/run_damage", D.detail);
+  const message = one(attrIs("data-rework", "true"));
+  assert.equal(visibleText(message), "返工记录不可用：" + D.problem);
+  assert.equal(all(tagIs("runtime.max_attempts")).length, 0);
 ''')
 
     def test_size_line_compares_first_and_latest_on_one_base_and_marks_a_changed_base(self):
@@ -2073,6 +2160,65 @@ class RecordedRunTests(RepoCase):
     fields of these real ones."""
     run_browser = DashboardPresentationTests.run_browser
 
+    def test_waived_finding_in_rework_detail_degraded_detail_and_completion(self):
+        self.config.data["runtime"]["max_attempts"] = 1
+        engine = self.engine(batches.scripted((1,)))
+        with self.assertRaises(HarnessError) as caught:
+            engine.start("Implement greet", batches.plan())
+        self.assertEqual(caught.exception.stop["reason"], "task_attempts")
+        run_id = engine.run["id"]
+        source = engine.run["review_history"]["greet"][-1]["review_source"]["dispatch_id"]
+        registered = engine.waive(run_id, {"scope": "greet", "reason": "Owner permits this identified issue.",
+                                           "findings": [{"review_dispatch_id": source, "finding_index": 0}]})
+        waiver_id = registered["waiver"]["id"]
+        state = self.repo / ".harness"
+        active = observe.run_detail(state, run_id)
+        record = active["summary"]["rework"]["tasks"]["greet"]
+        [waived] = record["findings"]
+        self.assertEqual((waived["status"], waived["waiver_id"]), ("waived", waiver_id))
+        self.assertEqual(record["open_findings"], task_record([], [waived])["open_findings"])
+        self.assertEqual(record["open_findings"], [])
+        original = batches.state(engine)
+        damaged = copy.deepcopy(original)
+        damaged["accepted"] = []
+        damaged["finding_waivers"].append(None)
+        write_json(engine.directory / "state.json", damaged)
+        degraded = observe.run_detail(state, run_id)
+        self.assertIsNone(degraded["summary"])
+        self.assertEqual([row["state"] for row in degraded["finding_waivers"]], ["in_force", "unavailable"])
+        write_json(engine.directory / "state.json", original)
+        self.assertEqual(engine.resume(run_id)["status"], "completed")
+        finished = observe.run_detail(state, run_id)
+
+        self.run_browser({"id": run_id, "waiver": waiver_id, "identity": source + "#0",
+                          "active": active, "degraded": degraded, "finished": finished}, r"""
+  navigate("#/runs/" + D.id);
+  await respond("/api/runs/" + D.id, D.active);
+  const waived = one(attrIs("data-rework-waived", "1"));
+  one(attrIs("data-finding", D.identity), waived);
+  one(attrIs("data-rework-open", "0"));
+  fire(one(attrIs("data-tab", "meta")), "click");
+  function confirmWaiver(marker) {
+    const list = one(attrIs(marker, "true"));
+    const row = one(attrIs("data-waiver-state", "in_force"), list);
+    one(n => n.title === D.waiver, row);
+    one(attrIs("data-finding", D.identity), row);
+    return list;
+  }
+  confirmWaiver("data-finding-waivers");
+  navigate("#/");
+  navigate("#/runs/" + D.id);
+  await respond("/api/runs/" + D.id, D.degraded);
+  fire(one(attrIs("data-tab", "meta")), "click");
+  one(attrIs("data-waiver-state", "unavailable"), confirmWaiver("data-finding-waivers"));
+  navigate("#/");
+  navigate("#/runs/" + D.id);
+  await respond("/api/runs/" + D.id, D.finished);
+  assert.equal(all(attrIs("data-rework", "true")).length, 0);
+  fire(one(attrIs("data-tab", "meta")), "click");
+  confirmWaiver("data-result-finding-waivers");
+""")
+
     def test_a_task_stopped_at_its_attempt_limit_shows_its_record_and_its_batches(self):
         self.config.data["runtime"]["max_attempts"] = 3
 
@@ -2095,7 +2241,10 @@ class RecordedRunTests(RepoCase):
         rows, (a, b) = record["attempts"], record["findings"]
         self.assertEqual(([row["outcome"] for row in rows], a["status"], a["open_streak"], b["status"]),
                          (["rejected"] * 3, "open", 2, "resolved"))
-        for written, real in ((task_record([]), record), (attempt_row(1), rows[0]), (batch(1), rows[0]["reviews"][0]),
+        fixture = task_record([], [a, b])
+        self.assertEqual(fixture["open_findings"], [a])
+        self.assertEqual(record["open_findings"], fixture["open_findings"])
+        for written, real in ((fixture, record), (attempt_row(1), rows[0]), (batch(1), rows[0]["reviews"][0]),
                               (size(1), rows[0]["size"]), (change(1, 1), rows[1]["change"]), (decision(2), rows[1]["decision"]),
                               (finding_row("a"), a), (latest(2), a["latest"])):
             self.assertEqual(set(written), set(real))
@@ -2135,8 +2284,12 @@ class RecordedRunTests(RepoCase):
         _, saved = rework_cases.stopped_run(self)
         served = observe.run_detail(self.repo / ".harness", saved["id"])
         final = served["summary"]["rework"]["final"]
-        for written, real in ((final_record([]), final), (final_row(1), final["attempts"][0]),
-                              (batch(1), final["attempts"][0]["reviews"][0]), (finding_row("g"), final["findings"][0])):
+        fixture = final_record([], final["findings"])
+        self.assertEqual(fixture["open_findings"], final["findings"])
+        self.assertEqual(final["open_findings"], fixture["open_findings"])
+        for written, real in ((fixture, final), (final_row(1), final["attempts"][0]),
+                              (batch(1, round_number=None), final["attempts"][0]["reviews"][0]),
+                              (finding_row("g"), final["findings"][0])):
             self.assertEqual(set(written), set(real))
         self.run_browser({"detail": served, "final": final}, r"""
   navigate("#/runs/" + D.detail.id);

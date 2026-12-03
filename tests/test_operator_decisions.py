@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from harness.decisions import DecisionRecovery, read_decision
 from harness.util import HarnessError, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import add_worker_dispatch
+from test_harness import add_worker_dispatch, assert_stop
 
 
 class Fixture(DecisionRecovery):
@@ -74,8 +74,10 @@ class OperatorDecisionTests(unittest.TestCase):
         values, records = engine.prepare_operator_decisions([engine.response(request)])
         engine.context.run['dispatches'].append({'id': 'later', 'task_id': 'one', 'invoked': True})
         before = set((engine.context.directory / 'decisions').iterdir())
-        with self.assertRaisesRegex(HarnessError, 'stale'):
+        with self.assertRaises(HarnessError) as caught:
             engine.commit_resume_inputs(records)
+        assert_stop(self, caught.exception, "invalid_input", "stale_request",
+                    data={"option": "--operator-decision"}, source={"request_id": request["id"]})
         self.assertEqual(engine.context.run['operator_decisions'], [])
         self.assertEqual(set((engine.context.directory / 'decisions').iterdir()), before)
 
@@ -93,8 +95,10 @@ class OperatorDecisionTests(unittest.TestCase):
         self.assertEqual(engine.context.run['accepted'], {})
         engine.validate_decision_links()
         engine.context.run['dispatches'].append({'id': 'unrelated', 'task_id': 'two', 'invoked': True})
-        with self.assertRaisesRegex(HarnessError, 'stale after subsequent model invocation'):
+        with self.assertRaises(HarnessError) as caught:
             engine.prepare_operator_decision(engine.response(request, 'stop', 'Stop after unrelated work'))
+        assert_stop(self, caught.exception, "invalid_input", "stale_request",
+                    data={"option": "--operator-decision"}, source={"request_id": request["id"]})
 
     def test_unknown_scope_and_busy_rejected_without_writes(self):
         engine = self.engine
@@ -173,8 +177,10 @@ class OperatorDecisionTests(unittest.TestCase):
         engine.commit_resume_inputs([engine.prepare_operator_decision(engine.response(request))])
         self.assertIsNone(engine.pending_decision('one'))
         engine.context.run['dispatches'].append({'id': 'unrelated', 'task_id': 'two', 'invoked': True})
-        with self.assertRaisesRegex(HarnessError, 'stale after subsequent model invocation'):
+        with self.assertRaises(HarnessError) as caught:
             engine.prepare_operator_decision(engine.response(request, 'stop'))
+        assert_stop(self, caught.exception, "invalid_input", "stale_request",
+                    data={"option": "--operator-decision"}, source={"request_id": request["id"]})
 
     def test_handoff_binds_exact_accepted_worker_and_dependency(self):
         engine = self.engine

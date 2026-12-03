@@ -3,7 +3,7 @@ import io
 
 from harness import git
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -42,8 +42,9 @@ class StartupCheckoutTests(RepoCase):
         index = git.git_bytes(self.repo, "diff", "--cached", "--binary")
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "未提交变更"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--repo"})
         self.assertEqual(path.read_text(), "staged user work\n")
         self.assertEqual(git.git_bytes(self.repo, "diff", "--cached", "--binary"), index)
         self.assertEqual(git.git(self.repo, "show-ref"), refs)

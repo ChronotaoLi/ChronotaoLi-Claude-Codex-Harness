@@ -13,7 +13,7 @@ from harness.run_store import RunStore
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import EvidenceError, HarnessError, read_json
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, assert_stop
 from test_runtime_changes import finding, frozen_review_request, review_output, revised, set_review, trigger_kind
 
 
@@ -94,11 +94,13 @@ class FindingIdentityTests(unittest.TestCase):
                 self.assertEqual([r['finding_index'] for r in required_findings(run, 't', 'X3', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))], [0, 2])
                 # A copy whose rows no longer equal what the dispatch received cannot close anything.
                 second['required_findings'] = list(reversed(copy_rows))
-                with self.assertRaisesRegex(HarnessError, '对照不符'):
+                with self.assertRaises(HarnessError) as caught:
                     required_findings(run, 't', 'X2', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"dispatch_id": "R2"})
                 second['required_findings'] = copy_rows[:1]
-                with self.assertRaisesRegex(HarnessError, '对照不符'):
+                with self.assertRaises(HarnessError) as caught:
                     required_findings(run, 't', 'X2', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"dispatch_id": "R2"})
 
     def disposed(self, record, run, tmp, ident, snapshot, statuses, *, qualified=True, **extra):
         """Record a review of snapshot that disposes the rows its dispatch received; an unqualified one has no
@@ -164,10 +166,12 @@ class FindingIdentityTests(unittest.TestCase):
                     with self.subTest(record=entry['review_source']['dispatch_id'], tamper=name):
                         entry['required_findings'] = tamper(original)
                         # Neither list may be derived from a history with a copy that differs.
-                        with self.assertRaisesRegex(HarnessError, '对照不符'):
+                        with self.assertRaises(HarnessError) as caught:
                             required_findings(run, 't', 'X5', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
-                        with self.assertRaisesRegex(HarnessError, '对照不符'):
+                        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"dispatch_id": entry["review_source"]["dispatch_id"]})
+                        with self.assertRaises(HarnessError) as caught:
                             repair_findings(run, 't', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))
+                        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"dispatch_id": entry["review_source"]["dispatch_id"]})
                 entry['required_findings'] = original
             self.assertEqual(labels(repair_findings(run, 't', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))), ['A', 'B'])
 
@@ -184,10 +188,9 @@ class FindingIdentityTests(unittest.TestCase):
                 record('R2', review_output(summary='s', finding_dispositions=dispositions),
                        'X2', required_findings=rows if keep_copy else [], status='invalidated')
                 for calculate in (lambda: required_findings(run, 't', 'X3', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])), lambda: repair_findings(run, 't', files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))):
-                    with self.assertRaisesRegex(EvidenceError, '对照不符') as caught:
+                    with self.assertRaises(EvidenceError) as caught:
                         calculate()
-                    self.assertEqual((caught.exception.stop['kind'], caught.exception.stop['reason']),
-                                     ('evidence', 'runtime_integrity'))
+                    assert_stop(self, caught.exception, "evidence", "runtime_integrity")
 
     def test_resolution_on_one_candidate_survives_an_unusable_reopening_on_another(self):
         with TemporaryDirectory() as tmp:

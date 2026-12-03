@@ -200,7 +200,9 @@ class PrimaryProcessCheckpointTests(RepoCase):
         with patch.object(interrupts, "ENABLED", True), interrupts.installed(), \
                 patch.object(subprocess.Popen, "wait", timed_out_slice):
             result = backend.invoke(role="commander", model={"cli": "codex"}, cwd=self.repo,
-                                    job=job, schema={}, prompt="", run_path=None, on_start=None)
+                                    job=job, schema={}, prompt="", run_path=None, on_start=None,
+                                    call_limits={"agent_timeout_seconds": 60, "verify_timeout_seconds": 30,
+                                                 "claude_max_turns": None})
             self.assertEqual(result, payload)
             self.assertEqual(read_json(job / "process.outcome.json")["termination_reason"], "normal")
             self.assertIsNone(interrupts.active().delivered_from)
@@ -217,7 +219,9 @@ class PrimaryProcessCheckpointTests(RepoCase):
         result_path = job / "response.json"
         backend.argv = [sys.executable, "-c", f"from pathlib import Path; Path({str(result_path)!r}).write_text('{{}}')"]
         invoke_options = dict(role="commander", model={"cli": "codex"}, cwd=self.repo,
-                              job=job, schema={}, prompt="", run_path=None, on_start=None)
+                              job=job, schema={}, prompt="", run_path=None, on_start=None,
+                                    call_limits={"agent_timeout_seconds": 60, "verify_timeout_seconds": 30,
+                                                 "claude_max_turns": None})
         with interrupts.installed():
             self.assertIsNone(interrupts.active())
             with interrupts.publishing(), self.assertRaises(HarnessError) as refused:

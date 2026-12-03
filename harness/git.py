@@ -149,7 +149,7 @@ def _fixed_options():
 
 
 def invocation(repo, args, *, effect, deadline, binding=None, index_file=None, literal_pathspecs=False,
-               isolated_config=False, _config=None, _c_locale=False):
+               isolated_config=False, _config=None, _c_locale=False, _ignore_excludes=None):
     """The argv and environment of one Harness Git call; ``args`` are passed through unchanged.
 
     ``_config`` is None or _RANGE_DIFF_CONFIG itself, whose settings follow the fixed ones as ``-c``:
@@ -160,6 +160,7 @@ def invocation(repo, args, *, effect, deadline, binding=None, index_file=None, l
     ``init`` makes ``repo/.git`` rather than finding a repository, so its name read
     chooses its own configuration context, pinned to that directory (_configured_hooks).
     The rollback listing requests ``_c_locale`` to recognize Git's unsupported -z diagnostic.
+    The sparse ignore projection passes an absolute excludes path to its read-only check-ignore call.
     """
     _check_read_only(effect)
     _check_config(_config)
@@ -170,6 +171,12 @@ def invocation(repo, args, *, effect, deadline, binding=None, index_file=None, l
     prefix += _fixed_options()
     if _config is _RANGE_DIFF_CONFIG:  # the module's tuple, never the caller's object
         prefix += [item for setting in _RANGE_DIFF_CONFIG for item in ("-c", setting)]
+    if _ignore_excludes is not None:
+        if effect is not READ or tuple(args) != ("check-ignore", "-v", "-z", "--stdin", "--no-index") \
+                or not Path(_ignore_excludes).is_absolute():
+            raise HarnessError("Git 忽略规则投影需要绝对的 excludesFile 路径和只读的 check-ignore 命令",
+                               stop=stops.make("runtime_failure", "invariant"))
+        prefix += ["-c", "core.excludesFile=" + str(_ignore_excludes)]
     if literal_pathspecs:
         prefix.append("--literal-pathspecs")
     env = {key: value for key, value in os.environ.items()
@@ -940,6 +947,13 @@ def ignored_paths(repo: Path, *, binding=None):
         "--no-empty-directory", "-z", effect=READ, binding=binding).split(b"\0") if name)
 
 
+def ignored_files(repo: Path, *, binding=None):
+    """Git's file-level ignored listing, with nested repositories left folded."""
+    return [os.fsdecode(name) for name in git_bytes(
+        repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
+        effect=READ, binding=binding).split(b"\0") if name]
+
+
 def bounded_paths(names):
     """A path-only listing: the sorted prefix within 100 entries and 8 KiB; the rest is counted."""
     entries, size = [], 2
@@ -962,6 +976,291 @@ _SEARCH = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0) or os.O_RDONLY
 _TYPE_ERRNOS = frozenset(getattr(errno, name) for name in (
     "ELOOP", "EMLINK", "ENOTDIR", "EISDIR", "ENXIO", "ENODEV", "EOPNOTSUPP", "ENOTSUP") if hasattr(errno, name))
 
+
+def _has_symlink_parent(held, root, name):
+    """Walk the ancestors of one canonical path without following links."""
+    parent = root
+    try:
+        for segment in name.split("/")[:-1]:
+            try:
+                child = held.open(segment, _SEARCH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=parent)
+            except FileNotFoundError:
+                return False
+            except OSError as error:
+                if error.errno not in _TYPE_ERRNOS:
+                    raise
+                try:
+                    mode = os.stat(segment, dir_fd=parent, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISDIR(mode):
+                    raise
+                return stat.S_ISLNK(mode)
+            previous, parent = parent, child
+            if previous != root:
+                held.close(previous)
+        return False
+    finally:
+        if parent != root:
+            held.close(parent)
+
+
+def _ignore_git_result(result, command, *, allowed=(0,)):
+    if result.returncode not in allowed:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise HarnessError(f"git {command} 失败（退出码 {result.returncode}）：{detail}",
+                           stop=stops.make("runtime_failure", "io", data={"error_type": "GitExit"}))
+    return result.stdout
+
+
+def _check_ignore_payload(names):
+    return b"".join(b"./" + os.fsencode(name) + b"\0" for name in names)
+
+
+def _checked_ignore_rules(result):
+    fields = _ignore_git_result(result, "check-ignore", allowed=(0, 1)).split(b"\0")
+    rules = {}
+    for offset in range(0, len(fields) - 1, 4):
+        source, line, pattern, path = fields[offset:offset + 4]
+        rules[os.fsdecode(path.removeprefix(b"./"))] = (os.fsdecode(source), int(line), os.fsdecode(pattern))
+    return rules
+
+
+def _plan_evidence_index(repo, binding, names):
+    """Find exact tracked names and identify .gitignore blobs Git may read from the index."""
+    result = git_process(repo, "ls-files", "-t", "--stage", "-z", effect=READ, binding=binding)
+    untracked, sparse_rules, tracked_ancestors = set(names), {}, set()
+    for row in _ignore_git_result(result, "ls-files").split(b"\0"):
+        if row:
+            header, name = row.split(b"\t", 1)
+            tag, _, oid, stage = header.split()
+            name = os.fsdecode(name)
+            untracked.discard(name)
+            # A plain pathspec may still match a tracked descendant even when
+            # it names no index entry itself.
+            ancestor = name.rpartition("/")[0]
+            while ancestor:
+                if ancestor in untracked:
+                    tracked_ancestors.add(ancestor)
+                ancestor = ancestor.rpartition("/")[0]
+            if tag == b"S" and stage == b"0" and name.rsplit("/", 1)[-1] == ".gitignore":
+                sparse_rules[name] = oid.decode("ascii")
+    return sorted(untracked), sparse_rules, tracked_ancestors
+
+
+def _ignore_ancestors(name):
+    """Yield the ignore files Git would consult for a relative path, from the root down."""
+    yield ".gitignore"
+    for offset, char in enumerate(name):
+        if char == "/":
+            yield name[:offset + 1] + ".gitignore"
+
+
+def _open_ignore_rule(held, parent, leaf, *, indexed):
+    if parent is None:
+        return None
+    try:
+        return held.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as error:
+        if indexed or stops.missing_or_replaced(error) or error.errno == errno.EMLINK:
+            return None
+        raise
+
+
+def _missing_index_rules(repo, binding, names, sparse_rules):
+    """Restrict sparse handling to relevant files Git cannot open in the worktree."""
+    relevant = {rule for name in names for rule in _ignore_ancestors(name) if rule in sparse_rules}
+    if not relevant:
+        return {}
+
+    def find(held):
+        root = _open_snapshot_root(held, repo, binding)
+        missing = {}
+        for name, parent, leaf in _parents(held, root, sorted(relevant)):
+            fd = _open_ignore_rule(held, parent, leaf, indexed=True)
+            if fd is None:
+                missing[name] = sparse_rules[name]
+            else:
+                held.close(fd)
+        return missing
+
+    return with_descriptors(find)
+
+
+def _materialize_ignore_rules(repo, binding, projection, names, sparse_rules):
+    rule_names = sorted({rule for name in names for rule in _ignore_ancestors(name)})
+    blobs = {}
+
+    def copy_rules(held):
+        root = _open_snapshot_root(held, repo, binding)
+        for rule, parent, leaf in _parents(held, root, rule_names):
+            # Git opens its per-directory rules without following a symlink. An
+            # index blob is used if that open fails and the entry is skip-worktree.
+            data = None
+            fd = _open_ignore_rule(held, parent, leaf, indexed=rule in sparse_rules)
+            if fd is not None:
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        with open(fd, "rb", closefd=False) as stream:
+                            data = stream.read()
+                finally:
+                    held.close(fd)
+            elif rule in sparse_rules:
+                oid = sparse_rules[rule]
+                if oid not in blobs:
+                    result = git_process(repo, "cat-file", "blob", oid, effect=READ, binding=binding)
+                    blobs[oid] = _ignore_git_result(result, "cat-file")
+                data = blobs[oid]
+            if data is not None:
+                target = projection / rule
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+        for name, parent, leaf in _parents(held, root, names):
+            if parent is None:
+                continue
+            try:
+                mode = os.stat(leaf, dir_fd=parent, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                continue
+            # Only directory-only rules need the leaf type. Rule files are
+            # copied above; the other regular files and links need no contents.
+            if stat.S_ISDIR(mode):
+                (projection / name).mkdir(parents=True, exist_ok=True)
+
+    with_descriptors(copy_rules)
+
+
+def _ignore_temp_root(repo, binding):
+    """Choose a projection parent without testing it by creating a file."""
+    registry = worktree_registry(repo, binding=binding)
+    if registry is None:
+        raise OSError("cannot confirm the worktree registry for an ignore projection")
+    checkouts = [Path(os.fsdecode(location)).resolve() for location in registry.values()]
+    identities = set()
+    for checkout in checkouts:
+        try:
+            info = checkout.stat()
+        except FileNotFoundError:
+            continue
+        identities.add((info.st_dev, info.st_ino))
+
+    for raw in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+        if not raw or not Path(raw).is_absolute():
+            continue
+        try:
+            root = Path(raw).resolve()
+            if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
+                continue
+            if any(root.is_relative_to(checkout) for checkout in checkouts) or not _private_index(repo, binding, root):
+                continue
+            if _outside_checkout_ancestors(root, identities):
+                return root
+        except (OSError, RuntimeError):
+            # An inaccessible parent or symlink loop cannot be checked.
+            continue
+    raise OSError("no temporary directory outside registered worktrees and Git directories")
+
+
+def _outside_checkout_ancestors(root, identities):
+    """Check directory identities and local Git markers, including gitfiles."""
+    for ancestor in (root, *root.parents):
+        info = ancestor.stat()
+        if (info.st_dev, info.st_ino) in identities:
+            return False
+        try:
+            (ancestor / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        # With --separate-git-dir, worktree list may name the metadata
+        # directory as its first entry. The actual checkout has a gitfile.
+        return False
+    return True
+
+
+def _sparse_ignore_rules(repo, binding, names, sparse_rules):
+    """Run Git against a private worktree containing just applicable rules and directories."""
+    result = git_process(repo, "config", "--null", "--path", "--get", "core.excludesFile",
+                         effect=READ, binding=binding)
+    raw_path = _ignore_git_result(result, "config", allowed=(0, 1)).removesuffix(b"\0")
+    excludes = os.fsdecode(raw_path)
+    # A relative excludes file resolves from the real worktree.
+    absolute_excludes = repo.absolute() / excludes if excludes and not Path(excludes).is_absolute() else None
+    by_parent = {}
+    for name in names:
+        by_parent.setdefault(name.rpartition("/")[0], []).append(name)
+
+    temp_root = _ignore_temp_root(repo, binding)
+    rules = {}
+    for siblings in by_parent.values():
+        # Rules for a different parent could create a directory that one of
+        # these paths names but that does not exist in the real checkout.
+        with tempfile.TemporaryDirectory(prefix="harness-ignore-", dir=temp_root) as directory:
+            projection = Path(directory).resolve()
+            _materialize_ignore_rules(repo, binding, projection, siblings, sparse_rules)
+            check_worktree_binding(repo, binding)
+            deadline = time.monotonic() + 60
+            argv, env = invocation(projection, ("check-ignore", "-v", "-z", "--stdin", "--no-index"),
+                                   effect=READ, deadline=deadline, binding={**binding, "worktree": str(projection)},
+                                   _ignore_excludes=absolute_excludes)
+            result = _launch(argv, env, effect=READ, input=_check_ignore_payload(siblings), deadline=deadline)
+            check_worktree_binding(repo, binding)
+            rules.update(_checked_ignore_rules(result))
+    if absolute_excludes is not None:
+        rules = {name: (excludes if source == str(absolute_excludes) else source, line, pattern)
+                 for name, (source, line, pattern) in rules.items()}
+    return rules
+
+
+def ignored_untracked(repo: Path, paths, *, binding) -> dict[str, tuple[str, int, str]]:
+    """Return Git's exclude rule for each ignored, untracked path, even when the path is absent.
+
+    The caller supplies canonical repository-relative evidence paths. Paths below symlinks
+    are left to evidence collection, since check-ignore rejects a whole batch containing one.
+    """
+    names = sorted(set(paths))
+    if not names:
+        return {}
+
+    def query_paths(held):
+        root = _open_snapshot_root(held, repo, binding)
+        return [name for name in names if not _has_symlink_parent(held, root, name)]
+
+    def check(names, *, no_index):
+        if not names:
+            return {}
+        options = ("--no-index",) if no_index else ()
+        return _checked_ignore_rules(git_process(repo, "check-ignore", "-v", "-z", "--stdin", *options,
+                                               effect=READ, binding=binding, input=_check_ignore_payload(names)))
+
+    try:
+        names = with_descriptors(query_paths)
+        if not names:
+            return {}
+        names, sparse_rules, tracked_ancestors = _plan_evidence_index(repo, binding, names)
+        missing = _missing_index_rules(repo, binding, names, sparse_rules) if sparse_rules else {}
+        ordinary, sparse = [], []
+        for name in names:
+            batch = sparse if any(rule in missing for rule in _ignore_ancestors(name)) else ordinary
+            batch.append(name)
+        # check-ignore otherwise suppresses literal wildcard names or directory names
+        # whenever their pathspec matches some *other* tracked entry.
+        rules = check(ordinary, no_index=True)
+        # Where index lookup is needed, any native match (including a negation) is definitive.
+        native = check(sparse, no_index=False)
+        rules.update(native)
+        # An index miss for a plain path is conclusive when there is neither
+        # an exact entry (already excluded above) nor a tracked descendant.
+        # Leave non-ASCII names to Git in case of filesystem normalization.
+        unresolved = [name for name in sparse if name not in native and (
+            name in tracked_ancestors or not name.isascii() or any(char in name for char in "*?["))]
+        if unresolved:
+            rules.update(_sparse_ignore_rules(repo, binding, unresolved, missing))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise HarnessError(f"无法检查计划证据路径的 Git 忽略规则：{error}",
+                           stop=stops.make("runtime_failure", "io",
+                                           data={"error_type": type(error).__name__})) from error
+    return {name: rule for name, rule in rules.items() if not rule[2].startswith("!")}
 
 def _type_changed(name):
     return HarnessError(f"快照读取期间路径类型已改变；保留现场：{describe_paths([name])}",

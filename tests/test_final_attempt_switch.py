@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import harness.dispatch as dispatch
 import harness.finalization as finalization
-from harness import cli, interrupts, stops
+from harness import budgets, cli, interrupts, stops
 from harness.adapters import CLIBackend
 from harness.contracts import review_approved
 from harness.dispatch import Dispatcher
@@ -27,7 +27,7 @@ from harness.run_context import RunContext
 from harness.run_store import RunStore
 from harness.state_files import Outcome, StateFiles, Step
 from harness.util import HarnessError, dump, read_json, write_json
-from test_harness import RepoCase, after_save
+from test_harness import RepoCase, after_save, assert_stop
 from test_provider_failures import FifoWatchdog
 import test_review_batches as batches   # by module: a TestCase imported by name is collected again here
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
@@ -149,16 +149,24 @@ def rejected_on_c(case, engine, run):
         run()
 
 
+def switch_candidate_mode(path):
+    """Change the snapshot's mode without changing the file's Git executable bit."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(mode ^ stat.S_IWGRP)
+    return mode
+
+
 def written_on_b(case, engine, backend, *, published=False):
     """C rejected and stopped before the decide: A's whole-run review returns and the run stops before judging it; on
     B the leave of A's attempt writes its record file. Inject a departure before the ledger takes it
-    (``published``: right after its transition). Returns the candidate file and A's receipt; the candidate is B."""
+    (``published``: right after its transition). Returns the candidate file, A's receipt and C's original mode.
+    The candidate is B when this helper returns."""
     hello = engine.worktree / "hello.py"
-    os.chmod(hello, 0o664)                              # A
+    c_mode = switch_candidate_mode(hello)               # A
     with before_judgment(backend, 2), case.assertRaises(KeyboardInterrupt):
         case.engine(backend).resume(engine.run["id"])
     receipt = batches.state(engine)["review_receipts"][KEY]
-    os.chmod(hello, 0o646)                              # B
+    hello.chmod(c_mode ^ stat.S_IWOTH)                   # B
     resumed = case.engine(backend)
     window, hit = ((batches.interrupt_at_event(resumed, "final_attempt_left"), [True]) if published
                    else at_leave_write(interrupted_cut))
@@ -167,7 +175,7 @@ def written_on_b(case, engine, backend, *, published=False):
     case.assertTrue(hit)
     saved = batches.state(engine)
     case.assertEqual((statuses(saved)[1] == "running", KEY in saved["review_receipts"]), (not published, not published))
-    return hello, receipt
+    return hello, receipt, c_mode
 
 
 def call_trace(calls):
@@ -186,7 +194,7 @@ def statuses(saved):
 class AttemptSwitchTests(RepoCase):
     def setUp(self):
         super().setUp()
-        self.config.data["runtime"].update(max_attempts=10)
+        self.config.data["runtime"].update(max_attempts=10, max_final_rejections=5)
 
     def fourth_returned(self, backend):
         """The fourth attempt's first batch returns and the run stops before it is judged."""
@@ -210,7 +218,7 @@ class AttemptSwitchTests(RepoCase):
         backend = three_rejections(reject_on_a)
         engine, saved = self.fourth_returned(backend)
         receipt, reopened = saved["review_receipts"][KEY], saved["final_history"][-1]["required_findings"][0]
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(statuses(result), ["rejected"] * 3 + ["left_rejected", "approved"])
@@ -235,13 +243,14 @@ class AttemptSwitchTests(RepoCase):
                 raise HarnessError("Reviewer service unavailable")
         backend = three_rejections(unreturned)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "Reviewer service unavailable"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", batches.plan())
+        assert_stop(self, caught.exception, "provider_failure", "unknown", data={"role": "reviewer"}, source={"task_id": "final"})
         saved = batches.state(engine)
         receipt = saved["review_receipts"][KEY]
         self.assertNotIn("artifact_digest", receipt)
         self.assertFalse(Path(receipt["artifact"]).exists())
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(statuses(result), ["rejected"] * 3 + ["running", "approved"])
@@ -253,7 +262,7 @@ class AttemptSwitchTests(RepoCase):
         """T4-3: the record file is written before the ledger; a failed write changes nothing the resume needs."""
         backend = three_rejections(reject_on_a)
         engine, saved = self.fourth_returned(backend)
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         original, hit = finalization.write_json, []
 
         def writing(path, value):
@@ -324,7 +333,7 @@ class AttemptSwitchTests(RepoCase):
         receipt = old["review_receipts"][KEY]
         self.assertNotIn("artifact_digest", receipt)
         digest = hashlib.sha256(Path(receipt["artifact"]).read_bytes()).hexdigest()
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         written = finalization.write_json
 
         def failing(path, value):
@@ -358,14 +367,14 @@ class AttemptSwitchTests(RepoCase):
             engine.start("Implement greet", batches.plan())
         self.assertEqual(statuses(batches.state(engine)), ["approved"])
         hello = engine.worktree / "hello.py"
-        os.chmod(hello, 0o664)
+        a_mode = switch_candidate_mode(hello)
         phase["b"] = True
         with before_judgment(backend, 2), self.assertRaises(KeyboardInterrupt):
             self.engine(backend).resume(engine.run["id"])
         saved = batches.state(engine)
         self.assertEqual(statuses(saved), ["approved", "running"])
         self.assertIn(KEY, saved["review_receipts"])
-        os.chmod(hello, 0o644)
+        os.chmod(hello, a_mode)
         before = len(batches.calls(backend, kind="final_review"))
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
@@ -385,13 +394,13 @@ class AttemptSwitchTests(RepoCase):
                 engine.start("Implement greet", batches.plan())
             hello = engine.worktree / "hello.py"
             a_digest = batches.state(engine)["final_history"][-1]["snapshot_digest"]
-            os.chmod(hello, 0o664)                      # B: A is left; B's first batch returns, unregistered
+            a_mode = switch_candidate_mode(hello)       # B: A is left; B's first batch returns, unregistered
             with self.assertRaises(KeyboardInterrupt):
                 self.engine(backend).resume(engine.run["id"])
             mid = batches.state(engine)
             self.assertEqual(statuses(mid), ["rejected"] * 3 + ["left_rejected", "running"])
             b_receipt = mid["review_receipts"][KEY]
-            os.chmod(hello, 0o644)                      # back to A
+            os.chmod(hello, a_mode)                     # back to A
             before = len(backend.calls)
             result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
@@ -413,14 +422,16 @@ class AttemptSwitchTests(RepoCase):
         backend = LingeringCLI(self.config, self.repo, "final_review")
         self.addCleanup(backend.release)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "Process evidence incomplete"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", batches.plan())
         backend.release()
         stopped = batches.state(engine)
         receipt = stopped["review_receipts"][KEY]
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                    data={"returned_unsealed": False}, source={"dispatch_id": receipt["dispatch_id"]})
         self.assertIn("terminal_capture_digest", receipt)
         hello = engine.worktree / "hello.py"
-        os.chmod(hello, 0o664)
+        original_mode = switch_candidate_mode(hello)
         calls = len(backend.calls)
         # The leave applies the same rule when a path reaches it without resume's preflight check.
         skip = lambda: patch.object(ResultReceipts, "validate_pending_terminal_captures", autospec=True)
@@ -435,7 +446,7 @@ class AttemptSwitchTests(RepoCase):
                 self.assertEqual(saved["final_history"], stopped["final_history"])
                 self.assertEqual(saved["review_receipts"][KEY], receipt)
                 self.assertEqual(len(backend.calls), calls)
-        os.chmod(hello, 0o644)
+        os.chmod(hello, original_mode)
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(backend.calls), calls)
@@ -447,10 +458,11 @@ class AttemptSwitchTests(RepoCase):
         backend = three_rejections()
         engine, saved = self.fourth_returned(backend)
         rows = saved["final_history"][-1]["required_findings"]
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(statuses(result), ["rejected"] * 3 + ["invalidated", "approved"])
+        self.assertEqual(budgets.final_rejections_used(result), 3)
         left = result["final_history"][3]
         self.assert_left(left, saved["review_receipts"][KEY], "invalidated")
         self.assertTrue(review_approved(left["review"]))
@@ -467,7 +479,7 @@ class AttemptSwitchTests(RepoCase):
                 result.pop("summary")
         backend = three_rejections(unreadable)
         engine, saved = self.fourth_returned(backend)
-        os.chmod(engine.worktree / "hello.py", 0o664)
+        switch_candidate_mode(engine.worktree / "hello.py")
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         left = result["final_history"][3]
@@ -490,13 +502,13 @@ class AttemptSwitchTests(RepoCase):
         with after_first_approval(), self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", batches.plan())
         hello = engine.worktree / "hello.py"
-        os.chmod(hello, 0o664)                          # T
+        s_mode = switch_candidate_mode(hello)                          # T
         phase["race"] = True
         build = PacketBuilder.final_review_packet
 
         def built_then_switched(service, **kwargs):
             packet = build(service, **kwargs)
-            os.chmod(hello, 0o644)                      # back to S before the dispatch binds its snapshot
+            os.chmod(hello, s_mode)                     # back to S before the dispatch binds its snapshot
             return packet
         with patch.object(PacketBuilder, "final_review_packet", autospec=True, side_effect=built_then_switched), \
                 patch.object(Dispatcher, "require_review_candidate", autospec=True), \
@@ -511,8 +523,8 @@ class AttemptSwitchTests(RepoCase):
         calls = len(backend.calls)
         with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
-        self.assertIn("不属于同一候选", str(caught.exception))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"dispatch_id": receipt["dispatch_id"]})
         saved = batches.state(engine)
         self.assertNotEqual(saved["status"], "completed")
         self.assertEqual(batches.stop_of(saved), ("evidence", "runtime_integrity"))
@@ -529,7 +541,7 @@ class AttemptSwitchTests(RepoCase):
         receipt = batches.state(engine)["review_receipts"][KEY]
         self.assertIn("artifact_digest", receipt)
         hello = engine.worktree / "hello.py"
-        os.chmod(hello, 0o664)                          # B
+        a_mode = switch_candidate_mode(hello)                          # B
         window, hit = at_leave_write(interrupted_cut, after=written)
         with window, self.assertRaises(KeyboardInterrupt):
             self.engine(backend).resume(engine.run["id"])
@@ -539,7 +551,7 @@ class AttemptSwitchTests(RepoCase):
         self.assertEqual(stopped["review_receipts"][KEY], receipt)
         on_disk = read_json(Path(stopped["final_history"][0]["artifact"]))["status"]
         self.assertEqual(on_disk != "running", written)
-        os.chmod(hello, 0o644)                          # A again
+        os.chmod(hello, a_mode)                         # A again
         return engine, receipt
 
     def test_a_written_leave_stands_when_the_candidate_changes_back(self):
@@ -650,13 +662,14 @@ class AttemptSwitchTests(RepoCase):
                 with after_first_approval(), self.assertRaises(KeyboardInterrupt):
                     engine.start("Implement greet", batches.plan())
                 hello = engine.worktree / "hello.py"
-                os.chmod(hello, 0o664)                  # B
+                a_mode = switch_candidate_mode(hello)  # B
                 phase["b"] = True
                 with before_judgment(backend, 2), self.assertRaises(KeyboardInterrupt):
                     self.engine(backend).resume(engine.run["id"])
                 receipt = batches.state(engine)["review_receipts"][KEY]
-                os.chmod(hello, 0o644)                  # A
-                window, hit = at_leave_write(lambda: os.chmod(hello, 0o646))     # C, while the leave writes
+                os.chmod(hello, a_mode)                 # A
+                # C, while the leave writes.
+                window, hit = at_leave_write(lambda: hello.chmod(a_mode ^ stat.S_IWOTH))
                 with window, self.assertRaises(HarnessError) as caught:
                     self.engine(backend).resume(engine.run["id"])
                 self.assertTrue(hit)
@@ -694,8 +707,8 @@ class AttemptSwitchTests(RepoCase):
                     backend = c_then_a(verdict)
                     engine = self.engine(backend)
                     rejected_on_c(self, engine, lambda: engine.start("Implement greet", batches.plan()))
-                    hello, receipt = written_on_b(self, engine, backend, published=published)
-                    os.chmod(hello, 0o644)                  # C
+                    hello, receipt, c_mode = written_on_b(self, engine, backend, published=published)
+                    os.chmod(hello, c_mode)                 # C
                     seen, change = [], backend.change
 
                     def observe(backend, kwargs, packet, result, change=change, engine=engine, seen=seen):
@@ -731,13 +744,13 @@ class AttemptSwitchTests(RepoCase):
                 backend = c_then_a(verdict)
                 engine = self.engine(backend)
                 rejected_on_c(self, engine, lambda: engine.start("Implement greet", batches.plan()))
-                hello, receipt = written_on_b(self, engine, backend)
+                hello, receipt, c_mode = written_on_b(self, engine, backend)
                 state = engine.directory / "state.json"
                 ledger = state.read_bytes()
                 artifact = Path(batches.state(engine)["final_history"][1]["artifact"])
                 written = artifact.read_bytes()
                 published = {}
-                for name, mode in (("A", 0o664), ("B", 0o646), ("C", 0o644)):
+                for name, mode in (("A", c_mode ^ stat.S_IWGRP), ("B", c_mode ^ stat.S_IWOTH), ("C", c_mode)):
                     state.write_bytes(ledger)
                     os.chmod(hello, mode)
                     resumed = self.engine(backend)
@@ -774,8 +787,8 @@ class AttemptSwitchTests(RepoCase):
         resumed = self.engine(backend)
         rejected_on_c(self, resumed, lambda: resumed.resume(engine.run["id"], environment_update=update))
         self.assertTrue(batches.state(engine)["environment_updates"])
-        hello, receipt = written_on_b(self, engine, backend)
-        os.chmod(hello, 0o644)                          # C
+        hello, receipt, c_mode = written_on_b(self, engine, backend)
+        os.chmod(hello, c_mode)                         # C
         seen, preflight = [], PacketBuilder.preflight_final_context
 
         def observed(service, *args, **kwargs):
@@ -819,7 +832,7 @@ class AbandonWrittenLeaveTests(RepoCase):
         self.backend = c_then_a(verdict)
         self.original = self.engine(self.backend)
         rejected_on_c(self, self.original, lambda: self.original.start("Implement greet", batches.plan()))
-        self.candidate, self.receipt = written_on_b(self, self.original, self.backend)
+        self.candidate, self.receipt, self.candidate_c_mode = written_on_b(self, self.original, self.backend)
         self.ident = self.original.run["id"]
         self.state_path = self.original.directory / "state.json"
         self.saved = batches.state(self.original)
@@ -860,7 +873,8 @@ class AbandonWrittenLeaveTests(RepoCase):
                 before = self.state_path.read_bytes()
                 event_path = self.original.directory / "events.jsonl"
                 events_before = event_path.read_bytes()
-                for mode in (0o664, 0o646, 0o644):
+                c_mode = self.candidate_c_mode
+                for mode in (c_mode ^ stat.S_IWGRP, c_mode ^ stat.S_IWOTH, c_mode):
                     with self.subTest(candidate=oct(mode)):
                         self.state_path.write_bytes(before)
                         event_path.write_bytes(events_before)

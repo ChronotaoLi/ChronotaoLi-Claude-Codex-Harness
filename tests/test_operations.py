@@ -24,7 +24,10 @@ from harness.operations import OperationRecord
 from harness.shared import asset_digest
 from harness.util import HarnessError, read_json, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import ROOT, RepoCase, scratch, write_operator_config, write_project_config
+from test_harness import (
+    ROOT, RepoCase, scratch, write_operator_config, write_project_config,
+    approve_first_plan_args, assert_stop, cli_notice,
+)
 from test_project_config_gate import deep_dotted, deep_header
 
 
@@ -101,7 +104,7 @@ class OperationRecordTests(OperationCase):
         code, output, errors = self.invoke(["run", "Implement greet", "--operation-id", "op-a"], backend)
         self.assertEqual(code, 0, errors)
         result = json.loads(output)  # a single JSON document; trailing data would fail to parse
-        self.assertEqual(set(result), {"id", "status", "branch", "worktree", "accepted", "operation_id", "result"})
+        self.assertEqual(set(result), {"id", "status", "branch", "worktree", "accepted", "operation_id", "result", "finding_waivers"})
         self.assertEqual(result["operation_id"], "op-a")
         self.assertEqual(result["status"], "completed")
         run_id = result["id"]
@@ -190,13 +193,14 @@ class OperationRecordTests(OperationCase):
         code, output, errors = self.invoke(["run", "Implement greet", "--operation-id", "op-b"])
         self.assertEqual(code, 2)
         self.assertEqual(output, "")
-        self.assertIn("已跟踪", errors)
+        stop = cli_notice(errors)
+        self.assertEqual((stop["kind"], stop["reason"], stop["data"]["option"]),
+                         ("invalid_input", "cli_arguments", "--repo"))
         record = self.record("op-b")
         self.assertEqual((record["status"], record["run_id"], record["run_linked_at"], record["exit_status"]),
                          ("finished", None, None, 2))
-        self.assertEqual((record["result_status"], record["stop"]["kind"], record["stop"]["reason"]),
-                         (None, "invalid_input", "cli_arguments"))
-        self.assertIn("已跟踪", record["error"])
+        self.assertIsNone(record["result_status"])
+        self.assertEqual({key: value for key, value in record["stop"].items() if key != "detail"}, stop)
         self.assertFalse((self.state / "runs").exists())
 
     def test_failure_after_run_creation_keeps_link_and_original_error(self):
@@ -223,18 +227,19 @@ class OperationRecordTests(OperationCase):
         self.assertNotIn("result", paused)
         run_id = paused["id"]
         start = self.record("op-start")
-        code, output, errors = self.invoke(["resume", run_id, "--approve-plan", "--operation-id", "op-resume"])
+        approval = approve_first_plan_args(self, run_id)
+        code, output, errors = self.invoke(["resume", run_id, *approval, "--operation-id", "op-resume"])
         self.assertEqual(code, 0, errors)
         result = json.loads(output)
-        self.assertEqual(set(result), {"id", "status", "branch", "worktree", "operation_id", "result"})
+        self.assertEqual(set(result), {"id", "status", "branch", "worktree", "operation_id", "result", "finding_waivers"})
         self.assertEqual((result["id"], result["status"], result["operation_id"]), (run_id, "completed", "op-resume"))
         record = self.record("op-resume")
         self.assertEqual((record["kind"], record["status"], record["run_id"], record["exit_status"],
                           record["result_status"]), ("resume", "finished", run_id, 0, "completed"))
         self.assertEqual(record["arguments"], {
-            "run_id": run_id, "approve_plan": True, "step": False, "no_dispatch": False, "reverify": False,
+            "run_id": run_id, "approve_plan": approval[1], "step": False, "no_dispatch": False, "reverify": False,
             "confirm_exited": [], "environment_update": None,
-            "operator_decision": [], "reject_request": None, "accept_review": None, "scope": []})
+            "operator_decision": [], "reject_request": None, "accept_review": None, "scope": [], "limit": []})
         self.assertIsInstance(record["run_linked_at"], float)
         self.assertEqual([event["operation_id"] for event in self.events(run_id, "run_resumed")], ["op-resume"])
         self.assertIn(notice("run_resumed", run_id, "op-resume"), errors.splitlines())
@@ -298,7 +303,7 @@ class OperationRecordTests(OperationCase):
                              (run_id, "finished", 3))
         backend.invoke.assert_not_called()
 
-    def test_approval_rejection_keeps_prior_grant_audit_without_resume_notice(self):
+    def test_plain_resume_replays_pending_plan_with_adopted_grants(self):
         command = {"cwd": ".", "argv": ["required-tool", "run", "--exact"]}
         plan = read_json(ROOT / "examples" / "plan.json")
         plan["tasks"][0]["required_commands"] = [command]
@@ -311,34 +316,34 @@ class OperationRecordTests(OperationCase):
         self.assertEqual(code, 0, errors)
         run_id = json.loads(output)["id"]
         directory = self.state / "runs" / run_id
-        state_path, events_path = directory / "state.json", directory / "events.jsonl"
+        events_path = directory / "events.jsonl"
         before = self.ledger(run_id)
         for index, add_grant in enumerate((False, True, False)):
             with self.subTest(add_grant=add_grant, index=index):
                 if add_grant:
                     self.config.data["permissions"]["worker_commands"].append(command)
-                state_before, events_before = state_path.read_bytes(), events_path.read_bytes()
+                events_before = events_path.read_bytes()
                 operation_id = f"op-approval-reject-{index}"
                 code, output, errors = self.invoke(["resume", run_id, "--operation-id", operation_id], backend)
                 self.assertEqual(code, 0, errors)
                 self.assertEqual(json.loads(output)["status"], "awaiting_approval")
-                self.assertNotIn('"event":"run_resumed"', errors)
+                self.assertIn('"event":"run_resumed"', errors)
                 saved = self.ledger(run_id)
-                self.assertFalse(saved["plan_approved"])
+                self.assertFalse(saved["plan_approvals"])
                 for key in ("status", "dispatches", "attempts", "agent_dispatches", "accepted"):
                     self.assertEqual(saved[key], before[key], key)
-                # Rejected before execution: the run keeps the stop it already had.
-                self.assertEqual((saved["stop"]["kind"], saved["stop"]["reason"]), ("plan_approval", "initial_plan"))
-                if add_grant:
-                    self.assertNotEqual(state_path.read_bytes(), state_before)
-                    self.assertTrue(events_path.read_bytes().startswith(events_before))
-                    appended = [json.loads(line) for line in events_path.read_bytes()[len(events_before):].splitlines()]
-                    self.assertEqual([event["event"] for event in appended],
-                                     ["resume_config_changed", "command_requirements_checked"])
-                    self.assertEqual(saved["config_snapshot"]["permissions"]["worker_commands"], [command])
-                    self.assertEqual(saved["command_requirements"], {"missing": {}})
-                else:
-                    self.assertEqual((state_path.read_bytes(), events_path.read_bytes()), (state_before, events_before))
+                # Replayed without publication: the same supplied identity is still pending.
+                self.assertEqual((saved["stop"]["kind"], saved["stop"]["reason"]), ("plan_approval", "supplied_plan"))
+                self.assertTrue(events_path.read_bytes().startswith(events_before))
+                appended = [json.loads(line)["event"] for line in events_path.read_bytes()[len(events_before):].splitlines()]
+                expected = (["resume_config_changed", "run_resumed", "final_context_preflight", "plan_awaiting_approval"]
+                            if add_grant else ["run_resumed", "plan_awaiting_approval"])
+                self.assertEqual(appended, expected)
+                grants = [command] if index > 0 else []
+                self.assertEqual(saved["adopted_config"]["worker_commands"], grants)
+                missing = {} if grants else {"greet": [command]}
+                self.assertEqual(saved["stop"]["data"]["missing_commands"], missing)
+                self.assertEqual(saved["stop"]["source"], before["stop"]["source"])
                 record = self.record(operation_id)
                 self.assertEqual((record["run_id"], record["exit_status"]), (run_id, 0))
         backend.invoke.assert_not_called()
@@ -362,7 +367,9 @@ class OperationRecordTests(OperationCase):
                 code, output, errors = self.invoke([*command, "--operation-id", "taken"])
                 self.assertEqual(code, 2)
                 self.assertEqual(output, "")
-                self.assertIn("已存在", errors)
+                stop = cli_notice(errors)
+                self.assertEqual((stop["kind"], stop["reason"], stop["data"]["option"]),
+                                 ("invalid_input", "cli_arguments", "--operation-id"))
                 self.assertEqual(path.read_bytes(), b"original bytes that are not even JSON")
         self.assertEqual(sorted(self.operations.iterdir()), [path])
         self.assertFalse((self.state / "runs").exists())
@@ -378,7 +385,9 @@ class OperationRecordTests(OperationCase):
         code, output, errors = self.invoke(["run", "Implement greet", "--operation-id", "custom.id-1"])
         self.assertEqual(code, 2)
         self.assertEqual(output, "")
-        self.assertIn("已存在", errors)
+        stop = cli_notice(errors)
+        self.assertEqual((stop["kind"], stop["reason"], stop["data"]["option"]),
+                         ("invalid_input", "cli_arguments", "--operation-id"))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(sorted((self.state / "runs").iterdir()), runs)
         self.assertEqual(sorted(self.operations.iterdir()), [path])
@@ -391,10 +400,12 @@ class OperationRecordTests(OperationCase):
         code, output, errors = self.invoke(["run", "Implement greet", "--operation-id", "op-f"], Interrupting())
         self.assertEqual(code, 130)
         self.assertEqual(output, "")
-        self.assertIn("已中断", errors)
+        stop = cli_notice(errors)
+        self.assertEqual((stop["kind"], stop["reason"]), ("interrupted", "signal"))
         record = self.record("op-f")
-        self.assertEqual((record["status"], record["exit_status"], record["error"], record["stop"]["kind"]),
-                         ("finished", 130, "KeyboardInterrupt", "interrupted"))
+        self.assertEqual({key: value for key, value in record["stop"].items() if key != "detail"}, stop)
+        self.assertEqual((record["status"], record["exit_status"], record["error"]),
+                         ("finished", 130, "KeyboardInterrupt"))
         self.assertEqual(self.ledger(record["run_id"])["status"], "interrupted")
 
     def test_record_excludes_environment_values_and_file_contents(self):
@@ -478,7 +489,7 @@ class OperationRecordTests(OperationCase):
         code, output, errors = self.invoke(["status", run_id])
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output)["status"], "awaiting_approval")
-        code, output, errors = self.invoke(["resume", run_id, "--approve-plan"])
+        code, output, errors = self.invoke(["resume", run_id, *approve_first_plan_args(self, run_id)])
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output)["status"], "completed")
         self.assertNotIn("created_by_operation", read_json(path))
@@ -520,9 +531,10 @@ class OperationRecordTests(OperationCase):
             exclude = common / "info/exclude"
             exclude.write_bytes(b"# changed externally\n")
             before = first.path.read_bytes()
-            with self.assertRaisesRegex(HarnessError, "已存在"):
+            with self.assertRaises(HarnessError) as caught:
                 OperationRecord.create(self.state, kind="run", arguments={}, config=self.config,
                     repo=self.repo, operation_id="duplicate")
+            assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--operation-id"})
             self.assertEqual(exclude.read_bytes(), b"# changed externally\n")
             self.assertEqual(first.path.read_bytes(), before)
 
@@ -548,9 +560,10 @@ class OperationRecordTests(OperationCase):
             first = OperationRecord.create(self.state, kind="run", arguments=arguments, config=self.config,
                                            repo=self.repo, operation_id="shared")
             before = first.path.read_bytes()
-            with self.assertRaisesRegex(HarnessError, "已存在"):
+            with self.assertRaises(HarnessError) as caught:
                 OperationRecord.create(self.state, kind="run", arguments=arguments, config=self.config,
                                        repo=self.repo, operation_id="shared")
+            assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--operation-id"})
             generated = OperationRecord.create(self.state, kind="run", arguments=arguments, config=self.config,
                                                repo=self.repo)
         self.assertEqual(first.path.read_bytes(), before)
@@ -597,7 +610,7 @@ class ObservationFailureTests(OperationCase):
                                           errors=errors)
         self.assertEqual(code, 130)
         self.assertEqual(output, "")
-        self.assertIn("已中断", errors.getvalue())
+        self.assertIn("已中断", errors.getvalue())  # This stream rejects structured notices.
         record = self.record("op-int")
         self.assertEqual((record["status"], record["run_id"], record["exit_status"]), ("prepared", None, None))
         self.assertTrue(any("操作记录更新失败" in text for text in errors.rejected))
@@ -608,7 +621,7 @@ class ObservationFailureTests(OperationCase):
         run_id = self.paused_run("op-paused-resume")
         errors = RejectingStderr()
         with patch.object(OperationRecord, "link", side_effect=OSError("record locked")):
-            code, output, _ = self.invoke(["resume", run_id, "--approve-plan", "--operation-id", "op-resume-stderr"],
+            code, output, _ = self.invoke(["resume", run_id, *approve_first_plan_args(self, run_id), "--operation-id", "op-resume-stderr"],
                                           errors=errors)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)["status"], "completed")

@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
 from unittest.mock import patch
 
 from harness import stops
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, crash_after_save, review_bound
+from test_harness import ROOT, RepoCase, crash_after_save, review_bound, assert_stop
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -40,16 +41,20 @@ class ReviewReceiptWindowTests(RepoCase):
         evidence = artifact.read_bytes()
         calls = list(backend.calls)
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "findings_open": True}, source={"task_id": "final"})
         # The written rejection is revalidated, not redrawn; the next call is the decision.
         self.assertEqual([c["kind"] for c in backend.calls[len(calls):]], ["decide"])
         self.assertEqual(resumed.run["final_history"][-1]["status"], "rejected")
         self.assertEqual(len(resumed.run["final_history"]), 1)
         self.assertEqual(artifact.read_bytes(), evidence)
         calls = list(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], reverify=True)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "findings_open": True}, source={"task_id": "final"})
         self.assertEqual(backend.calls, calls)
 
     def test_cached_result_with_wrong_dispatch_identity_never_reaches_acceptance(self):
@@ -64,8 +69,9 @@ class ReviewReceiptWindowTests(RepoCase):
         calls = list(backend.calls)
         resumed = self.engine(backend)
         # The cached result is judged invalid without a new call, then redone once.
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "reviewer"}, source={"task_id": "final"})
         self.assertEqual(resumed.run["status"], "blocked")
         self.assertEqual(resumed.run["final_history"][-1]["status"], "running")
         self.assertEqual(backend.calls[:len(calls)], calls)
@@ -100,9 +106,11 @@ class ReviewReceiptWindowTests(RepoCase):
         self.config.data["runtime"]["max_attempts"] = 1
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with patch.object(engine.memory, "check_proposals", side_effect=OSError("memory storage temporarily unavailable")):
-            with self.assertRaisesRegex(OSError, "memory storage"):
+        failure = OSError("memory storage temporarily unavailable")
+        with patch.object(engine.memory, "check_proposals", side_effect=failure):
+            with self.assertRaises(OSError) as caught:
                 engine.start("Implement greet", self.plan())
+            self.assertIs(caught.exception, failure)
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["accepted"], {})
         self.assertEqual(saved["pending_task"]["stage"], "reviewing")
@@ -143,8 +151,9 @@ class ReviewReceiptWindowTests(RepoCase):
         changed["dispatch_id"] = "forged-dispatch-id"
         write_json(artifact, changed)
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "已改变"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"artifact": str(artifact)})
         self.assertEqual(backend.calls, calls)
         self.assertNotEqual(resumed.run["final_history"][-1]["status"], "approved")
 
@@ -161,23 +170,26 @@ class ReviewReceiptWindowTests(RepoCase):
 
         backend = ScriptedBackend(service)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "reviewer service"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "provider_failure", "unknown", data={"role": "reviewer"}, source={"task_id": "final"})
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "reviewer service"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "provider_failure", "unknown", data={"role": "reviewer"}, source={"task_id": "final"})
         calls = list(backend.calls)
         self.assertEqual(sum(call["kind"] == "final_review" for call in calls), 3)
-        with self.assertRaisesRegex(HarnessError, "max_agent_dispatches"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches", data={"limit_key": "max_agent_dispatches", "used": 5})
         self.assertEqual(backend.calls, calls)
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["agent_dispatches"], 5)
         self.assertEqual(len(saved["final_history"]), 1)
         self.assertEqual(sum(saved["attempts"].values()), 1)
         available = True
-        self.config.data["runtime"]["max_agent_dispatches"] = 6
-        result = self.engine(backend).resume(engine.run["id"])
+        result = self.engine(backend).resume(engine.run["id"],
+            **self.raise_resume_limits({"max_agent_dispatches": 6}))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["agent_dispatches"], 6)
         self.assertEqual(len(result["final_history"]), 1)
@@ -202,13 +214,18 @@ class ReviewReceiptWindowTests(RepoCase):
         receipt = engine.run["review_receipts"][key]
         self.assertNotIn("artifact_digest", receipt)
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "不是有效 JSON"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": receipt["artifact"], "dispatch_id": receipt["dispatch_id"]})
+        self.assertIsInstance(caught.exception.__cause__, json.JSONDecodeError)
         saved = read_json(engine.directory / "state.json")
         self.assertIn("artifact_digest", saved["review_receipts"][key])
         Path(receipt["artifact"]).unlink()
-        with self.assertRaisesRegex(HarnessError, "缺失或无法读取"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": receipt["artifact"], "dispatch_id": receipt["dispatch_id"]})
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(len(read_json(engine.directory / "state.json")["final_history"]), 1)
 
@@ -219,8 +236,10 @@ class ReviewReceiptWindowTests(RepoCase):
         source = read_json(engine.directory / "state.json")["review_receipts"]["reviewer:final_review:final"]
         Path(source["artifact"]).unlink()
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "缺失或无法读取"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={key: source[key] for key in ("artifact", "artifact_digest", "dispatch_id")})
         entry = next(d for d in resumed.run["dispatches"] if d["id"] == source["dispatch_id"])
-        self.assertIn("缺失或无法读取", entry["error"])
+        self.assertEqual(entry["error"], str(caught.exception))
         self.assertEqual(resumed.run["stop"]["data"]["detail"], stops.bounded(entry["error"]))

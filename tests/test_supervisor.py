@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from harness import git
 from harness.supervisor import supervise
@@ -155,9 +155,18 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in inbox.parent.iterdir()), ['inbox.sqlite3'])
 
     def test_arbitrary_commands_and_id_override_rejected_before_state_write(self):
-        for arguments in (['sh', '-c', 'echo unsafe'], ['run', 'goal', '--operation-id', 'other']):
-            with self.assertRaises(HarnessError):
-                supervise(self.repo, arguments)
+        cases = [
+            (['sh', '-c', 'echo unsafe'], None, 'arguments'),
+            (['run', 'goal', '--operation-id', 'other'], None, 'arguments'),
+            (['run', 'goal'], 'invalid id', '--operation-id'),
+        ]
+        launch = Mock(side_effect=AssertionError('invalid arguments reached the launcher'))
+        for arguments, operation_id, option in cases:
+            with self.subTest(arguments=arguments, operation_id=operation_id):
+                with self.assertRaises(HarnessError) as refused:
+                    supervise(self.repo, arguments, operation_id=operation_id, popen=launch)
+                self.assert_cli_arguments(refused.exception, option)
+        launch.assert_not_called()
         self.assertFalse((self.repo / '.harness').exists())
 
     def test_fresh_supervisions_have_fresh_operation_ids_and_duplicate_refused(self):
@@ -167,12 +176,26 @@ class SupervisorTests(unittest.TestCase):
         b = supervise(self.repo, ['run', 'goal'], popen=launch)
         self.assertNotEqual(a['operation_id'], b['operation_id'])
         self.assertNotEqual(a['supervision_id'], b['supervision_id'])
-        with self.assertRaises(HarnessError):
-            supervise(self.repo, ['run', 'goal'], operation_id=a['operation_id'], popen=launch)
+        records = self.repo / '.harness/operations'
+        records.mkdir()
+        (records / (b['operation_id'] + '.json')).write_text('{}')
+        unexpected_launch = Mock(side_effect=AssertionError('duplicate operation ID reached the launcher'))
+        for operation_id in (a['operation_id'], b['operation_id']):
+            with self.subTest(operation_id=operation_id):
+                with self.assertRaises(HarnessError) as refused:
+                    supervise(self.repo, ['run', 'goal'], operation_id=operation_id, popen=unexpected_launch)
+                self.assert_cli_arguments(refused.exception, '--operation-id')
+        unexpected_launch.assert_not_called()
+        self.assertCountEqual(self.receipts(), [a, b])
+
+    def assert_cli_arguments(self, error, option):
+        stop = error.stop
+        self.assertEqual((stop['kind'], stop['reason']), ('invalid_input', 'cli_arguments'))
+        self.assertEqual(stop['data'], {'option': option})
 
     def test_signal_forwarding_reaps_group_and_records_exit(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock, call
+        from unittest.mock import call
 
         original_handlers = {signal.SIGTERM: object(), signal.SIGINT: object()}
         handlers = original_handlers.copy()
@@ -329,15 +352,18 @@ class SupervisorTests(unittest.TestCase):
     def test_receipt_write_failure_without_a_propagating_exception_is_raised(self):
         from harness import supervisor
         real = supervisor.write_json
+        failure = OSError('simulated receipt write failure')
+
         def write(path, value):
             if value.get('observed_at') is not None:
-                raise OSError('simulated receipt write failure')
+                raise failure
             return real(path, value)
         def launch(argv, **kwargs):
             return subprocess.Popen([sys.executable, '-c', 'raise SystemExit(0)'], **kwargs)
         with patch('harness.supervisor.write_json', side_effect=write):
-            with self.assertRaisesRegex(OSError, 'simulated receipt write failure'):
+            with self.assertRaises(OSError) as caught:
                 supervise(self.repo, ['run', 'goal'], popen=launch)
+        self.assertIs(caught.exception, failure)
 
     def test_supervisor_storage_failure_after_launch_reaps_child(self):
         children = []

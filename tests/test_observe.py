@@ -40,7 +40,8 @@ def ledger(run_id, **fields):
             "accepted": {"greet": {"commit": "abc"}}, "attempts": {"greet": 1},
             "dispatches": [], "config_snapshot": {"roles": ROLES, "runtime": {"max_attempts": 3,
                                                                                "max_agent_dispatches": 200}},
-            "agent_dispatches": 1, "decision_requests": [], "operator_decisions": [], "created_by_operation": "op_a"}
+            "agent_dispatches": 1, "finding_waivers": [], "decision_requests": [], "operator_decisions": [],
+            "created_by_operation": "op_a"}
     base.update(fields)
     if base["status"] in stops.STOP_STATUSES and "stop" not in fields:
         base["stop"] = (stops.make("plan_approval", "initial_plan") if base["status"] == "awaiting_approval" else
@@ -125,8 +126,10 @@ class DemoRunObservationTests(RepoCase):
         self.assertEqual(detail["timing"]["last_event_time"], events[-1]["time"])
         self.assertFalse(detail["events"]["unparsed_tail"])
         self.assertEqual(len(detail["events"]["records"]), len(events))
-        self.assertEqual(detail["budgets"]["limits"]["max_attempts"], self.config.data["runtime"]["max_attempts"])
-        self.assertEqual(detail["budgets"]["attempts"], ledger_value["attempts"])
+        budget = detail["summary"]["budgets"]
+        self.assertEqual(budget["tasks"]["greet"]["initial"], self.config.data["runtime"]["max_attempts"])
+        self.assertEqual(budget["worker_invocations"], sum(ledger_value["attempts"].values()))
+        self.assertNotIn("budgets", detail)
 
 
 class InvocationClassTests(StateCase):
@@ -342,7 +345,7 @@ class EventsAndDamageTests(StateCase):
         self.assertIsNone(type_error["summary"])
         self.assertTrue(type_error["summary_error"].startswith("TypeError: "))
         self.assertEqual(type_error["run"]["goal"], "Implement greet")
-        self.assertEqual(type_error["budgets"]["agent_dispatches"], 1)
+        self.assertNotIn("budgets", type_error)
         self.assertIsNotNone(observe.run_detail(self.state, good)["summary"])
 
 class OperationsTests(StateCase):
@@ -445,7 +448,7 @@ class DamageIsolationTests(StateCase):
         self.assertEqual(projected["pgid"], huge)
         self.assertEqual(projected["invocation_class"], "usage_recorded")
         self.assertEqual(detail["invocations"]["by_provider"]["claude"]["usage_recorded"], 1)
-        self.assertEqual(detail["budgets"]["agent_dispatches"], huge)  # Compared as an integer, never via float.
+        self.assertEqual(detail["summary"]["budgets"], {"unavailable": "review_history：必须是对象"})
         self.assertIsNotNone(detail["summary"])
         json.dumps(detail)  # The whole projection stays serializable.
 
@@ -790,8 +793,8 @@ def written_summary(goal):
     """`status run_same`'s summary of ``ledger("run_same", goal=goal)``, written out rather than computed."""
     return {"id": "run_same", "status": "running", "goal": goal, "branch": "harness/run_same", "worktree": "/tmp/worktree",
             "current_task": None, "accepted_tasks": ["greet"],
-            "budgets": {"attempts": {"greet": 1}, "agent_dispatches": 1, "work_attempts": {"greet": 1}, "attempts_total": 1},
-            "rework": {"source": "ledger", "tasks": {}, "final": None},
+            "budgets": {"unavailable": "review_history：必须是对象"},
+            "rework": {"source": "ledger", "tasks": {}, "final": None, "unavailable": "review_history：必须是对象"},
             "ledger_stage": {"step": "between_steps", "task_id": None, "attempt": None, "role": None, "kind": None,
                              "dispatch_id": None, "process_state": None},
             "budget_explanation": {
@@ -803,17 +806,14 @@ def written_summary(goal):
                                                            "unknown": 0, "malformed": 0},
                                "recorded_exemptions": {"environment": 0, "operator": 0, "usage_limit": 0, "rate_limit": 0,
                                                        "overloaded": 0, "authentication": 0, "transport": 0, "unknown": 0},
-                               "duplicate_dispatch_ids": 0, "invalid_outputs": {"commander": 0, "worker": 0, "reviewer": 0}},
-                "limits": {"task_work": {"greet": {"used": 1, "limit": 3, "remaining": 2}},
-                           "agent_dispatches": {"used": 1, "limit": 200, "remaining": 199}},
-                "evidence_basis": "recorded_ledger_links_not_revalidated_artifacts", "acceptance_basis": "accepted_tasks",
-                "recovery_command": "status run_same"},
+                               "duplicate_dispatch_ids": 0, "invalid_outputs": {"commander": 0, "worker": 0, "reviewer": 0}}},
             "remaining_model_calls": {"lower_bound": 3, "tasks": {"planning": 2}, "final_review": 1,
                                       "message": ("如果之后全部一次通过，至少还需 3 次模型调用（下界：只计 worker、任务审阅与整体审阅，"
                                                   "不含指挥决定、返工与重做）"),
                                       "basis": "recorded_stage_lower_bound; read-only, never changes a budget"},
             "worker_outcomes": {"completed": 0, "task_blocked": 0, "environment_blocked": 0, "operator_blocked": 0,
-                                "continuation_blocked": 0, "invalid_output": 0, "runtime_failed": 0, "unknown": 0}}
+                                "continuation_blocked": 0, "invalid_output": 0, "runtime_failed": 0, "unknown": 0},
+            "finding_waivers": []}
 
 
 class StatusLayoutTests(RepoCase):
@@ -1037,8 +1037,8 @@ class PathPolicyTests(unittest.TestCase):
 
 # One file in every place the runtime writes evidence at the top of a run directory.
 RUN_EVIDENCE = ("workspace-inputs.json", "workspace-inputs-manifest.json", "continuations/c1.json",
-                "continuation-rejections/r1.json", "task-constraints/t1.json", "proposal-rejections/p1.json",
-                "input-indexes/i1.json", "preflight/greet/1/result.json",
+                "continuation-rejections/r1.json", "task-constraints/t1.json", "finding-waivers/w1.json",
+                "proposal-rejections/p1.json", "input-indexes/i1.json", "preflight/greet/1/result.json",
                 "checkpoints/batches/b1.json", "checkpoints/indexes/x1.json", "environment/indexes/e1.json")
 
 

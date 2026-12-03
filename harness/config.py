@@ -14,7 +14,7 @@ from .util import HarnessError
 DEFAULTS = {
     "runtime": {
         "agent_timeout_seconds": 3600, "verify_timeout_seconds": 300,
-        "max_attempts": 5, "max_agent_dispatches": 200,
+        "max_attempts": 5, "max_final_rejections": 3, "max_agent_dispatches": 200,
         "context_chars": 120000, "claude_max_turns": 50,
         "claude_max_turns_by_role": {},
         "quota_wait_max_seconds": 21600,
@@ -23,10 +23,6 @@ DEFAULTS = {
     "memory": {"task_ttl_days": 180, "knowledge_ttl_days": 180},
     "verification": {"commands": [], "fresh_checkout": False, "setup_commands": []},
 }
-RESUME_INCREASES = (
-    "agent_timeout_seconds", "verify_timeout_seconds", "context_chars",
-    "claude_max_turns", "max_attempts", "max_agent_dispatches",
-)
 DISPATCH_ROLES = ("commander", "worker", "reviewer")
 ROLE_NAMES = ("commander", "worker", "reviewer", "fable")
 # A wait policy, not a budget: a resume may raise, lower or disable it (0).
@@ -278,36 +274,33 @@ class Config:
             raise HarnessError("verification.setup_commands 需要开启 fresh_checkout")
         validate_commands(data["permissions"]["worker_commands"], "permissions.worker_commands")
 
-    def resume_changes(self, snapshot):
-        """Return budget increases, exact command grants and quota wait changes without mutating inputs."""
-        previous, current = copy.deepcopy(snapshot), normalized(self.data)
-        if previous != normalized(previous):
+    def adopted(self):
+        """The mutable configuration values adopted for this run."""
+        return {"worker_commands": copy.deepcopy(self.data["permissions"]["worker_commands"]),
+                QUOTA_WAIT_KEY: self.data["runtime"][QUOTA_WAIT_KEY]}
+
+    @staticmethod
+    def validate_adopted(value):
+        if not isinstance(value, dict) or set(value) != {"worker_commands", QUOTA_WAIT_KEY}:
+            raise HarnessError("必须包含 worker_commands 与 quota_wait_max_seconds")
+        validate_commands(value["worker_commands"], "worker_commands")
+        if type(value[QUOTA_WAIT_KEY]) is not int or value[QUOTA_WAIT_KEY] < 0:
+            raise HarnessError("quota_wait_max_seconds 必须为非负整数")
+
+    def resume_changes(self, created, adopted):
+        """Compare fixed configuration with creation and mutable values with the last adoption."""
+        current = normalized(self.data)
+        if created != normalized(created):
             raise HarnessError('运行配置快照字段缺失；不补写旧版本默认值，请开始新 run')
-        self.validate(previous)
+        self.validate(created)
         self.validate(current)
+        self.validate_adopted(adopted)
         changes = {}
-        # Compare effective limits before removing the scalar fallback. A removed
-        # override must not silently lower a role's budget during recovery.
-        for role in DISPATCH_ROLES:
-            old = claude_turn_limit(previous["runtime"], role)
-            new = claude_turn_limit(current["runtime"], role)
-            if new < old:
-                raise HarnessError(f"配置已改变：恢复时 {role} 的 Claude 轮数上限只能保持或增大（{old} → {new}）")
-        old_limits = previous["runtime"].pop("claude_max_turns_by_role")
-        new_limits = current["runtime"].pop("claude_max_turns_by_role")
-        if new_limits != old_limits:
-            changes["claude_max_turns_by_role"] = {"old": old_limits, "new": new_limits}
-        old, new = previous["runtime"].pop(QUOTA_WAIT_KEY), current["runtime"].pop(QUOTA_WAIT_KEY)
+        old, new = adopted[QUOTA_WAIT_KEY], current["runtime"][QUOTA_WAIT_KEY]
         if new != old:
-            changes[QUOTA_WAIT_KEY] = {"old": old, "new": new}   # raised, lowered or disabled alike
-        for key in RESUME_INCREASES:
-            old, new = previous["runtime"].pop(key), current["runtime"].pop(key)
-            if new < old:
-                raise HarnessError(f"配置已改变：恢复时 runtime.{key} 只能保持或增大（{old} → {new}）")
-            if new != old:
-                changes[key] = {"old": old, "new": new}
-        old_commands = previous["permissions"].pop("worker_commands")
-        new_commands = current["permissions"].pop("worker_commands")
+            changes[QUOTA_WAIT_KEY] = {"old": old, "new": new}
+        old_commands = adopted["worker_commands"]
+        new_commands = current["permissions"]["worker_commands"]
         remaining = Counter(command_key(command) for command in old_commands)
         added = []
         for command in new_commands:
@@ -320,9 +313,11 @@ class Config:
             raise HarnessError("配置已改变：恢复时 permissions.worker_commands 只允许增加精确命令（目录与 argv），不能删除或修改已有命令")
         if added:
             changes["worker_commands"] = {"old": old_commands, "new": new_commands, "added": added}
-        if previous != current:
-            raise HarnessError("配置已改变：恢复只允许增大超时、上下文、轮数、尝试与派发预算、加入精确 worker 命令（目录与 argv）"
-                               "或调整额度等待上限；其他配置必须保持一致")
+        # Runtime keys are either creation-only limits or the separately compared wait policy.
+        # worker_commands is the only permissions key and was compared as a multiset above.
+        fixed = ("roles", "shared", "memory", "verification")
+        if any(created[key] != current[key] for key in fixed):
+            raise HarnessError("配置已改变：恢复时模型与角色、shared、memory 和 verification 必须保持一致")
         return changes
 
     @staticmethod

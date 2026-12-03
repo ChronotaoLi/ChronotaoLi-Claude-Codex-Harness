@@ -13,7 +13,7 @@ from harness.adapters import DemoBackend
 from harness.config import Config
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json
-from test_harness import crash_after_save, review_bound
+from test_harness import assert_stop, crash_after_save, review_bound
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,23 +54,26 @@ class BoundaryDiagnosticsTests(unittest.TestCase):
         hidden.mkdir()
         (hidden / "output").write_text("not reviewed\n", encoding="utf-8")
         self.assertEqual(git.changed(worktree), [])
-        with self.assertRaisesRegex(HarnessError, "受保护路径.*harness"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_scope(worktree, ["**"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
         self.assertEqual(git.snapshot(self.repo), before)
         self.assertEqual((private / "operator-state").read_text(encoding="utf-8"), "preserve\n")
 
     def test_private_state_guard_rejects_files_and_live_or_dangling_symlinks(self):
         hidden = self.repo / ".harness"
         hidden.write_text("protected\n", encoding="utf-8")
-        with self.assertRaisesRegex(HarnessError, "受保护"):
+        with self.assertRaises(HarnessError) as caught:
             git.check_worktree_state(self.repo)
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
         hidden.unlink()
         for target in (self.root, self.root / "missing"):
             with self.subTest(target=target):
                 hidden.symlink_to(target, target_is_directory=True)
                 try:
-                    with self.assertRaisesRegex(HarnessError, "受保护"):
+                    with self.assertRaises(HarnessError) as caught:
                         git.check_worktree_state(self.repo)
+                    assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
                 finally:
                     hidden.unlink()
 
@@ -198,8 +201,11 @@ class BoundaryDiagnosticsTests(unittest.TestCase):
         engine = Runtime(self.config, self.repo, backend=HiddenStateBackend())
         # The seal's snapshot refuses .harness, so the returned result is never sealed: the
         # immediate judgment finds it unsealed (spec-5 4.1); the cause stays on the dispatch.
-        with self.assertRaisesRegex(HarnessError, "before immutable seal"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "evidence", "unsealed_return",
+                    data={"return_reason": "worker result exists without a candidate seal"},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"], "task_id": "greet"})
         self.assertEqual((engine.run["stop"]["kind"], engine.run["stop"]["reason"]), ("evidence", "unsealed_return"))
         self.assertIn("受保护", engine.run["dispatches"][-1]["error"])
         self.assertEqual(engine.run["accepted"], {})
@@ -208,15 +214,17 @@ class BoundaryDiagnosticsTests(unittest.TestCase):
         self.assertTrue((engine.worktree / ".harness/output").is_file())
 
     def assert_final_private_state_blocked(self, engine):
-        with self.assertRaisesRegex(HarnessError, "受保护"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
         self.assertEqual(set(engine.run["accepted"]), {"greet"})
         self.assertNotEqual(engine.run["status"], "completed")
         self.assertIn("reviewer:final_review:final", engine.run["review_receipts"])
         dispatch_count = len(engine.run["dispatches"])
         resumed = Runtime(self.config, self.repo, backend=DemoBackend())
-        with self.assertRaisesRegex(HarnessError, "受保护"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
         self.assertEqual(len(resumed.run["dispatches"]), dispatch_count)
         self.assertEqual(len(resumed.run["final_history"]), 1)
 
@@ -243,8 +251,9 @@ class BoundaryDiagnosticsTests(unittest.TestCase):
         self.assertEqual(set(saved["accepted"]), {"greet"})
         dispatch_count = len(saved["dispatches"])
         resumed = Runtime(self.config, self.repo, backend=DemoBackend())
-        with self.assertRaisesRegex(HarnessError, "受保护"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(saved["id"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".harness"})
         self.assertNotEqual(resumed.run["status"], "completed")
         self.assertIn("reviewer:final_review:final", resumed.run["review_receipts"])
         self.assertEqual(len(resumed.run["dispatches"]), dispatch_count)
@@ -255,18 +264,19 @@ class BoundaryDiagnosticsTests(unittest.TestCase):
         git.git(self.repo, "update-index", "--add", "--cacheinfo", "160000", git.head(self.repo), "vendor/lib")
         self.commit("uninitialized submodule")
         self.assertFalse((self.repo / "vendor/lib").exists())
-        with self.assertRaisesRegex(HarnessError, "submodule.*vendor/lib"):
+        with self.assertRaises(HarnessError) as caught:
             git.reject_submodules(self.repo)
+        assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--repo"})
+        self.assertIn("vendor/lib", stops.of(caught.exception)["data"]["detail"])
         # Git reports a missing gitlink as deleted; an empty placeholder is a
         # clean, uninitialized submodule and reaches the start preflight gate.
         (self.repo / "vendor/lib").mkdir(parents=True)
         self.assertTrue(git.clean(self.repo))
         engine = Runtime(self.config, self.repo, backend=DemoBackend())
-        with self.assertRaisesRegex(HarnessError, "submodule.*vendor/lib") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
-        stop = stops.of(caught.exception)
-        self.assertEqual((stop["kind"], stop["reason"], stop["data"]["option"]),
-                         ("invalid_input", "cli_arguments", "--repo"))
+        assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--repo"})
+        self.assertIn("vendor/lib", stops.of(caught.exception)["data"]["detail"])
         self.assertIsNone(engine.run)
         self.assertFalse((engine.state / "worktrees").exists())
         self.assertFalse((engine.state / "runs").exists())

@@ -20,13 +20,11 @@ class RootIntegrationReviewTests(unittest.TestCase):
                    schema_version=RUN_SCHEMA_VERSION, agent_dispatches=9,
                    config_snapshot={'runtime': {'max_attempts': 5, 'max_agent_dispatches': 12}})
         before = copy.deepcopy(run)
-        report = budget_explanation(run, {'task': 5})
+        report = budget_explanation(run)
         dims = report['dimensions']
         self.assertEqual(dims['actual_worker_invocations'], 5)
         self.assertEqual(dims['reviewed_worker_candidates'], 3)
         self.assertEqual(dims['worker_failure_verdicts']['invocation_failed'], 2)
         self.assertEqual(dims['duplicate_dispatch_ids'], 1)
         self.assertEqual(dims['unlinked_review_records'], 1)
-        self.assertEqual(report['limits']['task_work']['task']['remaining'], 0)
-        self.assertEqual(report['limits']['agent_dispatches'], {'used': 9, 'limit': 12, 'remaining': 3})
         self.assertEqual(run, before)

@@ -11,7 +11,7 @@ import sys
 
 from harness import git, interrupts, stops, util
 from harness.workflow import Workflow
-from test_harness import RepoCase
+from test_harness import RepoCase, published_and_paused
 from test_review_transitions import ledger
 import test_review_batches as batches
 
@@ -19,7 +19,7 @@ import test_review_batches as batches
 class PublicationGuardTests(RepoCase):
     def test_effects_are_refused_and_stop_uses_the_prepublication_ledger(self):
         engine = self.engine()
-        saved = engine.start("Implement greet", batches.plan(), pause_after_plan=True)
+        saved = published_and_paused(engine, "Implement greet", batches.plan())
         active = self.engine()
         context = active.context
         ident = saved["id"]
@@ -88,7 +88,7 @@ class PublicationGuardTests(RepoCase):
 
     def test_dirty_waits_fail_the_test_after_it_finishes_even_with_delivery_disabled(self):
         engine = self.engine()
-        saved = engine.start("Implement greet", batches.plan(), pause_after_plan=True)
+        saved = published_and_paused(engine, "Implement greet", batches.plan())
         context = self.engine().context
         context.run = saved
         finished = []
@@ -135,7 +135,7 @@ class PublicationGuardTests(RepoCase):
 
     def test_stop_exit_gate_allows_only_the_rebased_candidate(self):
         engine = self.engine()
-        saved = engine.start("Implement greet", batches.plan(), pause_after_plan=True)
+        saved = published_and_paused(engine, "Implement greet", batches.plan())
         state = engine.directory / "state.json"
         original = state.read_bytes()
 
@@ -174,7 +174,7 @@ class PublicationGuardTests(RepoCase):
 
     def test_signal_inside_abandon_publication_keeps_the_single_terminal_commit(self):
         engine = self.engine()
-        saved = engine.start("Implement greet", batches.plan(), pause_after_plan=True)
+        saved = published_and_paused(engine, "Implement greet", batches.plan())
         active = self.engine()
         context = active.context
         publish = context.publish

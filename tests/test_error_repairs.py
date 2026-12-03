@@ -88,7 +88,8 @@ class ErrorRepairsTests(RepoCase):
         with patch.object(backend, "command", return_value=argv):
             return backend.invoke(role="reviewer", model=model, cwd=self.repo, job=job,
                                   schema={}, prompt="Offline provider transport fixture", run_path=None,
-                                  on_start=lambda _: None)
+                                  call_limits={"agent_timeout_seconds": 60, "verify_timeout_seconds": 30,
+                                               "claude_max_turns": 10 if cli == "claude" else None}, on_start=lambda _: None)
 
     def test_malformed_provider_json_is_a_hard_error_with_original_evidence(self):
         for cli in ("claude", "codex"):

@@ -14,7 +14,7 @@ from harness.command_server import Broker, command_id, create_manifest, ensure_c
 from harness.process_runtime import ProcessOutcome, ProcessSupervisor
 from harness.state_files import StateReadError
 from harness.util import EvidenceError, HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, approve_first_plan, published_and_paused
 from test_readonly_cleanup import tree_bytes
 from test_state_files import FakeOs
 
@@ -305,7 +305,7 @@ run_process([sys.argv[2]], Path.cwd(), Path(sys.argv[1]), on_outcome=lambda _: o
 
     def test_resume_accepts_startup_failure_before_ledger_update(self):
         engine, ident = self.interrupted_model()
-        resumed = self.engine().resume(engine.run["id"], approve_plan=True)
+        resumed = approve_first_plan(self.engine(), engine.run["id"])
         self.assertEqual(resumed["status"], "completed")
         entry = next(entry for entry in resumed["dispatches"] if entry["id"] == ident)
         self.assertIs(entry["exit_confirmed"], True)
@@ -364,7 +364,7 @@ run_process([sys.argv[2]], Path.cwd(), Path(sys.argv[1]), on_outcome=lambda _: o
 class VerificationRecordLifecycleTests(RepoCase):
     def paused(self):
         engine = self.engine()
-        engine.start("Implement greet", None, pause_after_plan=True)
+        published_and_paused(engine, "Implement greet", None)
         return engine
 
     def interrupt_check(self, engine, mode, attempt=1):
@@ -453,7 +453,7 @@ with patch.object(verification, "run_process", command), fault:
         saved = next(row for row in reader.run["dispatches"] if row["id"] == entry["id"])
         self.assertIsNot(saved.get("exit_confirmed"), True)
         self.assertEqual(tree_bytes(engine.directory), before)
-        resumed = self.engine().resume(engine.run["id"], approve_plan=True)
+        resumed = approve_first_plan(self.engine(), engine.run["id"])
         self.assertEqual(resumed["status"], "completed")
         saved = next(row for row in resumed["dispatches"] if row["id"] == entry["id"])
         self.assertIs(saved["exit_confirmed"], True)

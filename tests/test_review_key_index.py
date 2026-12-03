@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from harness import rework
 import harness.contracts as contracts
-from harness.context import REVIEW_CONTEXT_CHARS, compact_held_reviews, compact_reviews, review_digest, review_view
+from harness.context import REVIEW_CONTEXT_CHARS, latest_review_view, review_digest, review_view
 import harness.dispatch as dispatch
 import harness.input_projection as input_projection
 import harness.packets as packets
@@ -51,14 +51,20 @@ def identity_rows(record):
             for row in record["required_findings"]]
 
 
-def ledger_records(records):
-    """Every disposition entry of a task history, as the index states it."""
-    return [{"dispatch_id": record["review_source"]["dispatch_id"],
-             "snapshot_digest": record["snapshot_digest"],
-             "artifact": record["review_source"]["artifact"],
-             "artifact_digest": record["review_source"]["artifact_digest"],
-             "dispositions": identity_rows(record)}
-            for record in records if "finding_dispositions" in record.get("review", {})]
+def ledger_records(records, *, whole_run=False):
+    """Expected review index rows, with each batch's candidate evidence from its attempt."""
+    expected = []
+    for attempt in records:
+        for record in [*attempt.get("approved_batches", []), attempt]:
+            if "review_source" not in record:
+                continue
+            fields = ("diff_artifact", "verification", "head" if whole_run else "worker_source")
+            item = {**record["review_source"], "attempt": attempt["attempt"], "status": record.get("status"),
+                    **{field: attempt[field] for field in fields if attempt.get(field) is not None}}
+            if "finding_dispositions" in record.get("review", {}):
+                item["dispositions"] = identity_rows(record)
+            expected.append(item)
+    return expected
 
 
 def review_dispatches(value):
@@ -97,7 +103,7 @@ def history_registry(run):
 # The position table: where a packet of the five calls holds review content. A saved feedback (and a
 # decide's trigger) nests: a feedback holds its own task review, a whole-run record and a revision's
 # trigger; a trigger holds a whole-run record, a task feedback and its current task's recovery.
-REVIEW_KEYS = {"findings", "finding_dispositions", "dispositions", "review", "review_in_prior_reviews", "review_source",
+REVIEW_KEYS = {"findings", "finding_dispositions", "dispositions", "review", "review_ref", "review_source",
                "review_dispatch_id", "review_artifact", "review_content_sha256", "summary_source", "required_findings"}
 
 
@@ -128,7 +134,9 @@ def saved_position(rest, feedback=True):
 def position(path):
     """The table row a packet path lies in, or None."""
     head, rest = path[0], path[1:]
-    if head in ("prior_reviews", "required_findings", "dependencies", "accepted"):
+    if head == "latest_prior_review":
+        return head
+    if head in ("required_findings", "dependencies", "accepted"):
         return head if rest else None
     if head in ("required_finding_sources", "rework"):
         return head
@@ -156,8 +164,10 @@ def unregistered(packet):
 
 def table_positions(packet):
     """Each table position a packet holds, as (row, path, value), the saved feedback and triggers followed down."""
-    rows = [(head, (head, key), value) for head in ("prior_reviews", "required_findings")
-            for key, value in enumerate(packet.get(head) or [])]
+    rows = [("required_findings", ("required_findings", key), value)
+            for key, value in enumerate(packet.get("required_findings") or [])]
+    if latest := packet.get("latest_prior_review"):
+        rows.append(("latest_prior_review", ("latest_prior_review",), latest))
     rows += [(head, (head, key), value) for head in ("dependencies", "accepted")
              for key, value in (packet.get(head) or {}).items()]
     if packet.get("required_finding_sources"):
@@ -171,7 +181,7 @@ def table_positions(packet):
         kind, path, value = pending.pop()
         if not isinstance(value, dict):
             continue
-        if kind == "feedback" and not {"review", "review_in_prior_reviews", "acceptance"}.isdisjoint(value):
+        if kind == "feedback" and not {"review", "review_ref", "acceptance"}.isdisjoint(value):
             rows.append(("feedback", path, value))
         if isinstance(value.get("final_review"), dict):
             rows.append(("final_review", (*path, "final_review"), value["final_review"]))
@@ -188,7 +198,7 @@ def table_positions(packet):
 def source_histories(row, value, owners):
     """The histories one table position's own source fields name, or None when it holds no review content:
     a whole-run record none of whose review fields is present, as after a failed verification."""
-    if row in ("prior_reviews", "recovery", "trigger_recovery"):
+    if row in ("latest_prior_review", "recovery", "trigger_recovery"):
         cited = [(value.get("review_source") or {}).get("dispatch_id") or value.get("dispatch_id") or value.get("artifact")]
     elif row == "required_findings":
         cited = [value["review_dispatch_id"]]
@@ -200,7 +210,7 @@ def source_histories(row, value, owners):
         cited = review_dispatches(value)
     elif row == "feedback":
         cited = [value.get("artifact") or value["acceptance"]["review_artifact"]]
-    elif {"review", "review_in_prior_reviews", "review_source", "required_findings"}.isdisjoint(value):
+    elif {"review", "review_ref", "review_source", "required_findings"}.isdisjoint(value):
         return None
     else:   # a reviewed whole-run record: the review registered with it and its mapping rows
         cited = [(value.get("review_source") or {}).get("dispatch_id"),
@@ -215,7 +225,7 @@ def index_histories(packet, owners):
         if reference := (packet.get("rework") or {}).get(field):
             records = read_json(Path(packet["input_evidence_indexes"][reference["input_index"]]["artifact"]))["records"]
             found.update(owners[ident] for ident in review_dispatches(records))
-    if reference := packet.get("prior_dispositions_index"):
+    if reference := packet.get("prior_reviews_index"):
         for row in read_json(Path(packet["input_evidence_indexes"][reference["input_index"]]["artifact"]))["records"]:
             found.add(owners[row["dispatch_id"]])
     return found
@@ -263,8 +273,8 @@ class IndexCase(RepoCase):
         self.config.data["runtime"]["max_attempts"] = 30
 
     def index_records(self, packet):
-        """The records of a packet's prior_dispositions_index, read through input_evidence_indexes and checked by digest."""
-        reference = packet["prior_dispositions_index"]
+        """The records of a packet's prior_reviews_index, read through input_evidence_indexes and checked by digest."""
+        reference = packet["prior_reviews_index"]
         entry = packet["input_evidence_indexes"][reference["input_index"]]
         raw = Path(entry["artifact"]).read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), reference["input_index"])
@@ -281,41 +291,45 @@ class IndexCase(RepoCase):
         return backend, engine, result
 
 
-class PriorDispositionsIndexTests(IndexCase):
+class PriorReviewsIndexTests(IndexCase):
     def test_only_the_latest_record_shows_its_dispositions_and_the_index_holds_every_entry(self):
-        """T6-2: the fifth worker's prior_reviews shows one review's rows, by identity; the index equals the ledger's entries."""
+        """T6-2: the fifth worker’s latest prior review shows one review's rows, by identity; the index equals the ledger's entries."""
         backend, engine, result = self.sixty_one()
         history = result["review_history"]["greet"]
         packet = worker_calls(backend)[4]["packet"]
-        prior = packet["prior_reviews"]
-        self.assertEqual(len(prior), 4)
-        self.assertEqual([("required_findings" in item, "finding_dispositions" in item["review"], "dispositions" in item["review"])
-                          for item in prior], [(False, False, False)] * 3 + [(False, False, True)])
+        self.assertNotIn("prior_reviews_index", worker_calls(backend)[0]["packet"])
+        self.assertNotIn("prior_reviews_index", calls(backend, kind="review")[0]["packet"])
+        latest = packet["latest_prior_review"]
+        self.assertEqual(latest["review_source"], history[3]["review_source"])
+        self.assertEqual(latest["batch_count"], 1)
+        self.assertNotIn("required_findings", latest)
+        self.assertNotIn("finding_dispositions", latest["review"])
         # Every row was resolved: none is inline, the counts cover all sixty.
-        self.assertEqual((prior[-1]["review"]["dispositions"], prior[-1]["review"]["disposition_counts"]),
+        self.assertEqual((latest["review"]["dispositions"], latest["review"]["disposition_counts"]),
                          ([], {"open": 0, "resolved": 60, "not_checked": 0}))
         self.assertEqual(keys_in(packet, "approved_batches"), [])
         records = self.index_records(packet)
         self.assertEqual(records, ledger_records(history[:4]))
-        self.assertEqual([len(record["dispositions"]) for record in records], [20, 40, 60])
+        self.assertEqual([len(record.get("dispositions", [])) for record in records], [0, 20, 40, 60])
         # The dispatch recorded the index as its input evidence, so load and dispatch checks verify it.
         entry = [item for item in result["dispatches"] if item["role"] == "worker" and item.get("invoked")][4]
-        reference = packet["input_evidence_indexes"][packet["prior_dispositions_index"]["input_index"]]
+        reference = packet["input_evidence_indexes"][packet["prior_reviews_index"]["input_index"]]
         self.assertIn(reference, entry["input_evidence"])
-        # The second batch's review packet carries prior_reviews from the worker's handoff; the
-        # first batch of its own candidate is not inline there, and the index has it.
+        # The second batch's review packet excludes the first batch of its own candidate inline.
+        # The index still has it.
         second = calls(backend, kind="review")[5]["packet"]
-        self.assertEqual(len(second["prior_reviews"]), 4)
+        self.assertEqual(second["latest_prior_review"]["review_source"], history[3]["review_source"])
+        self.assertEqual(second["latest_prior_review"]["batch_count"], 1)
         self.assertEqual(self.index_records(second), ledger_records(history[:5]))
 
     def test_a_changed_source_stops_before_any_disposition_index_is_published(self):
         """T6-3: an indexed original whose bytes changed stops the next worker packet before the index is written."""
-        # Intact, three rejections of one finding each give the fourth worker an index of the second and third.
+        # Intact, three rejections of one finding each give the fourth worker an index of all three.
         backend = scripted([1, 1, 1])
         result = self.engine(backend).start("Implement greet", plan())
         self.assertEqual(result["status"], "completed")
         self.assertEqual([record["dispatch_id"] for record in self.index_records(worker_calls(backend)[3]["packet"])],
-                         [record["review_source"]["dispatch_id"] for record in result["review_history"]["greet"][1:3]])
+                         [record["review_source"]["dispatch_id"] for record in result["review_history"]["greet"][:3]])
         self.setUp()
         holder, seen = {}, {}
         backend = scripted([1, 1, 1])
@@ -324,9 +338,9 @@ class PriorDispositionsIndexTests(IndexCase):
         def change(backend, kwargs, packet, result):
             rejecting(backend, kwargs, packet, result)
             if kwargs["kind"] == "review" and len(calls(backend, kind="review")) == 3:
-                # The second review's original, an entry of the index the next worker would get.
-                second = Path(holder["engine"].run["review_history"]["greet"][1]["review_source"]["artifact"])
-                second.write_bytes(second.read_bytes() + b" ")
+                # The first review had no dispositions and still has to authenticate before publication.
+                first = Path(holder["engine"].run["review_history"]["greet"][0]["review_source"]["artifact"])
+                first.write_bytes(first.read_bytes() + b" ")
                 seen["files"] = index_files(holder["engine"])
         backend.change = change
         engine = holder["engine"] = self.engine(backend)
@@ -342,17 +356,18 @@ class PriorDispositionsIndexTests(IndexCase):
         """T6-4: a task rejection's feedback is deduplicated by its dispatch, and no mapping copy or keyed disposition is shown."""
         backend, engine, result = self.sixty_one()
         packet = worker_calls(backend)[4]["packet"]
-        self.assertTrue(packet["feedback"]["review_in_prior_reviews"])
+        self.assertEqual(packet["feedback"]["review_ref"],
+                         {"dispatch_id": packet["latest_prior_review"]["review_source"]["dispatch_id"]})
         self.assertEqual(packet["feedback"]["review_dispatch_id"], result["review_history"]["greet"][3]["review_source"]["dispatch_id"])
         self.assertEqual(keys_in(without_own(packet), "required_findings"), [])
         self.assertEqual(keys_in(packet, "finding_dispositions"), [])
-        self.assertEqual(keys_in(packet, "dispositions"), [("prior_reviews", 3, "review", "dispositions")])
+        self.assertEqual(keys_in(packet, "dispositions"), [("latest_prior_review", "review", "dispositions")])
 
     def test_projection_moves_no_gate(self):
         """T6-6: without the published index the batches, keys and acceptance are the same."""
         def run(patched):
             if patched:
-                with patch("harness.packets.project_review_dispositions", side_effect=lambda packet, directory, records: packet):
+                with patch("harness.packets.project_review_index", side_effect=lambda packet, directory, records: packet):
                     backend, engine, result = self.sixty_one()
             else:
                 backend, engine, result = self.sixty_one()
@@ -360,7 +375,7 @@ class PriorDispositionsIndexTests(IndexCase):
                                                    for row in call["packet"].get("required_findings", [])])
                      for call in backend.calls]
             verdicts = [review_approved(record["review"]) for record in result["review_history"]["greet"]]
-            published = any("prior_dispositions_index" in call["packet"] for call in backend.calls)
+            published = any("prior_reviews_index" in call["packet"] for call in backend.calls)
             return shape, verdicts, sorted(result["accepted"]), result["status"], published
         with_index = run(False)
         self.setUp()
@@ -371,22 +386,21 @@ class PriorDispositionsIndexTests(IndexCase):
 
 
 class OneReferencePerValueTests(IndexCase):
-    def test_excerpts_and_identities_are_cited_once(self):
-        """T6-8: no excerpt names its artifact again, truncated excerpts read back by their record, no duplicate ids."""
+    def test_inline_identity_and_old_originals_remain_retrievable(self):
         backend, engine, result = self.sixty_one()
-        prior = worker_calls(backend)[4]["packet"]["prior_reviews"]
-        self.assertEqual(keys_in(prior, "full_review_artifact"), [])
-        truncated = [item for item in prior if item["review"].get("details_truncated")]
-        self.assertTrue(truncated)
-        for item in truncated:
-            self.assertEqual(review_digest(read_json(Path(item["artifact"]))["review"]),
-                             item["review"]["review_content_sha256"])
-        self.assertFalse([item for item in prior if "dispatch_id" in item])
-        self.assertFalse([item for item in prior if "snapshot_digest" in item])
-        self.assertTrue(all(item["review_source"]["dispatch_id"] for item in prior))
+        packet = worker_calls(backend)[4]["packet"]
+        latest = packet["latest_prior_review"]
+        self.assertEqual(keys_in(latest, "full_review_artifact"), [])
+        self.assertTrue({"dispatch_id", "snapshot_digest"}.isdisjoint(latest))
+        self.assertEqual(latest["review_source"], result["review_history"]["greet"][3]["review_source"])
+        for row, record in zip(self.index_records(packet), result["review_history"]["greet"][:4], strict=True):
+            raw = Path(row["artifact"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), row["artifact_digest"])
+            self.assertEqual(json.loads(raw),
+                             {**record["review"], "task_id": "greet", "dispatch_id": row["dispatch_id"]})
 
-    def test_an_earlier_batch_of_the_same_candidate_names_the_next(self):
-        """T6-8: after a rejected second batch, the first batch cites the second for its candidate references."""
+    def test_latest_batch_and_older_index_records_each_carry_candidate_evidence(self):
+        """T6-8: the latest rejected batch and both index rows carry the candidate evidence."""
         def after(backend, kwargs, packet, result, number):
             if number == 6:   # the second batch of the fifth candidate
                 result["finding_dispositions"][packet["required_findings"][0]["key"]] = {
@@ -395,20 +409,20 @@ class OneReferencePerValueTests(IndexCase):
         backend, engine, result = self.sixty_one(after)
         history = result["review_history"]["greet"]
         self.assertEqual(history[4]["diff_artifact"], history[5]["diff_artifact"])
-        prior = worker_calls(backend)[5]["packet"]["prior_reviews"]
-        self.assertEqual(len(prior), 6)
-        first, second = prior[4], prior[5]
-        self.assertEqual(first["same_candidate_as"], second["review_source"]["dispatch_id"])
-        self.assertEqual(first["review_source"], history[4]["review_source"])
+        packet = worker_calls(backend)[5]["packet"]
+        latest = packet["latest_prior_review"]
+        self.assertEqual(latest["batch_count"], 2)
+        self.assertEqual(latest["review_source"], history[5]["review_source"])
+        first, second = self.index_records(packet)[-2:]
         for field in ("diff_artifact", "verification", "worker_source"):
-            self.assertNotIn(field, first)
+            self.assertEqual(latest[field], history[5][field])
+            self.assertEqual(first[field], history[4][field])
             self.assertEqual(second[field], history[5][field])
-        # Records of other candidates keep their own references.
-        self.assertTrue(all("same_candidate_as" not in item and "diff_artifact" in item for item in prior[:4]))
 
 
 class FinalKeyIndexTests(IndexCase):
     def final_backend(self, rejections, count):
+        self.config.data["runtime"]["max_final_rejections"] = rejections + 2
         def change(backend, kwargs, packet, result):
             finals = len(calls(backend, kind="final_review"))
             if kwargs["kind"] == "final_review" and finals <= rejections:
@@ -468,7 +482,7 @@ class FinalKeyIndexTests(IndexCase):
                 record = record[key]
             self.assertEqual((record["review"]["dispositions"], record["review"]["disposition_counts"]),
                              ([], {"open": 0, "resolved": 44, "not_checked": 0}))
-            self.assertEqual(self.index_records(value), ledger_records(result["final_history"][:3]))
+            self.assertEqual(self.index_records(value), ledger_records(result["final_history"][:3], whole_run=True))
         # The bound is on the review as sent: with only its open rows inline it fits whole, although the review
         # its reviewer returned, every row's evidence included, would not. Its record's artifact holds it complete.
         record = decide["packet"]["trigger"]["final_review"]
@@ -480,7 +494,7 @@ class FinalKeyIndexTests(IndexCase):
         self.assertEqual(keys_in(decide["packet"], "full_review_artifact") + keys_in(packet, "full_review_artifact"), [])
 
     def test_one_visible_prior_review_still_gets_the_current_attempts_batches(self):
-        """T6-7: the full ledger, not the count of prior_reviews, decides the index."""
+        """T6-7: the full ledger decides the index even when only one review is inline."""
         backend = self.final_backend(1, 61)
         # Only to reach one visible prior review beside an approved batch of the current attempt.
         with patch.dict(contracts.REVIEW["properties"]["findings"], {"maxItems": 61}):
@@ -490,14 +504,12 @@ class FinalKeyIndexTests(IndexCase):
         self.assertEqual([len(call["packet"].get("required_findings", [])) for call in finals], [0, 60, 1])
         packet = finals[-1]["packet"]
         # The one visible record is the first attempt, whose review had nothing to dispose of.
-        self.assertEqual(len(packet["prior_reviews"]), 1)
+        self.assertEqual(packet["latest_prior_review"]["batch_count"], 1)
         self.assertTrue({"required_findings", "finding_dispositions", "dispositions"}.isdisjoint(
-            {**packet["prior_reviews"][0], **packet["prior_reviews"][0]["review"]}))
-        batch = result["final_history"][-1]["approved_batches"][0]
+            {**packet["latest_prior_review"], **packet["latest_prior_review"]["review"]}))
+        previous, active = result["final_history"]
         records = self.index_records(packet)
-        self.assertEqual([record["dispatch_id"] for record in records], [batch["dispatch_id"]])
-        self.assertEqual(records[0]["dispositions"], identity_rows(batch))
-        self.assertEqual(records[0]["snapshot_digest"], result["final_history"][-1]["snapshot_digest"])
+        self.assertEqual(records, ledger_records([previous, active], whole_run=True)[:-1])
 
 
 class SharedScopeTests(IndexCase):
@@ -736,6 +748,9 @@ class SharedScopeTests(IndexCase):
                 self.assertLessEqual(histories, verified, (identity, path))
                 held[path] = histories
             self.assertLessEqual(index_histories(packet, owners), verified, identity)
+            self.assertNotIn("prior_reviews", packet, identity)
+            if role == "commander":
+                self.assertNotIn("latest_prior_review", packet, identity)
             if role == "reviewer":
                 self.assertNotIn("rework", packet, identity)
             elif role == "worker" and "rework" in packet:
@@ -759,7 +774,7 @@ class SharedScopeTests(IndexCase):
             self.assertEqual(result["status"], "completed")
         self.assertEqual({row["call"] for row in checked},
                          {"implement", "review", "correction", "decide", "final_review"})
-        self.assertLessEqual({"prior_reviews", "required_findings", "dependencies", "accepted", "feedback",
+        self.assertLessEqual({"latest_prior_review", "required_findings", "dependencies", "accepted", "feedback",
                               "final_review"}, set().union(*(row["rows"] for row in checked)))
         # The correction's first worker holds the whole-run rejection and its dependency's approval and
         # traverses both histories, but has no rework: its own task has no review history yet.
@@ -768,6 +783,10 @@ class SharedScopeTests(IndexCase):
         self.assertEqual(first["held"][("dependencies", "greet")], {("greet", False)})
         self.assertEqual(first["verified"], {("final", True), ("greet", False)})
         self.assertFalse(first["rework"])
+        # The first whole-run rejection had no dispositions, but the correction still receives it.
+        # Its dependency's summary did not add that task's history to the index.
+        review = first["packet"]["feedback"]["trigger"]["final_review"]
+        self.assertEqual(self.index_records(first["packet"]), ledger_records([review], whole_run=True))
         # Its next worker has its own task's rework.
         later = [row for row in checked if row["call"] == "implement" and row["task_id"] == "commander"]
         self.assertTrue(later and all(row["rework"] for row in later))
@@ -776,9 +795,13 @@ class SharedScopeTests(IndexCase):
         self.assertEqual(prep["held"], {("feedback", "trigger", "feedback"): {("greet", False)}})
         self.assertEqual(prep["verified"], {("greet", False)})
         self.assertFalse(prep["rework"])
+        [historical] = self.index_records(prep["packet"])
+        self.assertEqual(historical["dispatch_id"], prep["packet"]["feedback"]["trigger"]["feedback"]["review_dispatch_id"])
+        self.assertNotIn("dispositions", historical)
         # The correction after a failed verification holds no review content and traverses nothing.
         second = next(row for row in checked if row["call"] == "correction" and row["task_id"] == "second")
         self.assertEqual((second["held"], second["verified"]), ({}, set()))
+        self.assertNotIn("prior_reviews_index", second["packet"])
         # The guard names a review-shaped object at a new position, including one nested in feedback.
         planted = copy.deepcopy(first["packet"])
         planted["notes"] = [{"findings": [], "summary": "elsewhere"}]
@@ -826,7 +849,7 @@ class SavedSourceTests(unittest.TestCase):
                          "trigger": {"kind": "final", "final_review": reviewed, "accepted_since": []}}}}
         cases = [
             ({"feedback": task_feedback}, {("greet", False)}),
-            ({"feedback": {"task_id": "greet", "review_in_prior_reviews": True, "artifact": record}}, {("greet", False)}),
+            ({"feedback": {"task_id": "greet", "review_ref": {"dispatch_id": "R1"}, "artifact": record}}, {("greet", False)}),
             ({"feedback": {"task_id": "greet", "acceptance": {"error": "e", "review_artifact": record}}}, {("greet", False)}),
             ({"feedback": {"final_review": reviewed}}, {("final", True)}),
             ({"feedback": {"final_review": failed}}, set()),
@@ -845,7 +868,7 @@ class SavedSourceTests(unittest.TestCase):
                            "worker_artifact": record}}, set()),
             ({"goal": original, "instruction": "R1", "task": {"title": "R1", "allowed_paths": ["R1", record]},
               "verification_commands": [{"cwd": ".", "argv": ["check", original]}], "environment_updates": [{"summary": record}],
-              "prior_reviews": [{"review": review, "review_source": {"dispatch_id": "R2"}}]}, set()),
+              "latest_prior_review": {"review": review, "review_source": {"dispatch_id": "R2"}}}, set()),
             ({"dependencies": {"greet": {"summary": "s", "details": record}, "other": {"summary": "t", "details": "R1"}}},
              {("greet", False)}),
         ]
@@ -856,7 +879,7 @@ class SavedSourceTests(unittest.TestCase):
 
 
 class CompactShapeTests(unittest.TestCase):
-    """Rule 14 on hand-written histories: what compact_reviews keeps, and the index publication itself."""
+    """Rule 14 on hand-written histories: what the latest review view keeps, and the index publication itself."""
 
     def record(self, ident, diff, **extra):
         review = review_output(summary=f"review {ident}", finding_dispositions={"f1": {"status": "resolved", "evidence": ["checked"]}})
@@ -868,51 +891,41 @@ class CompactShapeTests(unittest.TestCase):
                 "review": review, "review_source": {"dispatch_id": ident, "artifact": f"/run/{ident}.json",
                                                     "artifact_digest": "a", "snapshot_digest": f"S-{diff}"}, **extra}
 
-    def test_same_candidate_references_chain_to_the_latest_batch(self):
-        three = [self.record("B1", "c"), self.record("B2", "c"), self.record("B3", "c")]
-        invalidated = self.record("B4", "c", status="invalidated")
-        invalidated.pop("worker_source")
-        history = [self.record("A1", "a"), *three, invalidated]
-        before = copy.deepcopy(history)
-        compacted = compact_reviews(history)
-        self.assertEqual(history, before)
-        self.assertEqual([item.get("same_candidate_as") for item in compacted], [None, "B2", "B3", "B4", None])
-        # Fields equal to the next record's are cited there only; one the next lacks stays here.
-        self.assertEqual([sorted(set(item) & {"diff_artifact", "verification", "worker_source"}) for item in compacted],
-                         [["diff_artifact", "verification", "worker_source"], [], [], ["worker_source"],
-                          ["diff_artifact", "verification"]])
-        self.assertEqual(compacted[3]["worker_source"], three[2]["worker_source"])
-        # Top-level identities equal to review_source's are dropped; only the latest keeps its mapping.
-        self.assertFalse([item for item in compacted if "dispatch_id" in item or "snapshot_digest" in item])
-        self.assertEqual([("required_findings" in item, "finding_dispositions" in item["review"]) for item in compacted],
-                         [(False, False)] * 4 + [(True, True)])
-        # An earlier record's digest, bound in a packet, is still of its complete review.
-        digests = {item["review_source"]["dispatch_id"]: review_digest(item["review"]) for item in history}
-        self.assertEqual(compact_held_reviews({"prior_reviews": compacted}, digests)["prior_reviews"][0]["review"]
-                         ["review_content_sha256"], review_digest(history[0]["review"]))
-        # A differing identity is not a duplicate, and stays.
-        history[0]["snapshot_digest"] = "other"
-        self.assertEqual(compact_reviews(history)[0]["snapshot_digest"], "other")
+    def test_a_final_batch_inherits_candidate_evidence_but_keeps_its_own_source(self):
+        record = self.record("R2", "c", attempt=2, status="invalidated", head="LEDGER_HEAD", tree="TREE")
+        batch = {key: value for key, value in self.record("R1", "c").items()
+                 if key in ("dispatch_id", "review", "review_source", "required_findings")}
+        record["approved_batches"] = [batch]
+        candidate = {"head": "HEAD", "diff_artifact": "/run/checked/change.diff",
+                     "verification": "/run/checked/results.json"}
+        before = copy.deepcopy((record, candidate))
+        latest = latest_review_view(record, batch, 1, candidate=candidate)
+        self.assertEqual((record, candidate), before)
+        self.assertEqual(latest, {"attempt": 2, "review": batch["review"], "review_source": batch["review_source"],
+                                  "artifact": batch["review_source"]["artifact"], "tree": "TREE", **candidate,
+                                  "batch_count": 1})
 
     def test_the_index_is_published_only_with_records_and_merges_existing_indexes(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            packet = {"prior_reviews": []}
-            self.assertIs(input_projection.project_review_dispositions(packet, root, []), packet)
-            records = [{"dispatch_id": "R1", "snapshot_digest": "S", "artifact": "/raw.json",
-                        "artifact_digest": "a", "dispositions": []}]
+            packet = {}
+            self.assertIs(input_projection.project_review_index(packet, root, []), packet)
+            records = [{"dispatch_id": "R1", "attempt": 1, "snapshot_digest": "S", "status": None,
+                        "artifact": "/R1/returned-result.json", "artifact_digest": "a" * 64}]
             other = {"input_evidence_indexes": {}}
-            first = input_projection.project_review_dispositions(other, root, records)
-            reference = first["prior_dispositions_index"]
+            first = input_projection.project_review_index(other, root, records)
+            reference = first["prior_reviews_index"]
             self.assertEqual(reference["count"], 1)
             artifact = Path(first["input_evidence_indexes"][reference["input_index"]]["artifact"])
             self.assertEqual(json.loads(artifact.read_bytes()), {"version": 1, "records": records})
             # Projecting again is the same packet; another index already in the packet is kept.
-            self.assertEqual(input_projection.project_review_dispositions(first, root, records), first)
+            self.assertEqual(input_projection.project_review_index(first, root, records), first)
             kept = {**first["input_evidence_indexes"]}
-            again = input_projection.project_review_dispositions({"input_evidence_indexes": kept}, root, [*records, *records])
+            later = {**records[0], "dispatch_id": "R2", "attempt": 2,
+                     "artifact": "/R2/returned-result.json", "artifact_digest": "b" * 64}
+            again = input_projection.project_review_index({"input_evidence_indexes": kept}, root, [*records, later])
             self.assertEqual(set(again["input_evidence_indexes"]),
-                             {reference["input_index"], again["prior_dispositions_index"]["input_index"]})
+                             {reference["input_index"], again["prior_reviews_index"]["input_index"]})
 
 
 if __name__ == "__main__":

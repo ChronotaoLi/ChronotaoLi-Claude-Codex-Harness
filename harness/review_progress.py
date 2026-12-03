@@ -13,12 +13,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
-from . import git, stops
+from . import finding_waivers, git, stops
 from .context import review_digest
 from .contracts import BASE_TEXT_LIMIT, judge_review, review_approved, review_sources
 from .path_evidence import validate_indexes
 from .recovery import bound_bytes, bound_result, run_files
-from .util import EvidenceError, HarnessError, strict_json_loads
+from .util import EvidenceError, HarnessError, same_json, strict_json_loads
 
 
 def dispositions_usable(entry, admissible):
@@ -172,12 +172,16 @@ def findings_admissible(run, entry, *, files):
     whether the entry's blocking findings are reported and its open
     dispositions reopen. validation_error is a description only.
     """
+    return _historical_judgment(run, entry, files=files)[1].state == "valid"
+
+
+def _historical_judgment(run, entry, *, files):
     dispatch_id = entry["review_source"]["dispatch_id"]
     task_id = next(item["task_id"] for item in run["dispatches"] if item.get("id") == dispatch_id)
     original = {"task_id": task_id, "dispatch_id": dispatch_id, **entry["review"]}
     request, judgment = _frozen_judgment(run, dispatch_id, original, files=files)
     require_frozen_rows(request, entry.get("required_findings"), dispatch_id=dispatch_id)
-    return judgment.state == "valid"
+    return request, judgment
 
 
 def kept_original(raw):
@@ -206,6 +210,7 @@ def _require_unqualified(run, task_id, record, *, files, kind):
     require_frozen_rows(request, record.get("required_findings"), dispatch_id=source["dispatch_id"])
     if judgment.state == "valid":
         raise HarnessError("合格的审阅原件在历史记录中缺少审阅副本；保留证据")
+    return request
 
 
 # The fields of a required row that name its finding, with their JSON types; a ledger copy holds exactly these.
@@ -237,7 +242,7 @@ def with_statements(records, rows, *, suggestion):
 
 
 def frozen_request(run, dispatch_id, *, files):
-    """The request one review dispatch received: {schema, input}, read from its immutable request.json.
+    """One review dispatch's schema, input and candidate references, read from its immutable request.json.
 
     Every judgment of the dispatch's original reads its contract and inputs here, by
     the SHA256 its dispatch entry saved with the budget, never the rules, skills or
@@ -248,8 +253,12 @@ def frozen_request(run, dispatch_id, *, files):
     """
     from .worker_receipts import read_input
     with stops.evidence_reads(source={"dispatch_id": dispatch_id}):
-        matches = [entry for entry in run.get("dispatches", []) if entry.get("id") == dispatch_id]
-        reference = matches[0].get("review_request") if len(matches) == 1 and matches[0].get("role") == "reviewer" else None
+        matches = [(index, entry) for index, entry in enumerate(run.get("dispatches", []))
+                   if entry.get("id") == dispatch_id]
+        if len(matches) != 1 or matches[0][1].get("role") != "reviewer":
+            raise HarnessError("审阅派发缺少冻结请求的引用；保留证据")
+        index, entry = matches[0]
+        reference = entry.get("review_request")
         if not isinstance(reference, dict):
             raise HarnessError("审阅派发缺少冻结请求的引用；保留证据")
         directory = Path(files.path).joinpath(*files.prefix)
@@ -257,10 +266,12 @@ def frozen_request(run, dispatch_id, *, files):
                              reference.get("artifact_digest"), "review request")
         try:
             packet = request["input"]["packet"]
+            finding_waivers.require_frozen(run, index, packet)
+            finding_waivers.require_review_dispatch_binding(run, index, request.get("candidate", {}).get("rereview_binding"))
             changed = packet.get("changed_files")
             if isinstance(changed, dict):
-                index = packet["path_evidence_indexes"][changed["path_index"]]
-                packet["changed_files"] = validate_indexes(directory, [index])[changed["path_index"]]
+                path_index = packet["path_evidence_indexes"][changed["path_index"]]
+                packet["changed_files"] = validate_indexes(directory, [path_index])[changed["path_index"]]
             if not isinstance(request["schema"], dict):
                 raise TypeError("frozen contract is not an object")
         except (KeyError, TypeError, AttributeError) as error:
@@ -268,7 +279,7 @@ def frozen_request(run, dispatch_id, *, files):
     return request
 
 
-def _identity_rows(rows):
+def identity_rows(rows):
     """Whether ``rows`` is a list of rows holding exactly the identity fields, each of its own JSON type.
 
     Checked before rows are compared: Python equality takes False for 0 and True for 1.
@@ -298,7 +309,7 @@ def require_frozen_rows(request, required, *, dispatch_id):
     """
     with stops.evidence_reads(source={"dispatch_id": dispatch_id}):
         delivered = frozen_rows(request)
-        if not (_identity_rows(delivered) and _identity_rows(required) and delivered == required):
+        if not (identity_rows(delivered) and identity_rows(required) and delivered == required):
             raise HarnessError("冻结的审阅请求与记录的必需问题对照不符；保留证据")
 
 
@@ -309,14 +320,44 @@ def _history(run, task_id, whole_run, records=None):
     return run.get("final_history", []) if whole_run else run.get("review_history", {}).get(task_id, [])
 
 
-def _batch(issues, status, done):
+def _scope_deduction(rows, scope):
+    scoped = [row for row in rows if row["scope"] == scope]
+    return (tuple(row["id"] for row in scoped),
+            {(item["review_dispatch_id"], item["finding_index"]): row["id"]
+             for row in scoped for item in row["findings"]})
+
+
+def current_deduction(run, scope):
+    """The scope's active waiver IDs and waived identity map, in ledger sequence."""
+    return _scope_deduction(finding_waivers.active(run), scope)
+
+
+def bound_deduction(run, scope, dispatch_id):
+    """Only waiver rows from this scope that the dispatch bound."""
+    if not run.get("finding_waivers"):
+        return (), {}
+    entry = next((item for item in run["dispatches"] if item.get("id") == dispatch_id), None)
+    if entry is None:
+        raise EvidenceError("审阅轮次缺少派发记录；保留证据",
+                            stop=stops.make("evidence", "runtime_integrity", source={"dispatch_id": dispatch_id}))
+    ids = set(entry.get("finding_waivers", []))
+    return _scope_deduction([row for row in run.get("finding_waivers", []) if row.get("id") in ids], scope)
+
+
+def fold_deductions(run, scope, current=None):
+    """The ledger-supplied historical and current deductions for either fold path."""
+    return {"deduction": lambda entry: bound_deduction(run, scope, entry["review_source"]["dispatch_id"]),
+            "current": current_deduction(run, scope) if current is None else current}
+
+
+def _batch(issues, status, done, waived):
     """A candidate's next review batch: the findings it lacks a usable resolution for, keyed in source order.
 
     When they do not all fit, open ones are chosen first, then the rest in
     source order; the chosen rows keep source order, so a list that fits is
     the whole list, unchanged.
     """
-    missing = [ident for ident in issues if ident not in done]
+    missing = [ident for ident in issues if ident not in done and ident not in waived]
     if len(missing) > BATCH_LIMIT:
         chosen = set(([ident for ident in missing if status[ident] == "open"]
                       + [ident for ident in missing if status[ident] != "open"])[:BATCH_LIMIT])
@@ -327,7 +368,7 @@ def _batch(issues, status, done):
 @dataclass(frozen=True)
 class Judgment:
     """One row of an entry's saved mapping: the finding's identity, the status its review wrote, whether the
-    fold counted it toward the repair status, and the evidence the review gave."""
+    fold counted it toward the repair status, and the evidence."""
     identity: tuple
     written: object
     counted: bool
@@ -343,22 +384,30 @@ class Step:
     usable: bool
     judgments: list
     raised: list
+    round_key: tuple
+    waived: set
 
 
 @dataclass(frozen=True)
 class Fold:
     """issues, status and closed as the acceptance gates read them; keyed, one record per entry with dispositions,
     and steps, one per entry, in history order; digests, each authenticated entry's review_digest of its original
-    by review dispatch ID, empty on the ledger-only path, which reads no original."""
+    by review dispatch ID; review_records, the authenticated index rows; history, the checked records
+    from which packet views are built. These last three are empty on the
+    ledger-only path, which reads no original."""
     issues: dict
     status: dict
     closed: dict
     keyed: list
     steps: list
+    waived: dict
+    deduction_key: tuple
     digests: dict = field(default_factory=dict)
+    review_records: list = field(default_factory=list)
+    history: tuple = ()
 
 
-def fold(records, *, whole_run=False, check=None):
+def fold(records, *, whole_run=False, check=None, deduction=None, current=None):
     """One pass over a history's entries: every blocking finding, its repair
     status, the findings each candidate holds a usable resolution for, the
     dispositions of every entry that has them as identity rows read through its
@@ -379,20 +428,26 @@ def fold(records, *, whole_run=False, check=None):
     difference stops instead of guessing. Then resolved counts only from a
     usable entry and closes the finding only on that candidate; open from an
     admissible entry is a kept veto; not_checked changes nothing; only an
-    admissible entry raises blocking findings.
+    admissible entry raises blocking findings. Each historical deduction provides
+    the scope's waiver IDs in ledger order and its waived identities. Closures
+    are shared only by entries with the same snapshot and waiver IDs. The
+    current deduction supplies the waiver map for the next batch.
     """
     issues, status, closed, keyed, steps = {}, {}, {}, [], []
     for entry, approval in entries(records, whole_run):
         admissible = check(entry, approval) if check is not None else "validation_error" not in entry
         usable = dispositions_usable(entry, admissible)
+        key, waived = deduction(entry) if deduction is not None else ((), {})
+        round_key = entry["snapshot_digest"], key
         judgments, raised = [], []
         # The field's presence, not its truth, decides the check: an empty
         # mapping must still equal the batch its dispatch received.
         if "finding_dispositions" in entry["review"]:
             dispositions = entry["review"]["finding_dispositions"]
-            done = closed.setdefault(entry["snapshot_digest"], set())
+            source = entry["review_source"]
+            done = closed.setdefault(round_key, set())
             copy = entry.get("required_findings")
-            if (not isinstance(dispositions, dict) or copy != _batch(issues, status, done)
+            if (not isinstance(dispositions, dict) or copy != _batch(issues, status, done, waived)
                     or set(dispositions) != {row["key"] for row in copy}
                     or any(not isinstance(value, dict) or "status" not in value for value in dispositions.values())):
                 raise HarnessError("审阅处置与键对照不符；保留证据")
@@ -410,7 +465,6 @@ def fold(records, *, whole_run=False, check=None):
                 # Its key means nothing outside the dispatch: the row names the finding it judged.
                 rows.append({"review_dispatch_id": ident[0], "finding_index": ident[1], "label": row["label"],
                              "status": written, "evidence": deepcopy(value.get("evidence", []))})
-            source = entry["review_source"]
             keyed.append({"dispatch_id": source["dispatch_id"], "snapshot_digest": entry["snapshot_digest"],
                           "artifact": source["artifact"], "artifact_digest": source["artifact_digest"],
                           "dispositions": rows})
@@ -419,53 +473,149 @@ def fold(records, *, whole_run=False, check=None):
                 ident = (row["review_dispatch_id"], row["finding_index"])
                 issues[ident], status[ident] = row, "open"
                 raised.append(ident)
-        steps.append(Step(entry, admissible, usable, judgments, raised))
-    return Fold(issues, status, closed, keyed, steps)
+        steps.append(Step(entry, admissible, usable, judgments, raised, round_key, set(waived)))
+    key, waived = current if current is not None else ((), {})
+    return Fold(issues, status, closed, keyed, steps, waived, key)
 
 
-def _progress(run, task_id, *, files, whole_run=False, records=None):
+def series_key(record, round_key):
+    """Identify batches of one candidate and waiver set within an attempt."""
+    return record["attempt"], round_key
+
+
+def review_items(records, steps, whole_run):
+    """Each record with its reviews in entries() order: (item, Step) per approved batch, then the record's own
+    original, with None for one kept without its review. ``steps`` are the fold of these very records."""
+    steps = iter(steps)
+    for record in records:
+        items = [(batch, next(steps)) for batch in (record["approved_batches"] if whole_run else ())]
+        if "review" in record:
+            items.append((record, next(steps)))
+        elif "review_source" in record:
+            items.append((record, None))
+        yield record, items
+
+
+def _frozen_candidate(request, dispatch_id, *, whole_run):
+    """The small candidate binding retained from this dispatch's frozen request."""
+    with stops.evidence_reads(source={"dispatch_id": dispatch_id}):
+        try:
+            packet = request["input"]["packet"]
+            binding = request["candidate"]
+            candidate = {"attempt": binding["attempt"], "diff_artifact": packet["diff_artifact"],
+                         "verification": binding["verification"]}
+            if whole_run:
+                candidate["head"] = packet["head"]
+            else:
+                worker = binding["worker_source"]
+                if (not isinstance(worker, dict) or set(worker) != set(SOURCE_FIELDS) - {"snapshot_digest"}
+                        or not all(isinstance(value, str) and value for value in worker.values())):
+                    raise HarnessError("冻结请求的 worker 来源绑定无效；保留证据")
+                candidate["worker_source"] = worker
+            if (type(candidate["attempt"]) is not int or candidate["attempt"] < 1
+                    or any(not isinstance(value, str) or not value
+                           for field, value in candidate.items() if field not in ("attempt", "worker_source"))):
+                raise HarnessError("冻结请求的审阅候选证据形状无效；保留证据")
+            return candidate
+        except (KeyError, TypeError, AttributeError) as error:
+            raise HarnessError("冻结请求缺少审阅候选证据；保留证据") from error
+
+
+def _candidate_evidence(binding, record, item, *, whole_run):
+    """Check the candidate references before projecting this dispatch into a packet."""
+    source = item["review_source"]
+    with stops.evidence_reads(source={"dispatch_id": source["dispatch_id"]}):
+        expected = dict(binding)
+        if (not whole_run and record.get("status") == "invalidated"
+                and "snapshot_artifact" not in record and record.get("artifact") == source["artifact"]):
+            # An unregistered task review kept when its candidate changed has no worker reference.
+            if "worker_source" in record:
+                raise HarnessError("候选变化后保留的任务审阅带有未登记的 worker 来源；保留证据")
+            expected.pop("worker_source")
+        if any(not same_json(record.get(field), value) for field, value in expected.items()):
+            raise HarnessError("审阅历史的候选证据与冻结请求不同；保留证据")
+        return expected
+
+
+def _review_index_records(history, progress, whole_run, candidates):
+    """The source and candidate evidence of each review this traversal authenticated."""
+    dispositions = {record["dispatch_id"]: record["dispositions"] for record in progress.keyed}
+    for record, items in review_items(history, progress.steps, whole_run):
+        for item, _ in items:
+            source = item["review_source"]
+            ident = source["dispatch_id"]
+            row = {"dispatch_id": ident, "snapshot_digest": source["snapshot_digest"],
+                   "status": record.get("status") if item is record else None,
+                   "artifact": source["artifact"], "artifact_digest": source["artifact_digest"]}
+            row.update(_candidate_evidence(candidates[ident], record, item, whole_run=whole_run))
+            if ident in dispositions:
+                row["dispositions"] = dispositions[ident]
+            yield row
+
+
+def _progress(run, task_id, *, files, whole_run=False, records=None, index=False, current=None):
     """The fold of a history whose every entry is authenticated before it is used.
 
     Each entry's source is authenticated and its original judged again under
     its frozen request (findings_admissible); a ledger mark never decides. An
     entry presented as an approval must pass and derive approval. An
-    invalidated record kept with only its source contributes nothing, once its
-    original is shown unqualified. Each entry's content digest is taken of
+    invalidated record kept with only its source contributes no findings or
+    dispositions, once its original is shown unqualified. Each entry's content digest is taken of
     the original this authentication read, never of the ledger copy: the two
     are equal as objects, and the digest reads field order.
     """
     history, kind = _history(run, task_id, whole_run, records), "final_review" if whole_run else "review"
+    candidates = {}
+
+    def remember_candidate(request, ident):
+        if index:
+            candidates[ident] = _frozen_candidate(request, ident, whole_run=whole_run)
+
     for record in history:
-        if isinstance(record, dict) and "review" not in record and record.get("status") == "invalidated":
-            _require_unqualified(run, task_id, record, files=files, kind=kind)
+        if not isinstance(record, dict) or "review" in record:
+            continue
+        if record.get("status") == "invalidated":
+            request = _require_unqualified(run, task_id, record, files=files, kind=kind)
+            remember_candidate(request, record["review_source"]["dispatch_id"])
+        elif "review_source" in record:
+            raise EvidenceError("未登记审阅的历史记录带有审阅来源；保留证据",
+                                stop=stops.make("evidence", "runtime_integrity"))
     digests = {}
 
     def check(entry, approval):
-        digests[entry["review_source"]["dispatch_id"]] = review_digest(
+        ident = entry["review_source"]["dispatch_id"]
+        digests[ident] = review_digest(
             validate_review_source(run, task_id, entry, files=files, kind=kind))
-        admissible = findings_admissible(run, entry, files=files)
+        request, judgment = _historical_judgment(run, entry, files=files)
+        remember_candidate(request, ident)
+        admissible = judgment.state == "valid"
         if approval and not (admissible and review_approved(entry["review"])):
             raise HarnessError("批准条目不满足批准契约；保留证据")
         return admissible
-    return replace(fold(history, whole_run=whole_run, check=check), digests=digests)
+    progress = fold(history, whole_run=whole_run, check=check, **fold_deductions(run, task_id, current))
+    return replace(progress, digests=digests,
+                   review_records=list(_review_index_records(history, progress, whole_run, candidates)) if index else [],
+                   history=tuple(history) if index else ())
 
 
 @stops.reads_evidence
-def required_findings(run, task_id, candidate_digest, *, files, whole_run=False, records=None):
+def required_findings(run, task_id, candidate_digest, *, files, whole_run=False, records=None, deduction=None):
     """A review's required findings on one candidate: its next batch, empty once every blocking finding has a usable resolution there."""
-    progress = _progress(run, task_id, files=files, whole_run=whole_run, records=records)
-    return _batch(progress.issues, progress.status, progress.closed.get(candidate_digest, set()))
+    progress = _progress(run, task_id, files=files, whole_run=whole_run, records=records, current=deduction)
+    closed = progress.closed.get((candidate_digest, progress.deduction_key), set())
+    return _batch(progress.issues, progress.status, closed, progress.waived)
 
 
 @stops.reads_evidence
-def batch_after(run, task_id, candidate_digest, approved, *, files, whole_run=False, records):
+def batch_after(run, task_id, candidate_digest, approved, *, files, whole_run=False, records, deduction=None):
     """The next batch after an approved one is registered: it holds none of the approved batch's findings.
 
     An approved batch closes every row it was given on its candidate, so a row
     that comes back means the approval closed less than it is registered for;
     that is damaged evidence, never a batch to dispatch again.
     """
-    following = required_findings(run, task_id, candidate_digest, files=files, whole_run=whole_run, records=records)
+    following = required_findings(run, task_id, candidate_digest, files=files, whole_run=whole_run, records=records,
+                                  deduction=deduction)
     if ({(row["review_dispatch_id"], row["finding_index"]) for row in following}
             & {(row["review_dispatch_id"], row["finding_index"]) for row in approved}):
         raise EvidenceError("已批准的审阅批没有关闭本批的全部问题；保留证据", stop=stops.make("evidence", "runtime_integrity"))
@@ -473,13 +623,15 @@ def batch_after(run, task_id, candidate_digest, approved, *, files, whole_run=Fa
 
 
 @stops.reads_evidence
-def require_saved_batch(run, task_id, candidate_digest, saved, *, files, whole_run=False, records=None, receipt=None):
+def require_saved_batch(run, task_id, candidate_digest, saved, *, files, whole_run=False, records=None, receipt=None, deduction=None):
     """Before a saved, unregistered batch is dispatched, replayed or preserved: it is the batch recomputed now.
 
     A receipt to replay must not be a dispatch the history already registered:
     bound to this batch, one review would count under two mappings.
     """
-    if required_findings(run, task_id, candidate_digest, files=files, whole_run=whole_run, records=records) != saved:
+    if not (identity_rows(saved)
+            and required_findings(run, task_id, candidate_digest, files=files, whole_run=whole_run, records=records,
+                                  deduction=deduction) == saved):
         raise EvidenceError("审阅处置与键对照不符；保留证据", stop=stops.make("evidence", "runtime_integrity"))
     ident = receipt.get("dispatch_id") if isinstance(receipt, dict) else None
     if ident is not None and any(_registered_dispatch(item) == ident for record in _history(run, task_id, whole_run, records)
@@ -489,21 +641,25 @@ def require_saved_batch(run, task_id, candidate_digest, saved, *, files, whole_r
 
 
 @stops.reads_evidence
-def verify_history(run, task_id, *, files, whole_run=False):
+def verify_history(run, task_id, *, files, whole_run=False, index=True, basis_repo=None):
     """One read-only traversal: every source authenticated, every saved mapping and approval checked.
 
-    Returns its Fold. A packet projects its past dispositions and publishes its
-    prior_dispositions_index from the Fold's keyed and derives its rework from the
-    steps, so all hold only what this traversal checked.
+    The Fold provides past dispositions, the complete review index rows and the steps
+    used to derive rework, so all three projections hold only what this traversal checked.
+    A caller that verified repository ownership can read frozen Git objects through the
+    owning checkout after cleanup.
     """
-    return _progress(run, task_id, files=files, whole_run=whole_run)
+    if basis_repo is not None:
+        run = {**run, "worktree": str(basis_repo), "worktree_binding": None}
+    return _progress(run, task_id, files=files, whole_run=whole_run, index=index)
 
 
 @stops.reads_evidence
-def repair_findings(run, task_id, *, files):
+def repair_findings(run, task_id, *, files, deduction=None):
     """A worker's required findings: the first BATCH_LIMIT still open, in source order, whatever the candidate."""
-    progress = _progress(run, task_id, files=files)
-    return _keyed([row for ident, row in progress.issues.items() if progress.status[ident] == "open"][:BATCH_LIMIT])
+    progress = _progress(run, task_id, files=files, current=deduction)
+    return _keyed([row for ident, row in progress.issues.items()
+                   if progress.status[ident] == "open" and ident not in progress.waived][:BATCH_LIMIT])
 
 
 @stops.reads_evidence
@@ -618,7 +774,8 @@ def validate_review_source(run, task_id, record, *, files, kind="review", candid
     ident = source["dispatch_id"]
     result, _ = bound_result(files.under("dispatches", ident, "returned-result.json"), source, "审阅历史")
     if (not isinstance(result, dict) or result.get("task_id") != task_id or result.get("dispatch_id") != ident
-            or {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")} != record.get("review")):
+            or not same_json({k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")},
+                             record.get("review"))):
         raise HarnessError("审阅台账与原始结果不同")
     return result
 

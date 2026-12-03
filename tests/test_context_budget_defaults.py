@@ -39,15 +39,12 @@ class RuntimeBudgetDefaultsTests(unittest.TestCase):
         self.assertEqual(override.data["runtime"]["context_chars"], 32000)
         self.assertEqual(override.data["runtime"]["agent_timeout_seconds"], 90)
 
-    def test_explicit_budget_increases_remain_available_on_resume(self):
+    def test_factory_defaults_do_not_replace_saved_creation_limits(self):
         previous = self.load_runtime(
             "[runtime]\ncontext_chars = 32000\nagent_timeout_seconds = 1200\n\n"
         )
         current = self.load_runtime("")
-        self.assertEqual(current.resume_changes(previous.data), {
-            "context_chars": {"old": 32000, "new": 120000},
-            "agent_timeout_seconds": {"old": 1200, "new": 3600},
-        })
+        self.assertEqual(current.resume_changes(previous.data, previous.adopted()), {})
 
 
 class ContextBudgetAccountingTests(unittest.TestCase):

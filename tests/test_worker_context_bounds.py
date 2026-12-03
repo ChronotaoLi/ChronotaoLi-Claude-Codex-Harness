@@ -4,9 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from harness.context import WORKER_CONTEXT_CHARS, compact_feedback, compose, worker_view
+from harness.context import WORKER_CONTEXT_CHARS, ContextCapacityError, compact_feedback, compose, prompt_json, worker_view
 from harness.util import HarnessError, dump, read_json, write_json
-from test_harness import RepoCase, ROOT
+from test_harness import assert_stop, RepoCase, ROOT
 from test_runtime_changes import READ_ONLY, ScriptedBackend, revised, trigger_kind, update, validate_work_contract
 
 
@@ -124,8 +124,10 @@ class BoundedWorkerLifecycleTests(RepoCase):
 
         backend = ScriptedBackend(repair)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    source={"task_id": "greet"}, data={"invalid_output": False})
         self.assertEqual(engine.run["feedback"]["worker"], blocked)
         run_id = engine.run["id"]
         engine = self.engine(backend)
@@ -173,8 +175,10 @@ class BoundedWorkerLifecycleTests(RepoCase):
 
         backend = ScriptedBackend(stop)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    source={"task_id": "greet"}, data={"invalid_output": False})
         source = Path(engine.run["feedback"]["worker_artifact"])
         original = source.read_bytes()
         saved_state = (engine.directory / "state.json").read_bytes()
@@ -220,8 +224,10 @@ class BoundedWorkerContextTests(unittest.TestCase):
                 self.assertEqual(compacted["worker"], worker_view(worker))
                 self.assertEqual(compacted["worker"]["proposed_memory_keys"],
                                  [proposal["key"] for proposal in worker["proposed_memories"]])
-                with self.assertRaisesRegex(HarnessError, "上下文"):
+                with self.assertRaises(ContextCapacityError) as caught:
                     compose(compacted, [], 32000)
+                assert_stop(self, caught.exception, "budget", "context_capacity",
+                            data={"limit": 32000, "required_chars": len(prompt_json(compacted)), "scope": "dispatch"})
 
 
 if __name__ == "__main__":

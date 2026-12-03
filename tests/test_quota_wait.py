@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import quota_stubs
-from harness import interrupts, quota, quota_wait, stops
+from harness import interrupts, limits, quota, quota_wait, stops
 from harness.adapters import CLIBackend, DemoBackend
 from harness.budgets import work_attempts
 from harness.cli import status_summary
@@ -41,6 +41,7 @@ from test_state_files import held_lock
 from test_harness import (ROOT, FakeClock, RepoCase, cli_notice, commit_recorder, crash_after_save,
                           install_clock, run_cli, scratch, walk_exit, write_operator_config, write_project_config)
 from test_provider_failures import REAL_CONNECTION_REFUSED
+from test_harness import approve_first_plan, published_and_paused
 
 T0 = 1925000000.0   # a synthetic start, late 2030
 QUOTA = {"type": "result", "subtype": "success", "is_error": True, "num_turns": 3,
@@ -535,24 +536,29 @@ class InterruptionTests(WaitCase):
         backend = self.backend("worker")
         engine = self.engine(backend)
         real_select = select.select
-        signals_sent = []
-        timers = []
+        quota_wait_reads = []
+        timer = None
 
         def interrupt():
-            signals_sent.append(time.monotonic())
             os.kill(os.getpid(), signal.SIGINT)
 
         def select_and_signal(readers, writers, errors, timeout=None):
-            if readers == [controller.reader] and not timers:
-                self.assertGreater(timeout, 1)
-                published = read_json(engine.directory / "state.json")
-                self.assertEqual(published["status"], "running")
-                self.assertIn("quota_wait", published)
-                self.assertTrue(engine.context.store.matches_commit())
-                timer = threading.Timer(0.02, interrupt)
-                timers.append(timer)
-                timer.start()
-            return real_select(readers, writers, errors, timeout)
+            nonlocal timer
+            if readers != [controller.reader]:
+                return real_select(readers, writers, errors, timeout)
+            self.assertIsNone(timer)
+            self.assertGreater(timeout, 1)
+            published = read_json(engine.directory / "state.json")
+            self.assertEqual(published["status"], "running")
+            self.assertIn("quota_wait", published)
+            self.assertTrue(engine.context.store.matches_commit())
+            self.assertIsNone(controller.first)
+            timer = threading.Timer(0.02, interrupt)
+            timer.start()
+            # Pass the full timeout through and check what actually ended the select.
+            ready = real_select(readers, writers, errors, timeout)
+            quota_wait_reads.append(ready[0])
+            return ready
 
         with patch.object(quota_wait, "time", time), patch.object(interrupts, "ENABLED", True), \
                 interrupts.installed(), patch.object(select, "select", select_and_signal):
@@ -560,17 +566,16 @@ class InterruptionTests(WaitCase):
             try:
                 with self.assertRaises(KeyboardInterrupt):
                     engine.start("Implement greet", plan())
-                stopped_at = time.monotonic()
             finally:
-                for timer in timers:
+                if timer is not None:
                     timer.cancel()
                     timer.join()
+            self.assertEqual(quota_wait_reads, [[controller.reader]])
             self.assertEqual(controller.delivered_from, "QuotaWait._sleep_until")
 
-        sent_at, = signals_sent
-        self.assertLess(stopped_at - sent_at, 0.3)
         saved = read_json(engine.directory / "state.json")
-        self.assertEqual((saved["status"], saved["stop"]["kind"]), ("interrupted", "interrupted"))
+        self.assertEqual((saved["status"], saved["stop"]["kind"], saved["stop"]["reason"]),
+                         ("interrupted", "interrupted", "signal"))
         self.assertNotIn("quota_wait", saved)
         self.assertEqual(self.judged(saved), ("failed", "provider_failure", "usage_limit", {"greet": 1}, 1))
         self.assertEqual([call[0] for call in backend.calls], ["worker"])
@@ -851,6 +856,23 @@ class GateTests(WaitCase):
                          ("budget", "agent_dispatches"))
         self.assertEqual(later.calls, [])
 
+    def test_wait_admission_uses_the_saved_dispatch_raise(self):
+        self.config.data["runtime"]["max_agent_dispatches"] = 1
+        self.windows(window("session", 100, 600))
+        backend = self.backend("worker")
+        engine = self.engine(backend)
+        run = engine.start("Implement greet", plan(), pause_after_plan=True)
+        row = limits.prepare(run, {"max_agent_dispatches": 5})
+        run["limit_raises"].append(row)
+        write_json(engine.directory / "state.json", run)
+
+        resumed = self.engine(backend)
+        result = approve_first_plan(resumed, run["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["limit_raises"], [row])
+        self.assertEqual([call[0] for call in backend.calls], ["worker", "commander", "worker", "reviewer", "reviewer"])
+        self.assertEqual(len(self.events(resumed, "quota_wait_finished")), 1)
+
     def test_suspend_ends_the_wait_at_the_wall_clock_target(self):  # T8-15
         def suspend(clock, seconds):
             if len(clock.sleeps) == 1:
@@ -931,6 +953,33 @@ class GateTests(WaitCase):
 
 
 class RoleTests(WaitCase):
+    def test_reverify_survives_a_quota_wait_until_first_final_review_entry(self):
+        self.config.data["roles"]["reviewer"] = {"cli": "claude", "model": "claude-sonnet-9-1", "effort": "high"}
+        self.windows(window("session", 100, 600))
+        backend = self.backend("worker")
+        invoke = backend.invoke
+
+        def fail_first_final_review(**kwargs):
+            if kwargs["kind"] == "final_review" and not any(call[1] == "final_review" for call in backend.calls):
+                backend.script.append("reviewer")
+            return invoke(**kwargs)
+
+        backend.invoke = fail_first_final_review
+        engine = self.engine(backend)
+        paused = published_and_paused(engine, "Implement greet", plan())
+        self.assertEqual(paused["status"], "paused")
+        finalization = engine.services.finalization
+        with patch.object(finalization, "final_review", wraps=finalization.final_review) as final_review:
+            result = engine.resume(paused["id"], reverify=True)
+
+        waits = self.events(engine, "quota_wait_started")
+        self.assertEqual([event["role"] for event in waits], ["worker", "reviewer"])
+        self.assertEqual([event["dispatch_id"] for event in self.events(engine, "quota_wait_finished")],
+                         [event["dispatch_id"] for event in waits])
+        self.assertEqual([call.kwargs["reverify"] for call in final_review.call_args_list], [True, False])
+        self.assertEqual([record["status"] for record in result["final_history"]], ["approved"])
+        self.assertEqual(result["status"], "completed")
+
     def test_claude_commander_failure_waits_and_a_fresh_decision_follows(self):  # T8-17
         self.windows(window("session", 100, 600))
         backend = self.backend("worker", "commander")
@@ -1080,21 +1129,17 @@ class RoleTests(WaitCase):
 class ConfigTests(WaitCase):
     def test_resume_may_raise_lower_or_disable_the_wait(self):  # T8-21
         previous = copy.deepcopy(self.config.data)
+        adopted = self.config.adopted()
         for value in (43200, 600, 0):
             current = copy.deepcopy(previous)
             current["runtime"]["quota_wait_max_seconds"] = value
-            self.assertEqual(Config(self.config.path, current).resume_changes(previous),
+            self.assertEqual(Config(self.config.path, current).resume_changes(previous, adopted),
                              {"quota_wait_max_seconds": {"old": 21600, "new": value}})
         for bad in (-1, True, 1.5, "60"):
             current = copy.deepcopy(previous)
             current["runtime"]["quota_wait_max_seconds"] = bad
             with self.subTest(value=bad), self.assertRaises(HarnessError):
-                Config(self.config.path, current).resume_changes(previous)
-        # Lowering a budget is still refused: only the wait policy may go down.
-        current = copy.deepcopy(previous)
-        current["runtime"]["max_agent_dispatches"] -= 1
-        with self.assertRaises(HarnessError):
-            Config(self.config.path, current).resume_changes(previous)
+                Config(self.config.path, current).resume_changes(previous, adopted)
 
     def test_resume_with_disabled_wait_stops_at_the_next_failure(self):  # T8-21
         config = copy.deepcopy(self.config)
@@ -1110,7 +1155,8 @@ class ConfigTests(WaitCase):
             resumed.resume(saved["id"])
         self.error = caught.exception
         saved = read_json(resumed.directory / "state.json")
-        self.assertEqual(saved["config_snapshot"]["runtime"]["quota_wait_max_seconds"], 0)
+        self.assertEqual(saved["adopted_config"]["quota_wait_max_seconds"], 0)
+        self.assertEqual(saved["config_snapshot"]["runtime"]["quota_wait_max_seconds"], 3600)
         self.declined(saved, "disabled")
         changed = self.events(resumed, "resume_config_changed")
         self.assertEqual([event["changes"] for event in changed], [{"quota_wait_max_seconds": {"old": 3600, "new": 0}}])
@@ -1194,7 +1240,8 @@ class ConfigTests(WaitCase):
             with patch("harness.adapters.run_process", side_effect=fake_run_process), \
                     patch.object(CLIBackend, "command", return_value=["claude"]), self.assertRaises(HarnessError):
                 backend.invoke(role="commander", model=self.config.role("commander", "fable"), cwd=self.repo, job=job,
-                               schema={}, prompt="x", run_path=job / "state.json", on_start=lambda pgid: None)
+                               schema={}, prompt="x", run_path=job / "state.json",
+                               call_limits={"agent_timeout_seconds": 60, "verify_timeout_seconds": 30, "claude_max_turns": 10}, on_start=lambda pgid: None)
             record = backend.quota_snapshot("claude")
         self.assertNotIn("CLAUDE_CODE_RETRY_WATCHDOG", captured)
         self.assertEqual(captured.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
@@ -1404,12 +1451,16 @@ class ContractTests(WaitCase):
         self.assertEqual(len(writes), 1)
 
         watch_source = (ROOT / "harness" / "watch_cli.py").read_text(encoding="utf-8")
-        for marker, new_line in (("                encoded = ", "                run['quota_wait'] = None"),
-                                 ("        def snapshot_loop", "        observer.get('quota_wait')"),
-                                 ("def watch_run", "field = 'quota_wait'")):
-            with self.subTest(new_line=new_line), self.assertRaises(AssertionError):
-                changed = watch_source.replace(marker, f"{new_line}\n{marker}", 1)
-                self.assert_watch_quota_wait_literals(ast.parse(changed))
+        for anchor, statement in (("encoded = ", "run['quota_wait'] = None"),
+                                  ("def snapshot_loop", "observer.get('quota_wait')"),
+                                  ("def watch_run(", "field = 'quota_wait'")):
+            with self.subTest(statement=statement):
+                marker, = (line for line in watch_source.splitlines() if line.lstrip().startswith(anchor))
+                indent = marker[:len(marker) - len(marker.lstrip())]
+                changed = watch_source.replace(f"{marker}\n", f"{indent}{statement}\n{marker}\n", 1)
+                tree = ast.parse(changed)
+                with self.assertRaises(AssertionError):
+                    self.assert_watch_quota_wait_literals(tree)
 
     def test_not_waiting_matches_the_settled_result_without_the_waiter(self):  # T8-25
         """Every reason not to wait ends as the waiter-less code path would, through the real CLI.
@@ -1856,7 +1907,7 @@ class RealEvidenceTests(WaitCase):
         self.windows(window("session", 100, 600))
         backend = self.backend("worker")
         engine = self.engine(backend)
-        stopped = self.stops_on_waking(engine, backend, lambda: engine.resume(saved["id"], approve_plan=True),
+        stopped = self.stops_on_waking(engine, backend, lambda: approve_first_plan(engine, saved["id"]),
                                        lambda: copy_path.write_bytes(b"changed during the wait"), ["worker"])
         self.resume_reports_the_same(engine, stopped)
 

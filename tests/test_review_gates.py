@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -19,7 +20,7 @@ from harness.receipts import ResultReceipts
 from harness.review_progress import frozen_judgment, repair_findings, required_findings
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import EvidenceError, HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, crash_after_save
+from test_harness import ROOT, RepoCase, crash_after_save, result_identity, assert_stop
 import test_review_finding_identity  # by module: a TestCase imported by name is collected again here
 from test_runtime_changes import ScriptedBackend, finding, frozen_review_input, review_output, revised, set_review, trigger_kind
 
@@ -267,12 +268,13 @@ class FinalCompletionGateTests(RepoCase):
                 engine.start("Implement greet", plan())
             self.assertEqual([r["status"] for r in state(engine)["final_history"]], ["approved"])
             hello = engine.worktree / "hello.py"
-            os.chmod(hello, 0o664)
+            original_mode = stat.S_IMODE(hello.stat().st_mode)
+            hello.chmod(original_mode ^ stat.S_IWGRP)
             phase["b_rejects"], stop_after["rejected"] = True, True
             with self.assertRaises(KeyboardInterrupt):
                 self.engine(backend).resume(engine.run["id"])
             self.assertEqual([r["status"] for r in state(engine)["final_history"]], ["approved", "rejected"])
-            os.chmod(hello, 0o644)
+            hello.chmod(original_mode)
             result = self.engine(backend).resume(engine.run["id"])
         finals = calls(backend, kind="final_review")
         history = result["final_history"]
@@ -283,13 +285,13 @@ class FinalCompletionGateTests(RepoCase):
         self.assertEqual(len(finals), 3)
         self.assertEqual([row["label"] for row in finals[-1]["packet"]["required_findings"]], ["only-on-b"])
 
-        identity = result["result"]
-        self.assertEqual(identity, {
+        saved_result = result["result"]
+        self.assertEqual(result_identity(saved_result), {
             "commit": result["expected_head"], "tree": history[0]["tree"],
             "snapshot_digest": history[0]["snapshot_digest"], "attempts": [1, 3],
-            "verification_mode": "run_worktree",
+            "verification_mode": "run_worktree", "finding_waivers": [],
         })
-        self.assertEqual(self.engine(backend).resume(result["id"])["result"], identity)
+        self.assertEqual(self.engine(backend).resume(result["id"])["result"], saved_result)
 
         def reject(label, edited):
             with self.subTest(damage=label):
@@ -312,10 +314,10 @@ class FinalCompletionGateTests(RepoCase):
             "extra_key": (True,),
         }.items():
             for value in values:
-                reject((key, value), {**result, "result": {**identity, key: value}})
-        for key in identity:
+                reject((key, value), {**result, "result": {**saved_result, key: value}})
+        for key in saved_result:
             reject(("missing field", key),
-                   {**result, "result": {k: v for k, v in identity.items() if k != key}})
+                   {**result, "result": {k: v for k, v in saved_result.items() if k != key}})
         for value in (None, [], "identity"):
             reject(("result shape", value), {**result, "result": value})
             reject(("result on blocked run", value), {**result, "status": "blocked", "result": value})
@@ -353,9 +355,9 @@ class FinalCompletionGateTests(RepoCase):
         self.assertTrue(final.final_review())
         label = approved["required_findings"][0]["label"]
         approved["required_findings"][0]["label"] = "rebound"
-        with self.assertRaisesRegex(HarnessError, "整体批准") as caught:
+        with self.assertRaises(HarnessError) as caught:
             final.final_review()
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("runtime_failure", "invariant"))
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         approved["required_findings"][0]["label"] = label
         summary = approved["review"]["summary"]
         approved["review"]["summary"] = "A summary the original never had"
@@ -483,7 +485,7 @@ class RunLevelPacketTests(RepoCase):
         def indexes():
             return {path: path.read_bytes() for path in (engine.directory / "input-indexes").glob("*.json")}
 
-        def verify_bad_copy(run, task_id, *, files, whole_run=False):
+        def verify_bad_copy(run, task_id, *, files, whole_run=False, index=True):
             if (task_id == "greet" and not whole_run and run["final_history"]
                     and run["final_history"][-1]["phase"] == "reviewing"):
                 self.assertEqual(sorted(run["accepted"]), ["greet"])
@@ -495,7 +497,7 @@ class RunLevelPacketTests(RepoCase):
                 row = run["review_history"]["greet"][1]["required_findings"][0]
                 self.assertEqual(row["label"], "r1-0")
                 row["label"] = "rebound"
-            return original(run, task_id, files=files, whole_run=whole_run)
+            return original(run, task_id, files=files, whole_run=whole_run, index=index)
 
         with patch.object(packets, "verify_history", side_effect=verify_bad_copy), \
                 self.assertRaises(EvidenceError) as caught:

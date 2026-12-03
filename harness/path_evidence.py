@@ -7,8 +7,9 @@ import json
 from pathlib import Path
 
 from . import stops
+from .input_projection import spine_nodes
 from .state_files import StateFiles
-from .util import HarnessError, dump, write_json
+from .util import EvidenceError, HarnessError, dump, write_json
 
 
 INLINE_PATH_CHARS = 4000
@@ -95,6 +96,18 @@ def validate_dispatch_indexes(directory, dispatches):
     validate_indexes(directory, references)
 
 
+def _path_slots(packet):
+    if "changed_files" in packet:
+        yield packet, "changed_files"
+    instructions = packet.get("instruction_file_changes")
+    if isinstance(instructions, dict) and "paths" in instructions:
+        yield instructions, "paths"
+    for _, node in spine_nodes(packet):
+        recovery = node.get("recovery")
+        if isinstance(recovery, dict) and "changed_files" in recovery:
+            yield recovery, "changed_files"
+
+
 def project_paths(packet, directory):
     """Project generated path evidence, never acceptance/scope or caller-owned state.
 
@@ -106,29 +119,19 @@ def project_paths(packet, directory):
     indexes = result.get("path_evidence_indexes", {})
     if not isinstance(indexes, dict) or any(
             not isinstance(ref, dict) or key != ref.get("artifact_digest") for key, ref in indexes.items()):
-        raise HarnessError("invalid path evidence index map")
+        raise EvidenceError("invalid path evidence index map", stop=stops.make("evidence", "runtime_integrity"))
     validate_indexes(directory, list(indexes.values()))
     lists = []
 
-    def collect(value, parent_key=None):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                is_paths = key == "changed_files" or (parent_key == "instruction_file_changes" and key == "paths")
-                if is_paths:
-                    if isinstance(child, dict) and set(child) == {"path_index"}:
-                        if not isinstance(child["path_index"], str) or child["path_index"] not in indexes:
-                            raise HarnessError("unresolved path evidence index")
-                    elif isinstance(child, list) and all(isinstance(p, str) for p in child):
-                        lists.append((len(dump(child)), value, key, child))
-                    else:
-                        raise HarnessError("invalid generated path evidence list")
-                else:
-                    collect(child, key)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child, parent_key)
-
-    collect(result)
+    for parent, key in _path_slots(result):
+        value = parent[key]
+        if isinstance(value, dict) and set(value) == {"path_index"}:
+            if not isinstance(value["path_index"], str) or value["path_index"] not in indexes:
+                raise EvidenceError("unresolved path evidence index", stop=stops.make("evidence", "runtime_integrity"))
+        elif isinstance(value, list) and all(isinstance(path, str) for path in value):
+            lists.append((len(dump(value)), parent, key, value))
+        else:
+            raise EvidenceError("invalid generated path evidence list", stop=stops.make("evidence", "runtime_integrity"))
     remaining = sum(size for size, *_ in lists)
     for size, parent, key, paths in sorted(lists, key=lambda item: item[0], reverse=True):
         if remaining <= INLINE_PATH_CHARS:

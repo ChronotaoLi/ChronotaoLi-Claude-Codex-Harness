@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from harness.cli import main
 from harness.util import HarnessError, read_json, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, cli_notice, published_and_paused
 from test_runtime_changes import ScriptedBackend
 
 
@@ -26,18 +26,18 @@ class OperationalControlsTests(RepoCase):
 
     def test_status_summary_and_full_ledger_preserve_budget_and_evidence(self):
         engine = self.engine()
-        engine.start("Implement greet", read_json(ROOT / "examples/plan.json"), pause_after_plan=True)
+        published_and_paused(engine, "Implement greet", read_json(ROOT / "examples/plan.json"))
         for full in (False, True):
             code, output, errors = self.invoke(["status", engine.run["id"], *(["--full"] if full else [])])
             self.assertEqual(code, 0, errors)
             state = json.loads(output)
-            self.assertEqual(state["status"], "awaiting_approval")
+            self.assertEqual(state["status"], "paused")
             if full:
                 self.assertEqual(state, read_json(engine.directory / "state.json"))
             else:
                 self.assertNotIn("dispatches", state)
-                self.assertEqual(state["budgets"]["attempts_total"], 0)
-                self.assertEqual(set(state["budgets"]), {"attempts", "agent_dispatches", "work_attempts", "attempts_total"})
+                self.assertEqual(state["budgets"]["worker_invocations"], 0)
+                self.assertEqual(set(state["budgets"]), {"tasks", "final_rejections", "agent_dispatches", "limits", "raises", "worker_invocations"})
 
     def test_cli_question_answer_and_abandon_preserve_engine_behavior(self):
         def blocker(backend, kwargs, packet, result):
@@ -101,15 +101,18 @@ class OperationalControlsTests(RepoCase):
         code, output, errors = self.invoke(["status", "run_damaged"])
         self.assertEqual(code, 1)
         self.assertEqual(output, "")
-        self.assertIn("字段无效", errors)
+        notice = cli_notice(errors)
+        self.assertEqual((notice["kind"], notice["reason"]), ("evidence", "load_integrity"))
         code, output, errors = self.invoke(["status", "run_damaged", "--full"])
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output), damaged)
 
     def test_damaged_attempt_accounting_keeps_status_readable_and_ledger_unchanged(self):
         path = self.repo / ".harness" / "runs" / "run_damaged" / "state.json"
-        base = {"id": "run_damaged", "schema_version": RUN_SCHEMA_VERSION, "attempts": {"task": 1}, "dispatches": []}
-        exemption = {"task_id": "task", "attempt_exemption": {"blocker_kind": "operator"}}
+        base = {"id": "run_damaged", "schema_version": RUN_SCHEMA_VERSION, "attempts": {"task": 1}, "dispatches": [],
+                "review_history": {}, "final_history": [], "config_snapshot": self.config.data, "tasks": [{"id": "task"}]}
+        exemption = {"id": "dispatch_a", "role": "worker", "task_id": "task", "status": "completed", "invoked": True,
+                     "worker_receipt": {"attempt": 1}, "attempt_exemption": {"blocker_kind": "operator"}}
         variants = [{"attempts": value} for value in
                     (None, 5, ["a"], [["task", 1]], {"task": "1"}, {"task": True}, {"task": -1})]
         variants += [{"dispatches": value} for value in (None, 5, {})]
@@ -125,10 +128,9 @@ class OperationalControlsTests(RepoCase):
                 write_json(path, damaged)
                 original = path.read_bytes()
                 code, output, errors = self.invoke(["status", "run_damaged"])
-                self.assertEqual(code, 1)
-                self.assertEqual(output, "")
-                self.assertIn("status --full", errors)
-                self.assertNotIn("Traceback", errors)
+                self.assertEqual(code, 0, errors)
+                shown = json.loads(output)["rework"]
+                self.assertIsInstance(shown.get("unavailable") or shown["tasks"]["task"]["unavailable"], str)
                 code, output, errors = self.invoke(["status", "run_damaged", "--full"])
                 self.assertEqual(code, 0, errors)
                 self.assertEqual(json.loads(output), damaged)

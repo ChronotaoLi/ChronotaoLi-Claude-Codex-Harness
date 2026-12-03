@@ -1,6 +1,7 @@
 import signal
 import copy
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from harness import git, stops
 from harness.recovery import snapshot_digest
 from harness.memory import Memory
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, crash_after_save, no_command_exit
+from test_harness import assert_stop, RepoCase, ROOT, crash_after_save, no_command_exit
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
@@ -104,23 +105,28 @@ class EngineRepairsTests(RepoCase):
             with self.subTest(mode=mode):
                 backend = RecordingBackend(invalid)
                 engine = self.engine(backend)
-                expected = {"identity": "尝试次数上限", "worker_state": "尝试次数上限",
-                            "scope": "任务越界修改", "memory_approval": "连续两次无效"}[mode]
-                with self.assertRaisesRegex(HarnessError, expected):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", self.plan())
                 self.assertEqual(engine.run["accepted"], {})
                 workers = [d for d in engine.run["dispatches"] if d["role"] == "worker" and d.get("invoked")]
                 reviews = [d for d in engine.run["dispatches"] if d.get("kind") == "review" and d.get("invoked")]
                 if mode in ("identity", "worker_state"):
+                    assert_stop(self, caught.exception, "budget", "task_attempts",
+                                source={"task_id": "greet"}, data={"used": len(workers)})
                     # Each invalid output spends one attempt; none is reviewed.
                     self.assertEqual(len(workers), self.config.data["runtime"]["max_attempts"])
                     self.assertTrue(all(d["status"] == "invalid" for d in workers))
                     self.assertEqual(reviews, [])
                 elif mode == "scope":
+                    assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope",
+                                source={"task_id": "greet"}, data={"path": "outside.txt"})
                     # A scope violation is not an invalid output: it stops without redo.
                     self.assertEqual([(d["status"], d["worker_receipt_consumed"]) for d in workers],
                                      [("failed", "scope_rejected")])
                 else:
+                    assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                                source={"dispatch_id": reviews[-1]["id"], "task_id": "greet"},
+                                data={"role": "reviewer"})
                     self.assertEqual([d["status"] for d in reviews], ["invalid", "invalid"])
                     self.assertEqual(reviews[1]["retry_of"], reviews[0]["id"])
                 self.assertEqual(git.head(engine.worktree), engine.run["base_commit"])
@@ -157,9 +163,18 @@ class EngineRepairsTests(RepoCase):
             with self.subTest(blocker_kind=blocker_kind):
                 backend = RecordingBackend(blocked)
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "环境受阻" if blocker_kind == "environment" else "等待操作者决定"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", self.plan())
                 worker = next(d for d in engine.run["dispatches"] if d["role"] == "worker")
+                if blocker_kind == "environment":
+                    assert_stop(self, caught.exception, "environment", "worker_blocked",
+                                source={"dispatch_id": worker["id"], "task_id": "greet"},
+                                data={"invalid_output": True})
+                else:
+                    request = engine.run["decision_requests"][-1]
+                    assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                                source={"request_id": request["id"], "task_id": "greet"},
+                                data={"request_kind": "commander"})
                 self.assertEqual((worker["status"], worker["worker_outcome"]), ("invalid_blocked", blocker_kind + "_blocked"))
                 self.assertNotIn("attempt_exemption", worker)
                 self.assertEqual(sum(engine.run["attempts"].values()), 1)
@@ -168,33 +183,58 @@ class EngineRepairsTests(RepoCase):
                 self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 1)
 
     def test_three_loud_failures_reach_repair_within_context_budget_and_keep_logs(self):
+        command_count = 3
+        stream_chars = 24_000
+        excerpt_chars = 500
+        filler = {"stdout": "~", "stderr": "^"}
         script = ("import sys; from hello import greet; "
                   "ok = greet('Ada') == 'Hello, Ada!'; "
-                  "print('O' * 8000 if not ok else 'pass'); "
-                  "print('E' * 8000 if not ok else '', file=sys.stderr); sys.exit(0 if ok else 1)")
-        self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": [sys.executable, "-c", script]} for _ in range(3)]
+                  f"print({filler['stdout']!r} * {stream_chars} if not ok else 'pass'); "
+                  f"print({filler['stderr']!r} * {stream_chars} if not ok else '', file=sys.stderr); "
+                  "sys.exit(0 if ok else 1)")
+        self.config.data["verification"]["commands"] = [
+            {"cwd": ".", "argv": [sys.executable, "-c", script]} for _ in range(command_count)
+        ]
+
         def fail_first(backend, kwargs, packet, result):
             if kwargs["role"] == "worker" and sum(c["role"] == "worker" for c in backend.calls) == 1:
                 (kwargs["cwd"] / "hello.py").write_text('def greet(name):\n    return "wrong"\n')
+
         backend = RecordingBackend(fail_first)
         engine = self.engine(backend)
         result = engine.start("Implement greet", self.plan())
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["attempts"], {"greet": 2})
         workers = [call for call in backend.calls if call["role"] == "worker"]
         self.assertEqual(len(workers), 2)
         self.assertEqual(workers[1]["packet"]["task"], self.plan()["tasks"][0])
         checks = workers[1]["packet"]["feedback"]["verification"]
-        self.assertEqual(len(checks), 3)
-        self.assertTrue(all(check["exit_code"] == 1 for check in checks))
+        self.assertEqual(len(checks), command_count)
+        self.assertEqual([check["exit_code"] for check in checks], [1] * command_count)
+        raw_output_chars = 0
         for check in checks:
-            self.assertLessEqual(len(check["stdout"]) + len(check["stderr"]), 500)
+            self.assertLessEqual(len(check["stdout"]) + len(check["stderr"]), excerpt_chars)
             self.assertTrue(check["output_truncated"])
-            self.assertGreater(Path(check["log"]).with_suffix(".stdout").stat().st_size, 8000)
-            self.assertGreater(Path(check["log"]).with_suffix(".stderr").stat().st_size, 8000)
-        # The largest prompt measures 35.3K and 35.9K on the merged tree with a 116- and a 215-character temporary
-        # directory; untruncated output alone would add 48K.
-        self.assertTrue(all(len(request["prompt"]) <= 37500 for request in backend.requests))
-        self.assertEqual(len(read_json(engine.services.verification.verification_directory("greet", 1) / "results.json")), 3)
+            for stream, char in filler.items():
+                path = Path(check["log"]).with_suffix(f".{stream}")
+                output = path.read_bytes()
+                self.assertTrue(output == (char * stream_chars + "\n").encode("ascii"), str(path))
+                raw_output_chars += len(output) - 1
+        # The ASCII filler alone would overflow the real dispatch gate as required context.
+        budget = engine.context.limits().value("context_chars")
+        self.assertGreater(raw_output_chars, budget)
+        self.assertEqual(
+            [(request["role"], request["kind"]) for request in backend.requests],
+            [("worker", "implement"), ("commander", "decide"), ("worker", "implement"),
+             ("reviewer", "review"), ("reviewer", "final_review")],
+        )
+        for request in backend.requests:
+            with self.subTest(role=request["role"], kind=request["kind"], dispatch=request["dispatch_id"]):
+                # Isolated punctuation includes the command's literals. Runs identify the output.
+                filler_chars = sum(len(run) for run in re.findall(r"~{8,}|\^{8,}", request["prompt"]))
+                self.assertLessEqual(filler_chars, command_count * excerpt_chars)
+        first_attempt = engine.services.verification.verification_directory("greet", 1) / "results.json"
+        self.assertEqual(len(read_json(first_attempt)), command_count)
 
     def test_only_independently_reviewed_summary_enters_accepted_memory(self):
         worker_claim = "UNVERIFIED: a remote production deployment succeeded"
@@ -332,12 +372,15 @@ class EngineRepairsTests(RepoCase):
                     update(self.plan()["tasks"][0], deps=["prerequisite"])])
         backend = RecordingBackend(replan)
         engine = self.engine(backend)
+        failure = HarnessError("archive unavailable")
+
         def fail_archive(repo, expected_head, archive, owned_root, **kwargs):
             archive.mkdir(parents=True)
             (archive / "partial-evidence").write_text("preserve this failed attempt")
-            raise HarnessError("archive unavailable")
-        with patch("harness.git.archive_and_reset", side_effect=fail_archive), self.assertRaisesRegex(HarnessError, "archive unavailable"):
+            raise failure
+        with patch("harness.git.archive_and_reset", side_effect=fail_archive), self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        self.assertIs(caught.exception, failure)
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["pending_revision"]["revision"], 1)
         self.assertEqual(len(saved["plan_history"]), 1)

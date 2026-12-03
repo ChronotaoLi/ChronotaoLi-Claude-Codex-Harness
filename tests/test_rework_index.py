@@ -150,7 +150,7 @@ class CommanderViewTests(unittest.TestCase):
             self.assertEqual([row["finding_index"] for row in opened], [10, 2, 4, 8, 5, 7, 0, 3, 9, 1])
             self.assertEqual(view["open_findings"], [without(row, "judgments") for row in opened])
             self.assertEqual(index_records(root, view, indexes, "findings_index"), [*findings, advisory(13)])
-            self.assertEqual(view["counts"], {"open": 12, "resolved": 1, "advisory": 1})
+            self.assertEqual(view["counts"], {"open": 12, "resolved": 1, "waived": 0, "advisory": 1})
             self.assertNotIn("details_truncated", view)
             self.assertIs(cut, False)
             # The two indexes are the only files written, each named by its digest.
@@ -186,7 +186,7 @@ class CommanderViewTests(unittest.TestCase):
             self.assertTrue("".join(findings[0]["latest"]["evidence"]).startswith("".join(row["latest"]["evidence"])))
             # A cut latest evidence is reported: its packet then publishes the disposition index it reads back from.
             self.assertIs(cut, True)
-            self.assertEqual(view["counts"], {"open": 1, "resolved": 0, "advisory": 0})
+            self.assertEqual(view["counts"], {"open": 1, "resolved": 0, "waived": 0, "advisory": 0})
         # Within the bound nothing is cut or marked.
         short = record(attempts[:2], findings[:0])
         with TemporaryDirectory() as directory:
@@ -259,7 +259,8 @@ class CommanderViewTests(unittest.TestCase):
             self.assertEqual(without(row, "location", "message", "latest"),
                              without(whole, "location", "message", "latest", "judgments"))
             self.assertEqual(without(row["latest"], "evidence"), without(whole["latest"], "evidence"))
-        self.assertEqual((view["counts"], view["findings_index"]["count"]), ({"open": 8, "resolved": 4, "advisory": 0}, 12))
+        self.assertEqual((view["counts"], view["findings_index"]["count"]),
+                         ({"open": 8, "resolved": 4, "waived": 0, "advisory": 0}, 12))
         self.assertEqual(list(indexes), [view["findings_index"]["input_index"]])
 
     def test_owner_reasons_are_cut_beside_their_choice_reference(self):
@@ -290,11 +291,14 @@ class CommanderViewTests(unittest.TestCase):
     def test_a_whole_run_view_has_no_work_attempts_and_no_first_measured_attempt(self):
         rows = [without(attempt(number), "size", "change", "decision", "worker_dispatch_id", "exempt", "worker_outcome")
                 for number in range(1, 7)]
-        source = {"attempts": rows, "findings": [blocking(0)], "advisory": []}
+        source = {"attempts": rows, "findings": [blocking(0)], "advisory": [],
+                  "final_rejections": {"used": 1, "limit": 3, "remaining": 2}}
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             view, indexes, _ = rework.commander_view(source, "final", root)
-            self.assertEqual((view["task_id"], view["work_attempts"]), ("final", None))
+            self.assertEqual(view["task_id"], "final")
+            self.assertEqual(view["final_rejections"], {"used": 1, "limit": 3, "remaining": 2})
+            self.assertNotIn("work_attempts", view)
             # No whole-run attempt has a size: the latest five are inline and the first is in the index.
             self.assertEqual([row["attempt"] for row in view["candidates"]], [2, 3, 4, 5, 6])
             self.assertEqual(index_records(root, view, indexes, "candidates_index"), rows)

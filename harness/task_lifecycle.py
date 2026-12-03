@@ -3,32 +3,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
-from . import acceptance, git, interrupts, review_conflicts, stops
+from . import acceptance, finding_waivers, git, interrupts, review_conflicts, stops
 from .config import PROJECT_FILE
-from .context import compact_checks, compact_feedback, compact_reviews, instruction_file_changes
+from .context import compact_checks, compact_feedback, instruction_file_changes
 from .contracts import review_approved, WORK
 from .memory import Memory, MemoryRecordError, validate_proposals
-from .planning import attempt_limit_error
-from .input_projection import validate_dispatch_indexes as validate_input_dispatch_indexes
+from .input_projection import require_verification_projection, validate_dispatch_indexes as validate_input_dispatch_indexes
 from .path_evidence import validate_dispatch_indexes
 from .progress import CheckpointDeclarationError
 from .recovery import (
-    acceptance_review_records, bound_bytes, evidence_json, returned_result_files, run_files,
+    acceptance_review_records, bound_bytes, evidence_json, evidence_path, returned_result_files, run_files,
     snapshot_digest, worker_recovery_context,
 )
 from .services import RuntimeService
 from .continuation import apply_continuation, prepare_continuation
 from .review_progress import (
     _frozen_judgment, batch_after, bind_review_source, kept_original, validate_review_source, claim_gaps, claims_for_review,
-    required_findings, delivered_worker_findings, require_frozen_rows, require_saved_batch,
+    bound_deduction, current_deduction, required_findings, delivered_worker_findings, require_frozen_rows,
+    require_saved_batch, frozen_request, verify_history,
 )
 from .verification_plan import candidate_preflight
 from .verification import checks_passed
-from .worker_receipts import read_worker_source
-from .util import dump, EvidenceError, HarnessError, read_json, write_json
+from .worker_receipts import read_worker_source, require_candidate_handoff
+from .util import dump, EvidenceError, HarnessError, read_json, same_json, write_json
 
 # The environment-blocked stop message reaches the stop detail and run_stopped;
 # it carries an excerpt and the digest-bound full artifact.
@@ -55,6 +56,8 @@ def pending_approval(context, pending):
         require_frozen_rows(request, records[0].get("required_findings"), dispatch_id=source["dispatch_id"])
         if judgment.state != "valid" or not review_approved(pending["review"]):
             raise HarnessError("待接受的审阅原件在冻结请求下不是合格的批准；未提交")
+        if bound_deduction(run, tid, source["dispatch_id"])[0] != current_deduction(run, tid)[0]:
+            raise HarnessError("待接受的审阅批准不属于当前裁定轮次；未提交")
     # The coverage gate, on the whole history: every historical blocking
     # finding has a usable resolution on this very snapshot.
     if required_findings(run, tid, pending["snapshot_digest"], files=files):
@@ -152,19 +155,15 @@ class TaskLifecycle(RuntimeService):
     def task_attempt(self, task, directive):
         """Start one worker for a saved directive or a direct dispatch (instruction None)."""
         tid = task["id"]
-        limit = self.context.config.data["runtime"]["max_attempts"]
-        used = self.services.budgets.task_budget_used(tid)
-        if used >= limit:
-            raise attempt_limit_error(tid, limit, used)
+        self.services.budgets.require_task_attempt(tid)
         self.context.run["current_task"] = tid
         self.context.save()
         self.context.checkpoint()
-        prior_reviews = compact_reviews(self.context.run["review_history"].get(tid, []))
         feedback = compact_feedback(self.context.run.get("feedback"))
         result = self.services.dispatch.dispatch("worker", "implement", tid, WORK,
                  {"goal": self.context.run["goal"], "task": task, "base_commit": self.context.run["expected_head"],
                   "instruction": directive["instruction"],
-                  "feedback": feedback, "prior_reviews": prior_reviews,
+                  "feedback": feedback,
                   "recovery": worker_recovery_context(self.context.run, self.context.directory, tid, feedback=feedback),
                   "dependencies": {d: self.services.packets.accepted_context()[d] for d in task["depends_on"]},
                   "handoff_targets": self.services.workflow.handoff_targets(tid),
@@ -173,7 +172,7 @@ class TaskLifecycle(RuntimeService):
         if result is None:
             # An invalid output was one spent work attempt; scheduling continues.
             return False
-        return self.publish_worker_result(task, result, prior_reviews)
+        return self.publish_worker_result(task, result)
 
     def replay_worker(self):
         key = self.services.worker_receipts.pending()
@@ -185,10 +184,9 @@ class TaskLifecycle(RuntimeService):
         result = self.services.dispatch.dispatch("worker", "implement", task["id"], WORK, {}, task=task)
         if result is None:
             return False
-        prior_reviews = compact_reviews(self.context.run["review_history"].get(task["id"], []))
-        return self.publish_worker_result(task, result, prior_reviews)
+        return self.publish_worker_result(task, result)
 
-    def publish_worker_result(self, task, result, prior_reviews):
+    def publish_worker_result(self, task, result):
         runtime = self.context
         tid = task["id"]
         key = f"worker:implement:{tid}"
@@ -211,8 +209,8 @@ class TaskLifecycle(RuntimeService):
                     or worker_dispatch["task_id"] != tid
                     or stored_worker.get("dispatch_id") != worker_dispatch["id"]
                     or stored_worker.get("task_id") != tid
-                    or {key: value for key, value in stored_worker.items()
-                        if key not in ("task_id", "dispatch_id")} != result):
+                    or not same_json({key: value for key, value in stored_worker.items()
+                                      if key not in ("task_id", "dispatch_id")}, result)):
                 raise HarnessError("worker 返回产物与当前任务结果不一致；保留现场")
         worker_source = {"worker_artifact": worker_artifact, "worker_artifact_digest": worker_digest}
         if result["status"] == "blocked" and result.get("decision_requests"):
@@ -278,11 +276,13 @@ class TaskLifecycle(RuntimeService):
             return False
         pending = {"task_id": tid, "attempt": attempt, "stage": "verifying",
             "snapshot_digest": candidate_digest,
-            "worker_result": result, **worker_source, "prior_reviews": prior_reviews, "verification_rounds": 0}
+            "worker_result": result, **worker_source, "verification_rounds": 0}
         worker_receipts = self.services.worker_receipts
         consumption = worker_receipts.prepare_consume(key, "pending_task")
         with runtime.publish():
             runtime.run["pending_task"] = pending
+            worker_dispatch["candidate_handoff"] = {"snapshot_digest": candidate_digest,
+                                                    "artifact_digest": worker_digest}
             worker_receipts.apply_consume(consumption)
         return self.continue_task()
 
@@ -380,6 +380,78 @@ class TaskLifecycle(RuntimeService):
             if judgment.error is not None:
                 record["validation_error"] = str(judgment.error)
         return record
+
+    @stops.reads_evidence
+    def start_rereview(self, grant, *, reverify=False):
+        tid, source = grant
+        runtime, run = self.context, self.context.run
+        files = run_files(runtime)
+        progress = verify_history(run, tid, files=files)
+        if not finding_waivers.rejection_covered(progress.steps[-1], progress.waived):
+            raise HarnessError("重审来源无法证实原否决已获裁定；保留现场")
+        attempt = source["attempt"]
+        worker = source["worker_source"]
+        original = read_worker_source(runtime, tid, worker)
+        require_candidate_handoff(run, tid, worker, attempt, source["snapshot_digest"])
+        if original["status"] != "completed":
+            raise HarnessError("重审来源的 worker 未完成任务；保留现场")
+        request = frozen_request(run, source["review_source"]["dispatch_id"], files=files)
+        packet = request["input"]["packet"]
+        proposals = packet.get("proposed_memories")
+        evidence_fields = ("snapshot_digest", "diff_artifact", "snapshot_artifact", "verification")
+        if (not isinstance(proposals, list) or not isinstance(source.get("candidate_size"), dict)
+                or any(not isinstance(source.get(key), str) or not source[key] for key in evidence_fields)):
+            raise HarnessError("重审来源缺少已验证的候选或记忆提议；保留现场")
+        pending = {key: deepcopy(source[key]) for key in (*evidence_fields, "attempt", "candidate_size")}
+        pending.update(task_id=tid, stage="reviewing", proposals=proposals,
+                       worker_result={key: value for key, value in original.items() if key not in ("task_id", "dispatch_id")},
+                       worker_artifact=worker["artifact"], worker_artifact_digest=worker["artifact_digest"],
+                       rereview=finding_waivers.preparation_marker(run, tid, source))
+        folder = self.services.verification.verification_directory(tid, attempt)
+        verification = Path(pending["verification"])
+        match = re.fullmatch(r"retry-([1-9][0-9]*)", verification.parent.name)
+        round_number = int(match[1]) if match else 1
+        expected = folder if round_number == 1 else folder / f"retry-{round_number}"
+        if verification != expected / "results.json":
+            raise HarnessError("重审验证路径与原任务尝试不符；保留现场")
+        pending["verification_rounds"] = round_number
+        self.rereview_evidence(pending, packet=packet)
+        pending["required_findings"] = required_findings(run, tid, pending["snapshot_digest"], files=files)
+        if "pending_directive" in run:
+            pending["superseded_directive"] = deepcopy(run["pending_directive"])
+        finding_waivers.validate_task_preparation(run, pending)
+        interrupts.deliver()
+        with runtime.publish():
+            run["pending_task"] = pending
+            run.pop("pending_directive", None)
+        scope = pending["task_id"]
+        runtime.observe("rereview_prepared", scope=scope, task_id=scope,
+                        review_dispatch_id=pending["rereview"]["review_dispatch_id"],
+                        snapshot_digest=pending["snapshot_digest"], attempt=pending["attempt"])
+
+    @stops.reads_evidence
+    def rereview_evidence(self, pending, *, packet=None):
+        folder = run_files(self.context).under("verification", "tasks", pending["task_id"], str(pending["attempt"]))
+        if pending["verification_rounds"] > 1:
+            folder = folder.under(f"retry-{pending['verification_rounds']}")
+        checks = evidence_json(folder.under("results.json"), pending["verification"])
+        if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks) or not checks_passed(checks):
+            raise HarnessError("重审来源的验证未通过；保留现场")
+        if packet is None:
+            request = frozen_request(self.context.run, pending["rereview"]["review_dispatch_id"],
+                                     files=run_files(self.context))
+            packet = request["input"]["packet"]
+        require_verification_projection(self.context.directory, packet, compact_checks(checks))
+        if not same_json(pending["proposals"], packet.get("proposed_memories")):
+            raise HarnessError("重审记忆提议与原冻结请求不符；保留现场")
+        snapshot = evidence_json(folder.under("snapshot.json"), pending["snapshot_artifact"])
+        if snapshot_digest(snapshot) != pending["snapshot_digest"]:
+            raise HarnessError("重审来源的快照与原候选不符；保留现场")
+        diff = folder.under("change.diff")
+        source = {"artifact": pending["diff_artifact"]}
+        evidence_path(diff, source)
+        diff.read((), limit=None).evidence(source)
+        return checks
 
     def continue_task(self):
         runtime = self.context
@@ -495,9 +567,9 @@ class TaskLifecycle(RuntimeService):
         files = run_files(runtime).under("verification", "tasks", tid, str(attempt))
         if pending["verification_rounds"] > 1:
             files = files.under(f"retry-{pending['verification_rounds']}")
-        checks = evidence_json(files.under("results.json"), pending["verification"])
+        checks = (self.rereview_evidence(pending) if "rereview" in pending else
+                  evidence_json(files.under("results.json"), pending["verification"]))
         proposals = pending["proposals"]
-        prior_reviews = pending["prior_reviews"]
         if "required_findings" not in pending:
             raise HarnessError("审阅阶段缺少必需问题对照；保留证据")
         required = pending["required_findings"]
@@ -511,7 +583,6 @@ class TaskLifecycle(RuntimeService):
                   "instruction_file_changes": instruction_file_changes(paths),
                   "diff_artifact": str(evidence), "verification": compact_checks(checks),
                   "ignored_paths": self.context.ignored_inventory(),
-                  "prior_reviews": prior_reviews,
                   "required_findings": required,
                   "repair_claims": claims_for_review(required, delivered, pending["worker_result"].get("repair_claims")),
                   "recovery": worker_recovery_context(self.context.run, self.context.directory, tid),
@@ -575,7 +646,8 @@ class TaskLifecycle(RuntimeService):
         source = {"artifact": artifact, "artifact_digest": pending.get("worker_artifact_digest"),
                   "dispatch_id": Path(artifact).parent.name if isinstance(artifact, str) else None}
         original = read_worker_source(self.context, pending["task_id"], source)
-        if ({k: v for k, v in original.items() if k not in ("task_id", "dispatch_id")} != pending["worker_result"]
+        if (not same_json({k: v for k, v in original.items() if k not in ("task_id", "dispatch_id")},
+                          pending["worker_result"])
                 or original["status"] != "completed"):
             raise HarnessError("worker 结果台账与原件不同；保留现场")
         return deepcopy(original["commit_message"])

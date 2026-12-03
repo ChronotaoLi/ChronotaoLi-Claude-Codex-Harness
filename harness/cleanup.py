@@ -327,7 +327,7 @@ def _validate_published_verification(files, folder, final, commands, dispatches,
 
 
 def _validate_cleanup_ledger(repo, ident, directory, state_root, run, common):
-    from .finalization import validate_final_records
+    from .finalization import rereview_origins, validate_final_records
     from .review_progress import entries
 
     checkout = state_root / "worktrees" / ident
@@ -356,6 +356,7 @@ def _validate_cleanup_ledger(repo, ident, directory, state_root, run, common):
     history = run["final_history"]
     entries(history, whole_run=True)
     validate_final_records(history)
+    rereview_origins(run, files=StateFiles(state_root).under("runs", ident), judge=True, basis_repo=repo)
     if run.get("status") == "completed" and not any(
             final["status"] == "approved" and final["head"] == run["expected_head"] for final in history):
         raise HarnessError("已完成的 run 缺少对应 HEAD 的整体批准记录；保留现场")
@@ -382,8 +383,11 @@ def _validate_cleanup_ledger(repo, ident, directory, state_root, run, common):
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", final["head"]):
             raise HarnessError(f"第 {attempt} 次整体记录的 HEAD 无效；保留现场")
         attempt_dir = directory / "verification" / "final" / str(attempt)
-        if (final["artifact"] != str(attempt_dir / "final.json")
-                or final["snapshot_artifact"] != str(attempt_dir / "snapshot.json")):
+        if final["artifact"] != str(attempt_dir / "final.json"):
+            raise HarnessError(f"第 {attempt} 次整体记录的证据路径不符；保留现场")
+        if "rereview" in final:
+            continue  # Its original attempt is the only verification and cleanup target.
+        if final["snapshot_artifact"] != str(attempt_dir / "snapshot.json"):
             raise HarnessError(f"第 {attempt} 次整体记录的证据路径不符；保留现场")
         rounds = final["verification_rounds"]
         # Publication completes the last round and binds its results and fresh checkout in one save.
@@ -619,6 +623,56 @@ def _ignored_gate(checkout, binding, remove_ignored):
     return git.bounded_paths(names) if remove_ignored else None
 
 
+def _worktree_cleanup_receipt(run, files):
+    # The receipt names the resource; a later audited exit confirmation can update the ledger.
+    identity = {"id": run["id"], "worktree": run["worktree"], "branch": run["branch"],
+                "head": run["expected_head"], "binding": run["worktree_binding"]}
+    previous = _read_receipt(files, ("worktree-cleanup.json",))
+    if previous is not None and (any(previous.get(k) != v for k, v in identity.items())
+                                 or previous.get("status") not in ("pending", "removed")):
+        raise HarnessError("清理记录与运行证据不符；保留现场")
+    return identity, previous
+
+
+def _worktree_removed(repo, checkout, admin):
+    # A recreated admin may lack its backlink. A dangling symlink is also a reappearing path.
+    for path in (checkout, admin):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return str(checkout) not in _registered(repo).values()
+
+
+@stops.reads_evidence
+def cleaned_worktree_basis_repo(repo, run, files):
+    """Read-only authority for checking frozen Git objects after terminal cleanup, under the run lock."""
+    if run["status"] not in TERMINAL:
+        return None
+    checkout = Path(run["worktree"])
+    if os.path.lexists(checkout):
+        return None
+    _, previous = _worktree_cleanup_receipt(run, files)
+    if previous is None or previous["status"] != "removed":
+        return None
+    common = common_dir(repo)
+    binding = run["worktree_binding"]
+    git._check_binding_record(binding)
+    admin = Path(binding["git_dir"])
+    ident = run["id"]
+    if (run["repo"] != str(repo) or checkout != files.path / "worktrees" / ident
+            or run["branch"] != "harness/" + ident or binding["worktree"] != str(checkout)
+            or binding["branch"] != "refs/heads/" + run["branch"]
+            or binding["common_dir"] != str(common) or admin.parent != common / "worktrees"):
+        raise HarnessError("清理记录的工作树 Git 归属无效；保留现场")
+    _canonical(checkout)
+    _canonical(admin)
+    if not _worktree_removed(repo, checkout, admin):
+        raise HarnessError("已清理工作树或注册重新出现；保留现场")
+    return repo
+
+
 def _clean_worktree(repo, run, directory, original, remove, remove_input_copies, remove_ignored, *, files, read_state):
     """The run's branch worktree; its receipt is worktree-cleanup.json in the run directory."""
     checkout, branch = Path(run["worktree"]), run["branch"]
@@ -632,19 +686,11 @@ def _clean_worktree(repo, run, directory, original, remove, remove_input_copies,
                 "reason": f"run 状态为 {run.get('status')}；工作树只在 run 完成（completed）"
                           "或放弃（abandoned）之后清理，请先完成或放弃该 run"}
     expected = run["expected_head"]
-    # The receipt names the resource, not the whole ledger: an audited
-    # --confirm-exited may rewrite the ledger between an interruption and its rerun.
-    identity = {"id": run["id"], "worktree": str(checkout), "branch": branch,
-                "head": expected, "binding": binding}
-    previous = _read_receipt(files, ("worktree-cleanup.json",))
-    if previous is not None and (any(previous.get(k) != v for k, v in identity.items())
-                                 or previous.get("status") not in ("pending", "removed")):
-        raise HarnessError("清理记录与运行证据不符；保留现场")
+    identity, previous = _worktree_cleanup_receipt(run, files)
     exists = checkout.exists()
     input_summary = {"status": "none", "files": []}
     if previous and previous["status"] == "removed":
-        # Either path is enough to refuse. A recreated admin may lack its backlink.
-        if exists or admin.exists() or str(checkout) in _registered(repo).values():
+        if not _worktree_removed(repo, checkout, admin):
             raise HarnessError("已清理工作树或注册重新出现；保留现场")
         return {**result, "status": "removed" if remove else "absent", "input_copies": input_summary}
     registered = str(checkout) in _registered(repo).values()

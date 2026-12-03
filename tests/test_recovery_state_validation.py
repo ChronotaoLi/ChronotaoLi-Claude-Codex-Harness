@@ -2,10 +2,10 @@ import copy
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git
+from harness import git, stops
 from harness.util import HarnessError, read_json, write_json
 from test_engine_repairs import RecordingBackend
-from test_harness import ROOT, RepoCase, crash_after_save, review_bound
+from test_harness import assert_stop, ROOT, RepoCase, crash_after_save, review_bound
 
 
 class RecoveryStateValidationTests(RepoCase):
@@ -32,8 +32,10 @@ class RecoveryStateValidationTests(RepoCase):
         events = self.engine_before.directory / "events.jsonl"
         original_events = events.read_bytes()
         memories = self.engine_before.memory.export()
-        with self.assertRaisesRegex(HarnessError, "运行台账恢复状态无效"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(self.backend).resume(state["id"])
+        stop = stops.of(caught.exception)
+        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "load_integrity"))
         self.assertEqual(self.backend.calls, calls)
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(git.head(self.engine_before.worktree), head)
@@ -62,9 +64,11 @@ class RecoveryStateValidationTests(RepoCase):
     def test_invalid_post_accept_task_cannot_complete_memory_or_events(self):
         self.backend = RecordingBackend()
         self.engine_before = self.engine(self.backend)
-        with patch.object(self.engine_before.memory, "remember", side_effect=HarnessError("storage unavailable")):
-            with self.assertRaisesRegex(HarnessError, "storage unavailable"):
+        failure = HarnessError("storage unavailable")
+        with patch.object(self.engine_before.memory, "remember", side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine_before.start("Implement greet", read_json(ROOT / "examples/plan.json"))
+        self.assertIs(caught.exception, failure)
         self.saved = copy.deepcopy(self.engine_before.run)
         self.assertEqual(set(self.saved["accepted"]), {"greet"})
         self.assertEqual(self.engine_before.memory.export(), [])
@@ -179,7 +183,6 @@ class RecoveryStateValidationTests(RepoCase):
                     self.engine(self.backend).services.lifecycle.load_run(state["id"])
                     continue
                 self.assert_stops_before_resume(state)
-                with self.assertRaisesRegex(HarnessError, "dispatches.retry_of") as caught:
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(self.backend).services.lifecycle.load_run(state["id"])
-                self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
-                                 ("evidence", "load_integrity"))
+                assert_stop(self, caught.exception, "evidence", "load_integrity")

@@ -10,11 +10,11 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git, state_files
+from harness import git, state_files, stops
 from harness.planning import Planner
 from harness.recovery import snapshot_digest
 from harness.util import HarnessError, read_json
-from test_harness import crash_after_save, crash_point, decide_bound
+from test_harness import assert_stop, crash_after_save, crash_point, decide_bound, approve_first_plan, published_and_paused
 from test_decide import (KEY, DecideCase, Script, ask, block_first, blocked_by_task, implement, refine,
                          revise, task)
 from test_runtime_changes import update
@@ -133,8 +133,11 @@ class LandingKillTests(DecideCase):
         self.assertEqual([r["kind"] for r in disk["decision_requests"]], ["commander"])
         entry = next(d for d in disk["dispatches"] if d["role"] == "commander")
         self.assertEqual(disk["decision_requests"][0]["source"]["dispatch_id"], entry["id"])
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=a"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(disk["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": self.state(engine)["decision_requests"][0]["id"], "task_id": "a"})
         self.assertEqual(len(self.state(engine)["decision_requests"]), 1)
         self.assertEqual(len(script.of("commander", "decide")), 1)
 
@@ -266,20 +269,25 @@ class PlanAuthorityTests(DecideCase):
                 self.setUp()
                 script = Script()
                 engine = self.engine(script)
-                state = engine.start("approve", {"tasks": [task("a")]}, pause_after_plan=True)
+                state = published_and_paused(engine, "approve", {"tasks": [task("a")]})
                 damage(Path(state["plan_history"][0]["artifact"]), change)
                 path = engine.directory / "state.json"
                 before = path.read_bytes()
-                with self.assertRaisesRegex(HarnessError, r"已发布的计划文件（revision-0）(缺失|已改变)"):
-                    self.engine(script).resume(state["id"], approve_plan=True)
+                with self.assertRaises(HarnessError) as caught:
+                    approve_first_plan(self.engine(script), state["id"])
+                reference = state["plan_history"][0]
+                source = None
+                if change == "missing":
+                    source = {key: reference[key] for key in ("artifact", "artifact_digest")}
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity", source=source)
                 self.assertEqual(path.read_bytes(), before)
-                self.assertFalse(self.state(engine)["plan_approved"])
+                self.assertEqual(self.state(engine)["plan_approvals"], state["plan_approvals"])
                 self.assertEqual(script.calls, [])
 
     def test_failed_plan_read_stops_approval_without_consuming_the_pause(self):
         script = Script()
         engine = self.engine(script)
-        state = engine.start("approve", {"tasks": [task("a")]}, pause_after_plan=True)
+        state = published_and_paused(engine, "approve", {"tasks": [task("a")]})
         artifact = state["plan_history"][0]["artifact"]
         paths = [engine.directory / name for name in ("state.json", "events.jsonl")]
         before = [path.read_bytes() for path in paths]
@@ -292,7 +300,7 @@ class PlanAuthorityTests(DecideCase):
             return original(files, components, **kwargs)
 
         with patch.object(state_files.StateFiles, "read", fail_plan), self.assertRaises(HarnessError) as caught:
-            self.engine(script).resume(state["id"], approve_plan=True)
+            approve_first_plan(self.engine(script), state["id"])
         self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("runtime_failure", "io"))
         self.assertEqual([path.read_bytes() for path in paths], before)
         self.assertEqual(script.calls, [])
@@ -300,15 +308,17 @@ class PlanAuthorityTests(DecideCase):
     def test_damaged_plan_stops_resume_before_the_exit_confirmation_write(self):
         script = Script()
         engine = self.engine(script)
-        saved = engine.start("confirm", None, pause_after_plan=True)
+        saved = published_and_paused(engine, "confirm", None)
         entry = saved["dispatches"][-1]
         entry["exit_confirmed"] = False
         from harness.util import write_json
         write_json(engine.directory / "state.json", saved)
         Path(saved["plan_history"][0]["artifact"]).unlink()
         before = (engine.directory / "state.json").read_bytes()
-        with self.assertRaisesRegex(HarnessError, r"已发布的计划文件（revision-0）缺失"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(saved["id"], confirm_exited=[entry["id"]])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": saved["plan_history"][0]["artifact"], "artifact_digest": saved["plan_history"][0]["artifact_digest"]})
         self.assertEqual((engine.directory / "state.json").read_bytes(), before)
         # abandon keeps its own audited --confirm-exited and does not need the plan file.
         result = self.engine(script).abandon(saved["id"], confirm_exited=[entry["id"]])
@@ -319,10 +329,10 @@ class PlanAuthorityTests(DecideCase):
         engine = self.engine(script)
         publish = engine.services.tasks.publish_worker_result
 
-        def interrupt(task_, result, prior):
+        def interrupt(task_, result):
             if script.counts["w:a"] == 2:
                 raise KeyboardInterrupt()
-            return publish(task_, result, prior)
+            return publish(task_, result)
         with patch.object(engine.services.tasks, "publish_worker_result", side_effect=interrupt), \
                 self.assertRaises(KeyboardInterrupt):
             engine.start("consumed", {"tasks": [task("a")]})
@@ -341,13 +351,16 @@ class PlanAuthorityTests(DecideCase):
                     saved["tasks"][0]["description"] = "A description no published plan contains"
                     from harness.util import write_json
                     write_json(engine.directory / "state.json", saved)
-                    pattern = "台账任务表与已发布的计划文件不符"
                 else:
                     damage(Path(saved["plan_history"][1]["artifact"]), change)
-                    pattern = r"已发布的计划文件（revision-1）(缺失|已改变)"
                 calls = len(script.calls)
-                with self.assertRaisesRegex(HarnessError, pattern):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(script).resume(saved["id"])
+                reference = saved["plan_history"][1]
+                source = None
+                if change == "missing":
+                    source = {key: reference[key] for key in ("artifact", "artifact_digest")}
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity", source=source)
                 after = self.state(engine)
                 # The sealed worker result was not replayed: no review, no acceptance.
                 self.assertIn("worker:implement:a", after["worker_receipts"])
@@ -362,8 +375,11 @@ class PlanAuthorityTests(DecideCase):
         script = retain_script()
         script.work = work
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, r"已发布的计划文件（revision-1）缺失"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("removed", {"tasks": [task("a")]})
+        reference = self.state(engine)["plan_history"][1]
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={key: reference[key] for key in ("artifact", "artifact_digest")})
         self.assertEqual(script.of("reviewer", "final_review"), [])
         self.assertNotEqual(self.state(engine)["status"], "completed")
 
@@ -377,8 +393,9 @@ class PlanAuthorityTests(DecideCase):
                 plan.write_bytes(holder["bytes"] + b"\n")
         script = Script(review=review)
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, r"已发布的计划文件（revision-0）已改变"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("complete", {"tasks": [task("a")]})
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         saved = self.state(engine)
         self.assertNotEqual(saved["status"], "completed")
         self.assertEqual(saved["final_history"][-1]["status"], "approved")
@@ -423,7 +440,8 @@ class AskCandidateChangeTests(DecideCase):
         # Behaviour first: no model ran and nothing was accepted, whatever the message says.
         self.assertEqual(len(script.calls), calls)
         self.assertEqual(self.state(engine)["accepted"], {})
-        self.assertRegex(str(stopped.exception), "worktree HEAD 与检查点不同")
+        assert_stop(self, stopped.exception, "workspace_mismatch", "head_changed",
+                    data={"expected_head": saved["expected_head"]})
 
     def test_returned_ask_interrupted_before_landing_registers_on_resume_despite_a_head_change(self):
         script = self.changing_script(ask("Choose an interface"), head=True)
@@ -436,8 +454,11 @@ class AskCandidateChangeTests(DecideCase):
         self.assertIn(KEY, saved["commander_receipts"])
         self.assertEqual(saved["decision_requests"], [])
         calls = len(script.calls)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=a.*候选代码或 HEAD 已改变"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(saved["id"])
+        assert_stop(self, caught.exception, "workspace_mismatch", "head_changed",
+                    data={"expected_head": saved["expected_head"], "question_registered": True},
+                    source={"request_id": self.state(engine)["decision_requests"][0]["id"], "task_id": "a"})
         self.assert_registered_then_head_gated(engine, script, calls)
 
     def test_bound_ask_lands_on_resume_despite_a_head_change(self):
@@ -452,17 +473,23 @@ class AskCandidateChangeTests(DecideCase):
         self.assertIn("artifact_digest", saved["commander_receipts"][KEY])
         self.assertEqual(saved["decision_requests"], [])
         calls = len(script.calls)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(saved["id"])
+        assert_stop(self, caught.exception, "workspace_mismatch", "head_changed",
+                    data={"expected_head": saved["expected_head"], "question_registered": True},
+                    source={"request_id": self.state(engine)["decision_requests"][0]["id"], "task_id": "a"})
         self.assertEqual(self.state(engine)["commander_receipts"], {})
         self.assert_registered_then_head_gated(engine, script, calls)
 
     def test_ask_is_registered_when_the_candidate_changed_during_the_call(self):
         script = self.changing_script(ask("Choose an interface"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=a.*候选代码或 HEAD 已改变"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("ask", {"tasks": [task("a")]})
         saved = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "candidate_changed": True},
+                    source={"request_id": saved["decision_requests"][0]["id"], "task_id": "a"})
         self.assertEqual([r["kind"] for r in saved["decision_requests"]], ["commander"])
         self.assertNotIn(KEY, saved["commander_receipts"])
         entry = next(d for d in saved["dispatches"] if d["role"] == "commander")
@@ -473,16 +500,22 @@ class AskCandidateChangeTests(DecideCase):
         self.assertEqual(saved["accepted"], {})
         self.assertIn("changed while", (engine.worktree / "a.txt").read_text())
         calls = len(script.calls)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(saved["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": saved["decision_requests"][0]["id"], "task_id": "a"})
         self.assertEqual(len(script.calls), calls)
 
     def test_other_decisions_still_stop_on_a_changed_candidate(self):
         script = self.changing_script(revise(selected="a", instruction="continue a", updates=[refine("a")]))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "指挥期间或之后修改了代码/HEAD"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("revise", {"tasks": [task("a")]})
         saved = self.state(engine)
         self.assertIn(KEY, saved["commander_receipts"])
+        stop = stops.of(caught.exception)
+        self.assertEqual((stop["kind"], stop["reason"]), ("workspace_mismatch", "candidate_changed"))
+        self.assertEqual(stop["source"], {"dispatch_id": saved["commander_receipts"][KEY]["dispatch_id"]})
         self.assertEqual(saved["decision_requests"], [])
         self.assertNotIn("pending_revision", saved)

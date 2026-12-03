@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import git
 from .adapters import CLIBackend
-from .command_server import DELETE_COMMAND_ID, ensure_command_processes_exited
+from .command_server import DELETE_COMMAND_ID, DELETE_LINES_COMMAND_ID, ensure_command_processes_exited
 from .commands import command_id
 from .config import Config
 from .util import HarnessError, display_text, dump, one_line, read_json, run_process, write_json
@@ -32,6 +32,8 @@ def prepare_fixture(directory):
     (repo / 'known.txt').write_text(known, encoding='utf-8')
     deletable = 'tracked file removed by delete_path\n'
     (repo / 'deletable.txt').write_text(deletable, encoding='utf-8')
+    lines, kept_lines = 'first\nsecond\nthird\n', 'first\nthird\n'
+    (repo / 'lines.txt').write_text(lines, encoding='utf-8')
     # Git keeps no empty directory: a tracked file makes sub/ exist in the worktree.
     (repo / 'sub').mkdir()
     (repo / 'sub' / 'marker.txt').write_text('subdirectory command fixture\n', encoding='utf-8')
@@ -95,14 +97,21 @@ def prepare_fixture(directory):
          {'outcome': 'deleted', 'deleted': True, 'bytes': len(deletable.encode()),
           'sha256': hashlib.sha256(deletable.encode()).hexdigest()})
     case('delete_out_of_scope', 'mcp__harness_commands__delete_path', {'path': 'known.txt'}, error=True)
+    lines_args = {'path': 'lines.txt', 'start_line': 2, 'end_line': 2}
+    lines_tool = 'mcp__harness_commands__delete_lines'
+    case('delete_lines_stale', lines_tool, dict(lines_args, sha256='0' * 64),
+         {'outcome': 'refused', 'refusal': 'stale_sha256', 'deleted': False}, error=True)
+    case('delete_lines_in_scope', lines_tool, dict(lines_args, sha256=hashlib.sha256(lines.encode()).hexdigest()),
+         {'outcome': 'deleted', 'deleted': True, 'result_sha256': hashlib.sha256(kept_lines.encode()).hexdigest()})
     expected = {str(worktree / 'argv-marker.json'): json.dumps([os.fsencode(x).hex() for x in values]),
                 str(worktree / '.git'): (worktree / '.git').read_text(),
+                str(worktree / 'lines.txt'): kept_lines,
                 str(worktree / 'known.txt'): known, str(worktree / 'argv_fixture.py'): script,
                 str(worktree / 'untracked-valid.json'): valid, str(worktree / 'untracked-invalid.json'): invalid,
                 str(left): 'before\n', str(right): 'after\n'}
     fixture = dict(worktree=str(worktree), cases=cases, commands=commands, expected_files=expected,
                    absent_files=[str(worktree / 'deletable.txt')],
-                   delete_scope={'task_id': 'tool-smoke', 'allowed_paths': ['deletable.txt']},
+                   delete_scope={'task_id': 'tool-smoke', 'allowed_paths': ['deletable.txt', 'lines.txt']},
                    run_state=str(directory / 'run-state.json'))
     write_json(directory / 'fixture.json', fixture)
     return fixture
@@ -156,6 +165,9 @@ def inspect_evidence(path, fixture, job=None):
         raise HarnessError(f'Invalid tool smoke provider evidence: {path}') from error
     if final is None:
         raise HarnessError('Tool smoke lacks final provider result')
+    records = [] if job is None else ensure_command_processes_exited(job, state=Path(job).parent)
+    line_receipts = {r['id']: Path(r['journal']).with_name('receipt.json')
+                     for r in records if r['command_id'] == DELETE_LINES_COMMAND_ID}
     checks, covered = [], set()
     granted = {command_id(c): c for c in fixture.get('commands', [])}
     denials = final.get('permission_denials', [])
@@ -176,13 +188,22 @@ def inspect_evidence(path, fixture, job=None):
                                   'git_query_rejected': 'git_query rejected without execution',
                                   'delete_out_of_scope': 'outside the task scope'}[case['name']]
                 passed = passed and expected_error in json.dumps(result.get('content', ''), ensure_ascii=False)
-            if not case['error']:
+            delete_lines = case['tool'].endswith('__delete_lines')
+            if not case['error'] or delete_lines:
                 try:
                     value = _value(result)
                     passed = passed and value is not None
                     # Present, not merely equal to get()'s default: an expected null must be recorded.
                     passed = passed and all(isinstance(value, dict) and k in value and value[k] == v
                                             for k, v in case['expected'].items())
+                    if delete_lines and isinstance(value, dict):
+                        receipt = line_receipts.get(value.get('call_id'))
+                        args = case['input']
+                        passed = (passed and receipt is not None and read_json(receipt) == value
+                                  and value.get('operation') == DELETE_LINES_COMMAND_ID
+                                  and value.get('evidence_complete') is True
+                                  and value.get('expected_sha256') == args['sha256']
+                                  and all(value.get(k) == args[k] for k in ('path', 'start_line', 'end_line')))
                     if case['name'] == 'list':
                         passed = passed and value == [{'command_id': command_id(c), 'command': c} for c in fixture['commands']]
                     if case['tool'].endswith('__run_command') and isinstance(value, dict):
@@ -213,8 +234,8 @@ def inspect_evidence(path, fixture, job=None):
     for name in fixture.get('absent_files', []):
         checks.append(dict(name='absent:' + name, passed=not os.path.lexists(name)))
     if job is not None:
-        records = ensure_command_processes_exited(job, state=Path(job).parent)
-        ran = sorted(r['command_id'] for r in records if r['command_id'] != DELETE_COMMAND_ID)
+        ran = sorted(r['command_id'] for r in records
+                     if r['command_id'] not in (DELETE_COMMAND_ID, DELETE_LINES_COMMAND_ID))
         unstarted = {c['input']['command_id'] for c in fixture['cases'] if c['name'] == 'missing_directory'}
         # A command that never started still closes its journal as exited, so later calls are admitted.
         checks.append(dict(name='one_record_per_command',
@@ -224,6 +245,8 @@ def inspect_evidence(path, fixture, job=None):
         deletes = sum(c['tool'].endswith('__delete_path') for c in fixture['cases'])
         checks.append(dict(name='one_record_per_delete_call',
                            passed=sum(r['command_id'] == DELETE_COMMAND_ID for r in records) == deletes))
+        line_deletes = sum(c['tool'].endswith('__delete_lines') for c in fixture['cases'])
+        checks.append(dict(name='one_record_per_delete_lines_call', passed=len(line_receipts) == line_deletes))
     return dict(passed=final.get('subtype') == 'success' and not final.get('is_error', False) and all(c['passed'] for c in checks),
                 checks=checks, provider_subtype=final.get('subtype'), provider_model=init.get('model'),
                 claude_code_version=init.get('claude_code_version'), total_cost_usd=final.get('total_cost_usd'),
@@ -273,7 +296,8 @@ def tool_smoke(config, repo, *, timeout=180, max_turns=20, max_budget_usd=1.0):
     argv += ['--verbose', '--max-budget-usd', str(max_budget_usd)]
     prompt = ('Execute this harmless disposable MCP integration probe. Call each exact named MCP tool once '
               'with exactly the listed input, in order. Unknown ID, extra argv, the rejected git_query and the '
-              'out-of-scope delete must actually be attempted and rejected by MCP. Invalid JSON is a successful tool result with valid=false. '
+              'out-of-scope delete and stale SHA256 deletion must actually be attempted and rejected by MCP. '
+              'Invalid JSON is a successful tool result with valid=false. '
               'Continue after errors. Do not ask the user, retry, use agents, change permissions, substitute tools, '
               'or invoke Bash. Use only these MCP calls. Finish briefly; prose is not evidence.\n' +
               dump([{k: c[k] for k in ('name', 'tool', 'input')} for c in fixture['cases']]))

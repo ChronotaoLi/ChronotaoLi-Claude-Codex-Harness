@@ -115,12 +115,12 @@ class ToolSmokeCommandDirectoryTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
         self.fixture = prepare_fixture(self.tmp / 'fixture')
-        # The read-only tools and delete_path have their own offline checks.
-        self.cases = [c for c in self.fixture['cases'] if c['tool'].split('__')[2] in ('list_commands', 'run_command')]
+        self.cases = [c for c in self.fixture['cases'] if c['tool'].startswith('mcp__harness_commands__')]
         config = {'verification': {'commands': []}, 'permissions': {'worker_commands': self.fixture['commands']},
                   'runtime': {'verify_timeout_seconds': 30, 'agent_timeout_seconds': 120}}
         self.job = self.tmp / 'job'
-        meta = create_manifest(config, Path(self.fixture['worktree']), self.job, None)
+        meta = create_manifest(config, Path(self.fixture['worktree']), self.job, None,
+                               delete_scope=self.fixture['delete_scope'])
         broker = Broker(meta['artifact'], meta['artifact_digest'])
         self.responses = {case['name']: handle({'method': 'tools/call', 'params': {
             'name': case['tool'].split('__')[2], 'arguments': case['input']}}, broker) for case in self.cases}
@@ -145,7 +145,7 @@ class ToolSmokeCommandDirectoryTests(unittest.TestCase):
                             'content': content}]}}]
         stream = self.tmp / 'stream.jsonl'
         stream.write_text('\n'.join(json.dumps(e) for e in events + [{'type': 'result', 'subtype': 'success'}]))
-        report = inspect_evidence(stream, {**self.fixture, 'cases': self.cases, 'absent_files': []}, self.job)
+        report = inspect_evidence(stream, {**self.fixture, 'cases': self.cases}, self.job)
         return report, {check['name']: check['passed'] for check in report['checks']}
 
     def test_a_subdirectory_and_a_missing_directory_command_pass_on_the_broker_s_receipts(self):
@@ -194,3 +194,31 @@ class ToolSmokeCommandDirectoryTests(unittest.TestCase):
                 self.assertFalse(report['passed'])
                 self.assertFalse(checks['one_record_per_command'])
         self.assertTrue(self.inspect()[0]['passed'])
+
+    def test_delete_lines_refusal_and_success_require_distinct_broker_evidence(self):
+        line_cases = [c for c in self.cases if c['tool'].endswith('__delete_lines')]
+        self.assertEqual([c['name'] for c in line_cases], ['delete_lines_stale', 'delete_lines_in_scope'])
+        report, checks = self.inspect()
+        self.assertTrue(report['passed'], report['checks'])
+        for name in ('delete_lines_stale', 'delete_lines_in_scope', 'one_record_per_command',
+                     'one_record_per_delete_call', 'one_record_per_delete_lines_call'):
+            self.assertTrue(checks[name], name)
+
+        def change_refusal(value):
+            value.update(refusal='outside_scope')
+
+        report, checks = self.inspect('delete_lines_stale', change_refusal)
+        self.assertFalse(report['passed'])
+        self.assertFalse(checks['delete_lines_stale'])
+
+        # The same provider events and final file cannot pass without the refusal record.
+        stale = self.value('delete_lines_stale')
+        folder = self.job / 'commands' / stale['call_id'].rsplit(':', 1)[1]
+        folder.rename(self.tmp / 'omitted-record')
+        report, checks = self.inspect()
+        self.assertFalse(report['passed'])
+        self.assertFalse(checks['delete_lines_stale'])
+        self.assertFalse(checks['one_record_per_delete_lines_call'])
+        self.assertTrue(checks['delete_lines_in_scope'])
+        self.assertTrue(checks['one_record_per_delete_call'])
+        self.assertTrue(checks['one_record_per_command'])

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from harness import git
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -52,8 +52,10 @@ class SnapshotEfficiencyTests(RepoCase):
             {"cwd": ".", "argv": [sys.executable, "-m", "unittest", "-v"]},
             {"cwd": ".", "argv": [sys.executable, "-c", "open('hello.py', 'a').write('# Changed after checks\\n')"]}]
         engine = self.engine()
-        with self.assertRaisesRegex(HarnessError, "验证命令修改"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
+        assert_stop(self, caught.exception, "verification", "checks_modified_files",
+                    data={"scope": "task", "phase": "checks"}, source={"task_id": "greet"})
         self.assertFalse(engine.run["accepted"])
         self.assertFalse(any(d["role"] == "reviewer" for d in engine.run["dispatches"]))
 

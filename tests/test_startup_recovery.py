@@ -7,7 +7,7 @@ from harness import git, stops
 from harness.cleanup import cleanup_run
 from harness.util import HarnessError, read_json, write_json
 from test_engine_repairs import RecordingBackend
-from test_harness import ROOT, RepoCase, refused_by_cli, walk_notice_exit
+from test_harness import ROOT, RepoCase, approve_first_plan, refused_by_cli, walk_notice_exit, assert_stop
 
 
 class StartupRecoveryTests(RepoCase):
@@ -111,10 +111,12 @@ class StartupRecoveryTests(RepoCase):
         self.assertEqual(saved["original_tasks"], plan["tasks"])
         result = self.engine(backend).resume(saved["id"])
         self.assertEqual(result["status"], "awaiting_approval")
-        self.assertFalse(result["plan_approved"])
-        self.assert_registered(result, plan, backend)
-        again = self.engine(backend).resume(saved["id"])  # reported again, never approved
-        self.assertEqual((again["status"], again["stop"]["kind"]), ("awaiting_approval", "plan_approval"))
+        self.assertFalse(result["plan_approvals"])
+        self.assertEqual((result["tasks"], result["plan_history"]), ([], []))
+        again = self.engine(backend).resume(saved["id"])  # repeats the same approval gate
+        self.assertEqual((again["status"], again["stop"]), ("awaiting_approval", result["stop"]))
+        published = approve_first_plan(self.engine(backend), again["id"], no_dispatch=True)
+        self.assert_registered(published, plan, backend)
         self.assertEqual(backend.calls, [])
 
     def fail_plan_artifact(self, engine, plan=None):
@@ -123,9 +125,11 @@ class StartupRecoveryTests(RepoCase):
                 raise OSError("injected plan artifact write failure")
             write_json(path, value)
 
+        pending = engine.start("Implement messages", plan, pause_after_plan=True)
         with patch("harness.planning.write_json", side_effect=fail), self.assertRaises(OSError):
-            engine.start("Implement messages", plan, pause_after_plan=True)
+            approve_first_plan(engine, pending["id"], no_dispatch=True)
         saved = self.saved(engine)
+        self.assertEqual(saved["plan_approvals"], [pending["stop"]["source"]["request_id"]])
         self.assertEqual(saved["tasks"], [])
         self.assertEqual(saved["plan_history"], [])
         self.assertTrue(saved["worktree_binding"])
@@ -138,8 +142,8 @@ class StartupRecoveryTests(RepoCase):
         plan = self.plan()
         saved = self.fail_plan_artifact(engine, plan)
         self.assertEqual(saved["original_tasks"], plan["tasks"])
-        result = self.engine(backend).resume(saved["id"])
-        self.assertEqual(result["status"], "awaiting_approval")
+        result = self.engine(backend).resume(saved["id"], no_dispatch=True)
+        self.assertEqual(result["status"], "paused")
         self.assert_registered(result, plan, backend)
         self.assertEqual(backend.calls, [])
 
@@ -173,8 +177,8 @@ class StartupRecoveryTests(RepoCase):
                     (engine.worktree / "test_hello.py").write_text("# changed since planning\n")
                 calls = copy.deepcopy(backend.calls)
                 if mode == "intact":
-                    result = self.engine(backend).resume(saved["id"])
-                    self.assertEqual(result["status"], "awaiting_approval")
+                    result = self.engine(backend).resume(saved["id"], no_dispatch=True)
+                    self.assertEqual(result["status"], "paused")
                     self.assertEqual(result["tasks"], read_json(artifact)["new_tasks"])
                     self.assertEqual(result["original_tasks"], result["tasks"])
                     self.assertEqual(len(result["plan_history"]), 1)
@@ -195,8 +199,10 @@ class StartupRecoveryTests(RepoCase):
             notice = refused_by_cli(self, backend, ["resume", saved["id"]], ("workspace_mismatch", "binding_missing"), 1)
         self.assertEqual(notice["exits"], [f"abandon {saved['id']}"])
         self.assertEqual(self.saved(engine), saved)
-        with self.assertRaisesRegex(HarnessError, "绑定"):
+        with self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, saved["id"], remove=True)
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": str(engine.directory / "state.json")})
         self.assertEqual(self.saved(engine), saved)
         # Row binding-missing: the listed exit, abandon.
         result = walk_notice_exit(self, notice, ("workspace_mismatch", "binding_missing"), backend=backend,
@@ -226,11 +232,10 @@ class StartupRecoveryTests(RepoCase):
         binding_failure = HarnessError("injected binding capture failure",
                                        stop=stops.make("workspace_mismatch", "binding_changed"))
         with patch("harness.git.capture_worktree_binding", side_effect=binding_failure):
-            with self.assertRaisesRegex(HarnessError, "injected binding capture failure") as error:
+            with self.assertRaises(HarnessError) as error:
                 engine.start("Implement messages", plan)
         self.assertIs(error.exception, binding_failure)
-        stop = stops.of(error.exception)
-        self.assertEqual((stop["kind"], stop["reason"]), ("workspace_mismatch", "binding_changed"))
+        assert_stop(self, error.exception, "workspace_mismatch", "binding_changed")
         saved = self.saved(engine)
         self.assertEqual(saved["worktree_binding"], {})
         self.assertEqual(saved["original_tasks"], plan["tasks"])

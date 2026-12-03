@@ -4,7 +4,7 @@ import json
 
 from harness.util import HarnessError, read_json, write_json
 from test_checkpoint_lifecycle import digest
-from test_harness import ROOT, RepoCase, walk_exit
+from test_harness import assert_stop, ROOT, RepoCase, walk_exit
 from test_runtime_changes import ScriptedBackend, decided, trigger_kind
 
 
@@ -115,8 +115,9 @@ class BlockedHandoffDiscardTests(RepoCase):
         backend = ScriptedBackend(duplicate)
         engine = self.engine(backend)
         # Each duplicate-request result is an invalid output: one spent attempt, no stop.
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         self.assertEqual(engine.run['accepted'], {})
         workers = [d for d in engine.run['dispatches'] if d['role'] == 'worker']
         self.assertEqual(len(workers), self.config.data['runtime']['max_attempts'])

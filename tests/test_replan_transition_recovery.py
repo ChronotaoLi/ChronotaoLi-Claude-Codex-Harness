@@ -1,7 +1,7 @@
 """After an invalid worker output the commander's question keeps its recovery gates across answers."""
 
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend, decided, trigger_kind
 
 
@@ -24,9 +24,12 @@ class ReplanTransitionRecoveryTests(RepoCase):
     def stopped(self):
         backend = self.backend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
         state = self.saved(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": state["decision_requests"][-1]["id"], "task_id": "greet"})
         self.assertEqual(state["decision_requests"][-1]["kind"], "commander")
         self.assertEqual([c["kind"] for c in backend.calls], ["implement", "decide"])
         return engine, backend
@@ -51,13 +54,19 @@ class ReplanTransitionRecoveryTests(RepoCase):
         calls = len(backend.calls)
         stop = self.answer(engine, "stop")
         for unused in range(2):
-            with self.assertRaisesRegex(HarnessError, "操作者决定停止"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"], operator_decision=stop)
+            assert_stop(self, caught.exception, "operator_decision", "operator_stopped",
+                        data={"request_kind": "commander"},
+                        source={"request_id": before["decision_requests"][-1]["id"], "task_id": "greet"})
             self.assertEqual(len(backend.calls), calls)
             self.assertEqual(len(self.saved(engine)["operator_decisions"]), 1)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], operator_decision=self.answer(engine))
         state = self.saved(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": state["decision_requests"][-1]["id"], "task_id": "greet"})
         self.assertEqual([c["kind"] for c in backend.calls[calls:]], ["decide"])
         self.assertEqual(backend.calls[-1]["packet"]["operator_answer"]["decision"], "continue")
         self.assertEqual([a["decision"] for a in state["operator_decisions"]], ["stop", "continue"])

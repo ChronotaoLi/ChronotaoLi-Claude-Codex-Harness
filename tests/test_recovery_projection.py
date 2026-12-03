@@ -34,6 +34,7 @@ class RecoveryProjectionTests(RepoCase):
                 set_review(result, [finding()])
 
         backend = RecordingBackend(change)
+        failure = HarnessError("review service unavailable")
         backend.before_result = interrupt
         engine = self.engine(backend)
         with self.assertRaises(ProcessTimeout):
@@ -117,16 +118,18 @@ class RecoveryProjectionTests(RepoCase):
                 raise ProcessTimeout(1, kwargs["job"] / "cli")
             if kwargs["kind"] == "review":
                 self.assertFalse((kwargs["job"] / "response.json").exists())
-                raise HarnessError("review service unavailable")
+                raise failure
 
         backend = RecordingBackend()
+        failure = HarnessError("review service unavailable")
         backend.before_result = interrupt
         engine = self.engine(backend)
         with self.assertRaises(ProcessTimeout):
             engine.start("Implement greet", self.plan())
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "review service"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        self.assertIs(caught.exception, failure)
         packet = next(call["packet"] for call in backend.calls if call["kind"] == "review")
         projected = packet["recovery"]
         self.assertEqual(projected["latest"]["worker"]["attempt"], 2)
@@ -148,6 +151,7 @@ class RecoveryProjectionTests(RepoCase):
                         updates=[update(packet["original_tasks"][0], commands=[READ_ONLY])])
 
         backend = RecordingBackend(change)
+        failure = HarnessError("review service unavailable")
         backend.before_result = interrupt
         engine = self.engine(backend)
         with self.assertRaises(ProcessTimeout):

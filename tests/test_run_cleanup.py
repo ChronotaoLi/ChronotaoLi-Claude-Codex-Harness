@@ -6,7 +6,7 @@ from harness import git
 from harness.cleanup import cleanup_run
 from harness.util import HarnessError, read_json, write_json
 from test_state_files import held_lock
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, assert_stop
 
 
 class RunCleanupTests(RepoCase):
@@ -117,8 +117,9 @@ class RunCleanupTests(RepoCase):
     def test_unknown_process_requires_audited_confirmation(self):
         self.run["dispatches"].append({"id": "old", "process_state": "starting"})
         write_json(self.state, self.run)
-        with self.assertRaisesRegex(HarnessError, "无法确认"):
+        with self.assertRaises(HarnessError) as caught:
             self.cleanup(True)
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": "old"})
         self.assertEqual(self.cleanup(True, confirm_exited=["old"])["status"], "removed")
         self.assertTrue(read_json(self.state)["dispatches"][-1]["exit_confirmed"])
         self.assertIn("dispatch_exit_confirmed", (self.directory / "events.jsonl").read_text())
@@ -133,8 +134,10 @@ class RunCleanupTests(RepoCase):
         folder.mkdir()
         write_json(folder / "process.json", {"id": "old:command:" + folder.name,
             "command_id": "test", "pgid": None, "process_state": "starting", "exit_confirmed": False})
-        with self.assertRaisesRegex(HarnessError, "Cannot confirm command"):
+        with self.assertRaises(HarnessError) as caught:
             self.cleanup(True)
+        assert_stop(self, caught.exception, "process_unconfirmed", "command_exit",
+                    data={"command_id": f"old:command:{folder.name}"}, source={"dispatch_id": "old"})
         self.assertTrue(self.checkout.exists())
         self.assertEqual(self.cleanup(True, confirm_exited=["old"])["status"], "removed")
         self.assertTrue(read_json(self.state)["dispatches"][-1]["command_exit_confirmations"])
@@ -185,8 +188,9 @@ class RunCleanupTests(RepoCase):
         run = read_json(self.state)
         run["dispatches"].append({"id": "old", "process_state": "starting"})
         write_json(self.state, run)
-        with self.assertRaisesRegex(HarnessError, "无法确认"):
+        with self.assertRaises(HarnessError) as caught:
             self.cleanup(True)
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": "old"})
         before = self.state.read_bytes()
         self.assertEqual(self.cleanup(True, confirm_exited=["old"])["status"], "removed")
         self.assertNotEqual(self.state.read_bytes(), before)

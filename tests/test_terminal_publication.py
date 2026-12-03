@@ -18,7 +18,7 @@ from harness.run_context import RunContext
 from harness.run_store import RunStore
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, write_project_config
+from test_harness import ROOT, write_project_config, approve_first_plan_args
 from test_operations import OperationCase
 from test_quota_sampling import synthetic_observed, two_tasks
 
@@ -308,7 +308,9 @@ class ResultOutputTests(OperationCase):
         code, output, errors = self.invoke(["resume", record["run_id"], "--operation-id", "approval-reported"])
         self.assertEqual((code, json.loads(output)["status"]), (0, "awaiting_approval"), errors)
         self.assertEqual(self.record("approval-reported")["stop"], record["stop"])
-        self.assertEqual(path.read_bytes(), ledger)
+        replayed = read_json(path)
+        for key in ("stop", "tasks", "plan_history", "plan_approvals", "commander_receipts", "dispatches"):
+            self.assertEqual(replayed[key], saved[key])
 
     def test_abandon_projection_interrupt_keeps_saved_result(self):
         code, output, errors = self.invoke(["run", "Implement greet", "--pause-after-plan"])
@@ -496,7 +498,7 @@ class ResultOutputTests(OperationCase):
             def flush(self):
                 raise KeyboardInterrupt("stdout flush interrupted")
 
-        code, output, errors = self.invoke(["resume", run_id, "--approve-plan", "--operation-id", "resume"],
+        code, output, errors = self.invoke(["resume", run_id, *approve_first_plan_args(self, run_id), "--operation-id", "resume"],
                                            output=InterruptedOutput())
         self.assertEqual((code, json.loads(output)["status"]), (0, "completed"), errors)
         self.assertIn("stdout flush interrupted", errors)

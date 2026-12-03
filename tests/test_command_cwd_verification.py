@@ -12,13 +12,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from git_isolation import clean_environment, fixture_git as _git
-from harness import git, verification
+from harness import git, stops, verification
 from harness.commands import command_id
 from harness.config import Config
 from harness.input_projection import validate_indexes
 from harness.util import HarnessError, read_json
 from test_command_cwd_broker import capture_tail
-from test_harness import ROOT, RepoCase, walk_exit, write_project_config
+from test_harness import ROOT, RepoCase, assert_stop, walk_exit, write_project_config
 from test_runtime_changes import ScriptedBackend
 
 
@@ -45,10 +45,6 @@ def head(path):
     # isolated configuration selectors, so no system configuration comes back.
     return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True,
                           check=True, timeout=60, env=clean_environment()).stdout.strip()
-
-
-def stop_of(error):
-    return error.stop["kind"], error.stop["reason"]
 
 
 class CommandDirectoryVerificationTests(RepoCase):
@@ -228,7 +224,7 @@ class CommandDirectoryVerificationTests(RepoCase):
         self.configure([{"cwd": "app", "argv": CHECK}], setup=[command])
         backend = ScriptedBackend()
         engine, error, ledger = self.stopped(backend)
-        self.assertEqual(stop_of(error), ("verification", "setup_failed"))
+        assert_stop(self, error, "verification", "setup_failed")
         walk_exit(self, engine.directory, ("verification", "setup_failed"), backend=backend,
                   expect_status="blocked", expect_code=3)
         ledger = read_json(engine.directory / "state.json")
@@ -252,8 +248,10 @@ class CommandDirectoryVerificationTests(RepoCase):
             if kwargs["role"] == "worker":
                 (kwargs["cwd"] / "build").mkdir(exist_ok=True)   # ignored: in the run worktree, never in HEAD
         backend = ScriptedBackend(builds)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             self.start(backend)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "reverify_available": True}, source={"task_id": "final"})
         engine = self.engines[-1]
         record = engine.run["final_history"][-1]
         self.assertEqual((record["status"], record["failure_kind"]), ("verification_failed", "exit_code"))
@@ -286,7 +284,7 @@ class CommandDirectoryVerificationTests(RepoCase):
 
                 backend = ScriptedBackend(change)
                 engine, error, ledger = self.stopped(backend)
-                self.assertEqual(stop_of(error), ("operator_decision", "answer_required"))
+                assert_stop(self, error, "operator_decision", "answer_required")
                 _, retry = (call for call in backend.calls if call["role"] == "worker")
                 told, = retry["packet"]["feedback"]["verification"]
                 self.assertEqual((told["command"], facts(told)), (command, NOT_STARTED))
@@ -309,8 +307,8 @@ class CommandDirectoryVerificationTests(RepoCase):
                 command = {"cwd": ".", "argv": [str(program)]}
                 self.configure([{"cwd": "app", "argv": CHECK}], setup=[command])
                 engine, error, ledger = self.stopped()
-                self.assertEqual(stop_of(error), ("verification", "setup_failed"))
-                self.assertEqual((ledger["stop"]["kind"], ledger["stop"]["reason"]), stop_of(error))
+                assert_stop(self, error, "verification", "setup_failed")
+                self.assertEqual(ledger["stop"], stops.of(error))
                 artifact, = engine.directory.glob("verification/final/*/verification-*/checkout.json")
                 self.assertEqual(read_json(artifact)["status"], "setup_failed")
                 row, = read_json(artifact.parent / "setup/results.json")
@@ -396,7 +394,7 @@ class CommandDirectoryVerificationTests(RepoCase):
             os.replace(saved, path / ".git")
 
     def assert_refused_before_registration(self, engine, error, ledger, folder):
-        self.assertEqual(stop_of(error), ("workspace_mismatch", "binding_changed"))
+        assert_stop(self, error, "workspace_mismatch", "binding_changed")
         self.assertEqual((ledger["status"], ledger["stop"]["kind"], ledger["stop"]["reason"]),
                          ("blocked", "workspace_mismatch", "binding_changed"))
         self.assertFalse(self.marker.exists())
@@ -440,7 +438,7 @@ class CommandDirectoryVerificationTests(RepoCase):
         self.assertEqual(self.marker.read_text(), f"{seen['moved'] / 'app'}\n{seen['app']}")
         self.assertEqual(os.listdir(engine.run["worktree_binding"]["worktree"]), [])
         # The path-based snapshot after the check found the replacement.
-        self.assertEqual(stop_of(error), ("workspace_mismatch", "binding_changed"))
+        assert_stop(self, error, "workspace_mismatch", "binding_changed")
         self.assertNotIn("verification_failed", self.events(engine))
 
 

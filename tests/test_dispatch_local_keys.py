@@ -2,7 +2,7 @@
 
 A past review's dispositions reach a packet only as identity rows read from the checked mapping of its dispatch:
 inline, the open rows of the review shown with counts over all of them; every row, evidence included, in the
-digest-bound prior_dispositions_index. A worker's repair claims and preflight gaps name findings by identity.
+digest-bound prior_reviews_index. A worker's repair claims and preflight gaps name findings by identity.
 """
 import copy
 import hashlib
@@ -12,7 +12,7 @@ import re
 import unittest
 from unittest.mock import patch
 
-from harness import input_projection
+from harness import input_projection, ledger_shapes, review_progress, stops
 from harness.context import REVIEW_CONTEXT_CHARS, compact_held_reviews, review_digest, review_view
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import EvidenceError, HarnessError, ProcessTimeout, dump, read_json, write_json
@@ -48,8 +48,8 @@ def foreign_keys(value, own=OWN):
 
 
 def index_records(packet):
-    """A packet's prior_dispositions_index records, read through input_evidence_indexes and checked by SHA256."""
-    reference = packet["prior_dispositions_index"]
+    """A packet's prior_reviews_index records, read through input_evidence_indexes and checked by SHA256."""
+    reference = packet["prior_reviews_index"]
     raw = Path(packet["input_evidence_indexes"][reference["input_index"]]["artifact"]).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == reference["input_index"]
     value = json.loads(raw)
@@ -80,7 +80,7 @@ class LocalKeyCase(RepoCase):
         for number, call in enumerate(backend.calls):
             packet = call["packet"]
             self.assertEqual(foreign_keys(packet), [], (number, call["role"], call["kind"]))
-            if "prior_dispositions_index" in packet:
+            if "prior_reviews_index" in packet:
                 self.assertEqual(foreign_keys({"records": index_records(packet)}), [], number)
 
 
@@ -149,25 +149,26 @@ class TaskKeySpaceTests(LocalKeyCase):
         # Every disposition of the task's history is in the decide's index: not_checked with its evidence too.
         everything = [row(first, 0, "A", "resolved", second["review"]["finding_dispositions"]["f1"]["evidence"]),
                       *shown, row(first, 2, "N", "not_checked", [NOT_CHECKED_EVIDENCE])]
-        self.assertEqual([(record["dispatch_id"], record["dispositions"]) for record in index_records(rejected)],
+        self.assertEqual([(record["dispatch_id"], record["dispositions"]) for record in index_records(rejected) if "dispositions" in record],
                          [(second["review_source"]["dispatch_id"], everything)])
 
         # The next worker and the next review both see the open row and its evidence; the index has the rest.
         for packet in (workers[3]["packet"], reviews[2]["packet"]):
-            latest = packet["prior_reviews"][-1]
+            latest = packet["latest_prior_review"]
             self.assertEqual(latest["review_source"]["dispatch_id"], second["review_source"]["dispatch_id"])
             self.assertEqual((latest["review"]["dispositions"], latest["review"]["disposition_counts"]),
                              (shown, counts(1, 1, 1)))
-            self.assertEqual(index_records(packet)[0]["dispositions"], everything)
-        self.assertTrue(workers[3]["packet"]["feedback"]["review_in_prior_reviews"])
+            self.assertEqual(index_records(packet)[1]["dispositions"], everything)
+        self.assertTrue(workers[3]["packet"]["feedback"]["review_ref"])
 
         # A review that resolved every row shows none inline; its counts and the index hold them all.
-        latest = workers[4]["packet"]["prior_reviews"][-1]
+        latest = workers[4]["packet"]["latest_prior_review"]
         self.assertEqual((latest["review"]["dispositions"], latest["review"]["disposition_counts"]), ([], counts(resolved=4)))
         records = index_records(workers[4]["packet"])
         self.assertEqual([record["dispatch_id"] for record in records],
-                         [second["review_source"]["dispatch_id"], third["review_source"]["dispatch_id"]])
-        self.assertEqual([(item["label"], item["status"]) for item in records[1]["dispositions"]],
+                         [first["review_source"]["dispatch_id"], second["review_source"]["dispatch_id"],
+                          third["review_source"]["dispatch_id"]])
+        self.assertEqual([(item["label"], item["status"]) for item in records[2]["dispositions"]],
                          [("A", "resolved"), ("B", "resolved"), ("N", "resolved"), ("C", "resolved")])
 
     def test_a_misplaced_copy_in_saved_feedback_changes_no_projected_identity(self):
@@ -256,6 +257,13 @@ class TaskKeySpaceTests(LocalKeyCase):
 class FeedbackAuthenticationTests(LocalKeyCase):
     """The second review rejects with dispositions; the run pauses after its decide lands, before the next worker."""
 
+    def published_review_evidence(self, directory, saved):
+        paths = set((directory / "input-indexes").glob("*.json"))
+        for record in saved["review_history"]["greet"]:
+            paths.update(Path(record[field]) for field in ("diff_artifact", "snapshot_artifact"))
+            paths.add(Path(record["review_source"]["artifact"]))
+        return {path: path.read_bytes() for path in paths}
+
     def paused_before_worker(self):
         backend, actual = scripted([1, 1]), TaskLifecycle.task_attempt
         engine = self.engine(backend)
@@ -268,7 +276,7 @@ class FeedbackAuthenticationTests(LocalKeyCase):
             engine.start("Implement greet", plan())
         return engine, backend
 
-    def test_a_feedback_review_is_checked_before_prior_reviews_can_omit_it(self):
+    def test_a_feedback_review_is_checked_before_a_reference_can_replace_it(self):
         for tampered in (False, True):
             with self.subTest(tampered=tampered):
                 if tampered:
@@ -282,7 +290,7 @@ class FeedbackAuthenticationTests(LocalKeyCase):
                 self.assertIn("finding_dispositions", saved["feedback"]["review"])
                 self.assertEqual(saved["feedback"]["review_dispatch_id"], second["review_source"]["dispatch_id"])
                 if tampered:
-                    # Its dispositions now name the first review, which the worker's prior_reviews holds too.
+                    # Its dispositions now name the first review, which the worker's index holds too.
                     saved["feedback"]["review_dispatch_id"] = first["review_source"]["dispatch_id"]
                     write_json(path, saved)
                 before = len(backend.calls)
@@ -296,29 +304,30 @@ class FeedbackAuthenticationTests(LocalKeyCase):
                 self.assertEqual(resumed.resume(engine.run["id"])["status"], "completed")
                 worker = backend.calls[before]
                 self.assertEqual(worker["role"], "worker")
-                self.assertTrue(worker["packet"]["feedback"]["review_in_prior_reviews"])
+                self.assertTrue(worker["packet"]["feedback"]["review_ref"])
                 self.assertNotIn("review", worker["packet"]["feedback"])
-                self.assertEqual(worker["packet"]["prior_reviews"][-1]["review_source"]["dispatch_id"],
+                self.assertEqual(worker["packet"]["latest_prior_review"]["review_source"]["dispatch_id"],
                                  second["review_source"]["dispatch_id"])
 
     # A finding without its id, long enough that only an excerpt would fit.
     DAMAGED = [{"evidence": ["x" * 4000] * 3}]
 
-    def test_a_feedback_body_prior_reviews_holds_is_never_read(self):
-        """The saved feedback's copy of the second review is damaged; the next worker's prior_reviews holds that dispatch."""
+    def test_a_feedback_body_duplicating_the_latest_review_is_never_read(self):
+        """The second review's saved feedback has damaged findings and counts; the worker already has that dispatch."""
         engine, backend = self.paused_before_worker()
         path = engine.directory / "state.json"
         saved = read_json(path)
         saved["feedback"]["review"]["findings"] = copy.deepcopy(self.DAMAGED)
+        saved["feedback"]["review"]["disposition_counts"] = None
         write_json(path, saved)
         before = len(backend.calls)
         self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
         worker = backend.calls[before]
         self.assertEqual(worker["role"], "worker")
-        self.assertTrue(worker["packet"]["feedback"]["review_in_prior_reviews"])
+        self.assertTrue(worker["packet"]["feedback"]["review_ref"])
         self.assertNotIn("review", worker["packet"]["feedback"])
 
-    def test_a_feedback_review_prior_reviews_holds_is_omitted_whatever_its_shape(self):
+    def test_a_feedback_review_duplicating_the_latest_review_is_replaced_whatever_its_shape(self):
         """The saved feedback still names the second review, its body an array holding that dispatch's keys, null or a text."""
         for body in ([{"finding_dispositions": {"f1": {"status": "open", "evidence": ["x"]}}}], None, "the review"):
             with self.subTest(body=type(body).__name__):
@@ -332,32 +341,72 @@ class FeedbackAuthenticationTests(LocalKeyCase):
                 self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
                 worker = backend.calls[before]
                 self.assertEqual(worker["role"], "worker")
-                self.assertTrue(worker["packet"]["feedback"]["review_in_prior_reviews"])
+                self.assertTrue(worker["packet"]["feedback"]["review_ref"])
                 self.assertNotIn("review", worker["packet"]["feedback"])
                 self.assert_no_foreign_keys(backend)
 
-    def test_an_earlier_ledger_copy_the_caller_cannot_read_is_damaged_evidence(self):
-        """The next worker's caller compacts the task's history before any authentication; the first review's ledger copy
-        is damaged, its original unchanged."""
-        damages = {"null findings": lambda review: review.update(findings=None),
-                   "text findings": lambda review: review.update(findings="edge-case"),
-                   "a finding without its id": lambda review: review["findings"][0].pop("id")}
-        for name, damage in damages.items():
+    def test_a_malformed_review_history_copy_refuses_resume_at_load(self):
+        """Loading rejects an unreadable copy before worker history authentication can run."""
+        damages = (("null findings", "findings", lambda review: review.update(findings=None)),
+                   ("text findings", "findings", lambda review: review.update(findings="edge-case")),
+                   ("a finding without its id", "findings[0]", lambda review: review["findings"][0].pop("id")))
+        for name, field, damage in damages:
             with self.subTest(damage=name):
                 self.setUp()
                 engine, backend = self.paused_before_worker()
                 path = engine.directory / "state.json"
                 saved = read_json(path)
-                first = saved["review_history"]["greet"][0]
-                original = Path(first["review_source"]["artifact"]).read_bytes()
-                damage(first["review"])
+                self.assertEqual(stop_of(saved), ("interrupted", "signal"))
+                damage(saved["review_history"]["greet"][0]["review"])
+                damaged_fields = ledger_shapes.by_scope(saved)
+                self.assertEqual(set(damaged_fields), {"greet"})
+                self.assertEqual(damaged_fields["greet"].field, f"review_history.greet[0].review.{field}")
                 write_json(path, saved)
-                before = len(backend.calls)
-                with self.assertRaises(HarnessError):
-                    self.engine(backend).resume(engine.run["id"])
-                self.assertEqual(stop_of(state(engine)), ("evidence", "runtime_integrity"))
-                self.assertEqual(len(backend.calls), before)
-                self.assertEqual(Path(first["review_source"]["artifact"]).read_bytes(), original)
+                ledger = path.read_bytes()
+                events = engine.directory / "events.jsonl"
+                published_events = events.read_bytes()
+                evidence = self.published_review_evidence(engine.directory, saved)
+                before = list(backend.calls)
+                with self.assertRaises(EvidenceError) as rejected:
+                    self.engine(backend).resume(saved["id"])
+                self.assertEqual((rejected.exception.stop["kind"], rejected.exception.stop["reason"]),
+                                 ("evidence", "load_integrity"))
+                self.assertEqual(path.read_bytes(), ledger)
+                self.assertEqual(events.read_bytes(), published_events)
+                self.assertEqual(backend.calls, before)
+                self.assertEqual(self.published_review_evidence(engine.directory, state(engine)), evidence)
+
+    def test_a_well_formed_changed_review_copy_stops_worker_history_authentication(self):
+        engine, backend = self.paused_before_worker()
+        path = engine.directory / "state.json"
+        saved = read_json(path)
+        first = saved["review_history"]["greet"][0]
+        source = first["review_source"]
+        artifact = Path(source["artifact"])
+        original = artifact.read_bytes()
+        self.assertEqual(hashlib.sha256(original).hexdigest(), source["artifact_digest"])
+        first["review"]["summary"] = "Changed ledger summary"
+        self.assertNotEqual(first["review"]["summary"], json.loads(original)["summary"])
+        self.assertEqual(ledger_shapes.by_scope(saved), {})
+        write_json(path, saved)
+        evidence = self.published_review_evidence(engine.directory, saved)
+        before = list(backend.calls)
+        with patch.object(review_progress, "validate_review_source",
+                          wraps=review_progress.validate_review_source) as authenticate:
+            with self.assertRaises(EvidenceError) as rejected:
+                self.engine(backend).resume(engine.run["id"])
+        authenticate.assert_called_once()
+        self.assertEqual(authenticate.call_args.args[1:], ("greet", first))
+        self.assertEqual((rejected.exception.stop["kind"], rejected.exception.stop["reason"]),
+                         ("evidence", "runtime_integrity"))
+        after = state(engine)
+        self.assertEqual(stop_of(after), ("evidence", "runtime_integrity"))
+        self.assertEqual(stops.project(after["stop"], omit_detail=True),
+                         stops.project(rejected.exception.stop, omit_detail=True))
+        self.assertEqual(after["review_history"], saved["review_history"])
+        self.assertEqual(after["dispatches"], saved["dispatches"])
+        self.assertEqual(backend.calls, before)
+        self.assertEqual(self.published_review_evidence(engine.directory, after), evidence)
 
     def stopped_before_the_decide(self, damage, rejection=2):
         """The saved feedback of the task's ``rejection``-th rejection becomes ``damage`` of it: the decide after it keeps
@@ -435,42 +484,23 @@ class FeedbackAuthenticationTests(LocalKeyCase):
                 # The saved feedback keeps its own copy, intact.
                 record["review"] = {**record["review"], "findings": None}
                 service.context.save()
-                seen["calls"] = len(backend.calls)
+                saved = state(engine)
+                seen.update(calls=list(backend.calls), ledger=saved,
+                            evidence=self.published_review_evidence(engine.directory, saved))
             return outcome
         with patch.object(TaskLifecycle, "_finish_review", autospec=True, side_effect=finish), \
-                self.assertRaises(HarnessError):
+                self.assertRaises(EvidenceError) as rejected:
             self.engine(backend).resume(engine.run["id"])
-        self.assertEqual(stop_of(state(engine)), ("evidence", "runtime_integrity"))
-        self.assertEqual(len(backend.calls), seen["calls"])
-
-
-class SavedPriorReviewsTests(LocalKeyCase):
-    """The third worker's pending task saves its prior_reviews view, of two reviews; it is damaged before its review is built."""
-
-    def test_a_saved_view_without_its_shape_is_damaged_evidence(self):
-        damages = {"not a list": lambda view: 5,
-                   "an entry that is no object": lambda view: [*view, "the review"],
-                   "a null review": lambda view: [{**view[0], "review": None}, view[1]],
-                   "a review that names no dispatch": lambda view: [
-                       view[0], {key: value for key, value in view[1].items() if key != "review_source"}]}
-        for name, damage in damages.items():
-            with self.subTest(damage=name):
-                self.setUp()
-                proceed, seen = TaskLifecycle.continue_task, {}
-
-                def forge(service, *args, **kwargs):
-                    pending = service.context.run.get("pending_task") or {}
-                    if len(pending.get("prior_reviews", [])) == 2 and not seen:
-                        pending["prior_reviews"] = damage(pending["prior_reviews"])
-                        service.context.save()
-                        seen["calls"] = len(backend.calls)
-                    return proceed(service, *args, **kwargs)
-                backend = scripted([1, 1])
-                engine = self.engine(backend)
-                with patch.object(TaskLifecycle, "continue_task", forge), self.assertRaises(HarnessError):
-                    engine.start("Implement greet", plan())
-                self.assertEqual(stop_of(state(engine)), ("evidence", "runtime_integrity"))
-                self.assertEqual(len(backend.calls), seen["calls"])
+        after = state(engine)
+        self.assertEqual(stop_of(after), ("evidence", "load_integrity"))
+        self.assertEqual(stops.project(after["stop"], omit_detail=True),
+                         stops.project(rejected.exception.stop, omit_detail=True))
+        self.assertEqual(after["stop"]["data"]["superseded"], {"kind": "evidence", "reason": "runtime_integrity"})
+        self.assertEqual(after["review_history"], seen["ledger"]["review_history"])
+        self.assertEqual(after["feedback"], seen["ledger"]["feedback"])
+        self.assertEqual(after["dispatches"], seen["ledger"]["dispatches"])
+        self.assertEqual(backend.calls, seen["calls"])
+        self.assertEqual(self.published_review_evidence(engine.directory, after), seen["evidence"])
 
 
 def sent(result):
@@ -483,7 +513,7 @@ def sent(result):
 
 class SentShapeBoundTests(LocalKeyCase):
     """Review 1 rejects; review 2 rejects with its one row resolved, sized as sent; review 3 approves. The decide holds
-    review 2 under the whole review budget; the next worker and review 3 hold it as the latest of two prior_reviews."""
+    review 2 under the whole review budget; the next worker and review 3 hold it as the single latest prior review."""
 
     def held(self, size):
         """Review 2 as the decide, the third worker and review 3 receive it, when its sent shape is ``size`` characters."""
@@ -506,9 +536,9 @@ class SentShapeBoundTests(LocalKeyCase):
         held = {"decide": decide["packet"]["trigger"]["feedback"]["review"]}
         for name, packet in (("worker", calls(backend, role="worker")[2]["packet"]),
                              ("review", calls(backend, kind="review")[2]["packet"])):
-            self.assertEqual([item["review_source"]["dispatch_id"] for item in packet["prior_reviews"]][-1],
+            self.assertEqual(packet["latest_prior_review"]["review_source"]["dispatch_id"],
                              second["dispatch_id"])
-            held[name] = packet["prior_reviews"][-1]["review"]
+            held[name] = packet["latest_prior_review"]["review"]
         # Whole or excerpted, the review carries the digest of its original.
         digest = review_digest(read_json(Path(second["artifact"])))
         self.assertEqual({name: value["review_content_sha256"] for name, value in held.items()},
@@ -517,22 +547,22 @@ class SentShapeBoundTests(LocalKeyCase):
 
     def test_a_review_stays_whole_up_to_its_share_as_sent_and_is_excerpted_beyond(self):
         """The bound is on the projected review with its review_content_sha256, not on the review the reviewer returned."""
-        for share, names in ((REVIEW_CONTEXT_CHARS, ("decide",)), (REVIEW_CONTEXT_CHARS // 2, ("worker", "review"))):
-            for size in (share, share + 1):
-                with self.subTest(share=share, size=size):
-                    self.setUp()
-                    held = self.held(size)
-                    for name in names:
-                        if size == share:
-                            self.assertNotIn("details_truncated", held[name])
-                            self.assertEqual(len(dump(held[name])), size)
+        for size in (REVIEW_CONTEXT_CHARS, REVIEW_CONTEXT_CHARS + 1):
+            with self.subTest(size=size):
+                self.setUp()
+                for name, view in self.held(size).items():
+                    with self.subTest(role=name):
+                        if size == REVIEW_CONTEXT_CHARS:
+                            self.assertNotIn("details_truncated", view)
+                            self.assertEqual(len(dump(view)), size)
                         else:
-                            self.assertTrue(held[name]["details_truncated"])
+                            self.assertTrue(view["details_truncated"])
+
 
 
 class AuthenticatedDigestTests(LocalKeyCase):
     """The second review's ledger copy holds its fields in reverse order, equal to its original as an object; the
-    prior_reviews saved with the third review's pending task claim another digest for the first review."""
+    third review must use those authenticated originals even if an old handoff has an unreadable history view."""
 
     def test_every_packet_binds_the_digest_authentication_took_of_the_original(self):
         finish, proceed, changed = TaskLifecycle._finish_review, TaskLifecycle.continue_task, set()
@@ -548,9 +578,10 @@ class AuthenticatedDigestTests(LocalKeyCase):
 
         def forge(service, *args, **kwargs):
             pending = service.context.run.get("pending_task") or {}
-            if len(pending.get("prior_reviews", [])) == 2 and "forged" not in changed:
+            if pending.get("attempt") == 3 and "forged" not in changed:
+                self.assertNotIn("prior_reviews", pending)
                 changed.add("forged")
-                pending["prior_reviews"][0]["review"]["review_content_sha256"] = "f" * 64
+                pending["prior_reviews"] = "unreadable saved history"
                 service.context.save()
             return proceed(service, *args, **kwargs)
         backend = scripted([1, 1])
@@ -566,7 +597,9 @@ class AuthenticatedDigestTests(LocalKeyCase):
                       == second["review_source"]["dispatch_id"])
         self.assertEqual(decide["packet"]["trigger"]["feedback"]["review"]["review_content_sha256"], digests[1])
         for packet in (calls(backend, role="worker")[2]["packet"], calls(backend, kind="review")[2]["packet"]):
-            self.assertEqual([item["review"]["review_content_sha256"] for item in packet["prior_reviews"]], digests)
+            self.assertEqual(packet["latest_prior_review"]["review"]["review_content_sha256"], digests[1])
+            self.assertEqual([row["dispatch_id"] for row in index_records(packet)],
+                             [item["review_source"]["dispatch_id"] for item in (first, second)])
 
 
 class InterleavedHistoriesTests(LocalKeyCase):
@@ -604,9 +637,9 @@ class InterleavedHistoriesTests(LocalKeyCase):
         self.assertEqual(workers[2]["packet"]["feedback"]["trigger"]["feedback"]["review_dispatch_id"], ident[("greet", 3)])
         # One run-wide order, whichever task a review belongs to; one history's batches keep theirs.
         self.assertEqual([record["dispatch_id"] for record in index_records(workers[2]["packet"])],
-                         [ident[("greet", 2)], ident[("other", 2)], ident[("greet", 3)]])
+                         [ident[key] for key in (("greet", 1), ("other", 1), ("greet", 2), ("other", 2), ("greet", 3))])
         self.assertEqual([record["dispatch_id"] for record in index_records(calls(backend, role="worker", task_id="greet")[3]["packet"])],
-                         [ident[("greet", 2)], ident[("greet", 3)]])
+                         [ident[key] for key in (("greet", 1), ("greet", 2), ("greet", 3))])
         self.assert_no_foreign_keys(backend)
 
 
@@ -668,13 +701,13 @@ class WholeRunKeySpaceTests(LocalKeyCase):
         correction = calls(backend, role="worker", task_id="correct2")[0]["packet"]
         digest = review_digest(read_json(Path(second["review_source"]["artifact"])))
         for record in (decide["trigger"]["final_review"], correction["feedback"]["trigger"]["final_review"],
-                       finals[2]["packet"]["prior_reviews"][-1]):
+                       finals[2]["packet"]["latest_prior_review"]):
             self.assertEqual(record["review_source"]["dispatch_id"], second["review_source"]["dispatch_id"])
             self.assertNotIn("required_findings", record)
             self.assertEqual((record["review"]["dispositions"], record["review"]["disposition_counts"]), shown)
             self.assertEqual(record["review"]["review_content_sha256"], digest)
         for packet in (decide, correction, finals[2]["packet"]):
-            self.assertEqual([[item["label"] for item in record["dispositions"]] for record in index_records(packet)],
+            self.assertEqual([[item["label"] for item in record["dispositions"]] for record in index_records(packet) if "dispositions" in record],
                              [["V", "W"]])
 
 
@@ -684,34 +717,33 @@ class ProjectionUnitTests(unittest.TestCase):
             "f1": {"status": "open", "evidence": ["still fails"]}, "f2": {"status": "resolved", "evidence": ["fixed"]}})
         digests = {"R2": review_digest(review)}
         # The packet copy claims another digest; the one bound for its dispatch is of the authenticated original.
-        packet = {"prior_reviews": [{"review": {**review, "review_content_sha256": "0" * 64},
+        packet = {"latest_prior_review": {"review": {**review, "review_content_sha256": "0" * 64},
                                      "review_source": {"dispatch_id": "R2"}, "artifact": "/run/review.json",
-                                     "required_findings": [{"key": "f1"}, {"key": "f2"}]}]}
+                                     "required_findings": [{"key": "f1"}, {"key": "f2"}]}}
         rows = [{"review_dispatch_id": "R1", "finding_index": 0, "label": "A", "status": "resolved", "evidence": ["fixed"]},
                 {"review_dispatch_id": "R1", "finding_index": 1, "label": "B", "status": "open", "evidence": ["still fails"]}]
         keyed = {"R2": {"dispatch_id": "R2", "snapshot_digest": "S", "artifact": "/raw", "artifact_digest": "a",
                         "dispositions": rows}}
         projected = input_projection.project_dispositions(packet, keyed)
-        item = projected["prior_reviews"][0]
+        item = projected["latest_prior_review"]
         self.assertEqual(set(item), {"review", "review_source", "artifact"})
         self.assertEqual((item["review"]["dispositions"], item["review"]["disposition_counts"]),
                          ([rows[1]], {"open": 1, "resolved": 1, "not_checked": 0}))
         # Projecting again changes nothing; compaction binds the original's digest, whole or excerpted.
         self.assertEqual(input_projection.project_dispositions(projected, keyed), projected)
-        self.assertEqual(input_projection.inline_complete(projected), set())
-        self.assertEqual(compact_held_reviews(projected, digests)["prior_reviews"][0]["review"]["review_content_sha256"],
+        self.assertEqual(compact_held_reviews(projected, digests)["latest_prior_review"]["review"]["review_content_sha256"],
                          review_digest(review))
         for keyed_by in ({}, {"R1": {**keyed["R2"], "dispatch_id": "R1"}}):
             with self.subTest(keyed=sorted(keyed_by)), self.assertRaises(EvidenceError) as caught:
                 input_projection.project_dispositions(packet, keyed_by)
             self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
-        # A feedback review prior_reviews holds is omitted only once checked: claiming a dispatch the traversal
-        # did not check, its dispositions stop although prior_reviews holds that dispatch.
+        # A feedback review latest_prior_review holds is omitted only once checked: claiming a dispatch the traversal
+        # did not check, its dispositions stop although latest_prior_review holds that dispatch.
         feedback = {"task_id": "t", "review": review, "artifact": "/run/review.json", "review_dispatch_id": "R2"}
         shown = input_projection.project_dispositions({**packet, "feedback": feedback}, keyed)["feedback"]
-        self.assertEqual(shown, {"task_id": "t", "review_in_prior_reviews": True, "artifact": "/run/review.json",
+        self.assertEqual(shown, {"task_id": "t", "review_ref": {"dispatch_id": "R2"}, "artifact": "/run/review.json",
                                  "review_dispatch_id": "R2"})
-        unchecked = {"prior_reviews": [{"review": review_output(), "review_source": {"dispatch_id": "R0"}}],
+        unchecked = {"latest_prior_review": {"review": review_output(), "review_source": {"dispatch_id": "R0"}},
                      "feedback": {**feedback, "review_dispatch_id": "R0"}}
         with self.assertRaises(EvidenceError) as caught:
             input_projection.project_dispositions(unchecked, keyed)

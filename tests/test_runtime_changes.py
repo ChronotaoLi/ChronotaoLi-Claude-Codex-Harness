@@ -12,7 +12,8 @@ from harness.adapters import DemoBackend
 from harness.contracts import (REVIEW, WORK, envelope, review_approved, review_schema, review_sources, validate_review,
                                validate_work_bounds, validate_work_core)
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, interrupt_started_agent
+from harness.versions import RUN_SCHEMA_VERSION
+from test_harness import RepoCase, ROOT, assert_stop, interrupt_started_agent, approve_first_plan
 
 
 ACCEPT_MESSAGE = {"subject": "Accept reviewed change", "body": ""}
@@ -202,12 +203,16 @@ class RuntimeChangesTests(RepoCase):
         backend = ScriptedBackend(reject_final)
         engine = self.engine(backend)
         # The demo commander asks after a whole-run rejection; the rejection is never re-reviewed.
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", source={
+            "task_id": "final", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(len(engine.run["accepted"]), 1)
         count = len(engine.run["dispatches"])
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", source={
+            "task_id": "final", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(len(read_json(engine.directory / "state.json")["dispatches"]), count)
         self.assertEqual(sum(c["kind"] == "final_review" for c in backend.calls), 1)
         (engine.worktree / "hello.py").write_text('def greet(name):\n    return f"Hello, {name}!"\n# unreviewed\n')
@@ -285,8 +290,10 @@ class RuntimeChangesTests(RepoCase):
                 decided(result, "ask", reason="The correction changed nothing; how should the finding be handled?")
         backend = ScriptedBackend(no_change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", source={
+            "task_id": "final", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(len(engine.run["final_history"]), 1)
         self.assertEqual(len(engine.run["accepted"]), 2)
         self.assertEqual(sum(c["kind"] == "final_review" for c in backend.calls), 1)
@@ -297,8 +304,9 @@ class RuntimeChangesTests(RepoCase):
             if kwargs["kind"] == "final_review":
                 (kwargs["cwd"] / "oops.txt").write_text("changed")
         engine = self.engine(ScriptedBackend(mutate))
-        with self.assertRaisesRegex(HarnessError, "修改了代码"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed", source={"dispatch_id": engine.run["dispatches"][-1]["id"]})
         self.assertEqual(engine.run["status"], "blocked")
 
     def test_review_history_survives_later_verification_failure(self):
@@ -313,8 +321,8 @@ class RuntimeChangesTests(RepoCase):
         result = engine.start("Implement greet", self.plan())
         self.assertEqual(result["attempts"]["greet"], 3)
         review = [call for call in backend.calls if call["kind"] == "review"][-1]
-        self.assertEqual(review["packet"]["prior_reviews"][0]["review"]["findings"][0]["id"], "edge-case")
-        artifact = review["packet"]["prior_reviews"][0]["artifact"]
+        self.assertEqual(review["packet"]["latest_prior_review"]["review"]["findings"][0]["id"], "edge-case")
+        artifact = review["packet"]["latest_prior_review"]["artifact"]
         self.assertTrue(Path(artifact).exists())
         self.assertEqual(len(result["review_history"]["greet"]), 2)
 
@@ -383,16 +391,20 @@ class RuntimeChangesTests(RepoCase):
                 result.update(status="blocked", blocker_kind="task", blockers=["Need prerequisite"], summary="Blocked")
         self.config.data["runtime"]["max_attempts"] = 1
         engine = self.engine(ScriptedBackend(blocked))
-        with self.assertRaisesRegex(HarnessError, r"runtime\.max_attempts 当前值 1"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit_key": "task_attempts.greet", "limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         self.assertEqual(len(engine.run["plan_history"]), 1)
         # The run-wide limit is the model dispatch budget; it still precedes replanning.
         self.config.data["runtime"]["max_attempts"] = 3
         self.config.data["runtime"]["max_agent_dispatches"] = 1
         backend = ScriptedBackend(blocked)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "agent_dispatches", data={"limit_key": "max_agent_dispatches", "limit": 1, "used": 1})
         self.assertEqual(sum(engine.run["attempts"].values()), 1)
         # The decision need is derived from the saved blocker, not from a pending flag.
         self.assertEqual(engine.run["feedback"]["worker"]["blocker_kind"], "task")
@@ -409,14 +421,15 @@ class RuntimeChangesTests(RepoCase):
         with self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", self.plan())
         old_budget = engine.run["config_snapshot"]["runtime"]["context_chars"]
-        self.config.data["runtime"]["context_chars"] += 100
+        limits = self.raise_resume_limits({"context_chars": old_budget + 100})
         self.assertEqual(engine.run["config_snapshot"]["runtime"]["context_chars"], old_budget)
-        result = self.engine().resume(engine.run["id"])
+        result = self.engine().resume(engine.run["id"], **limits)
         self.assertEqual(result["attempts"]["greet"], 2)
         self.assertEqual(sum(result["attempts"].values()), 2)
         events = [json.loads(line) for line in (engine.directory / "events.jsonl").read_text().splitlines()]
-        change = next(event for event in events if event["event"] == "resume_config_changed")
-        self.assertEqual(change["changes"]["context_chars"], {"old": old_budget, "new": old_budget + 100})
+        change = next(event for event in events if event["event"] == "limits_raised")
+        self.assertEqual(change["changes"], [{"key": "context_chars", "old": old_budget, "new": old_budget + 100}])
+        self.assertEqual(result["config_snapshot"]["runtime"]["context_chars"], old_budget)
 
     def test_unknown_memory_approval_is_discarded_and_the_task_is_accepted(self):
         def invalid(backend, kwargs, packet, result):
@@ -437,16 +450,20 @@ class RuntimeChangesTests(RepoCase):
         result = engine.start("Implement greet", self.plan(), pause_after_plan=True)
         engine.run.pop("schema_version")
         engine.context.save()
-        with self.assertRaisesRegex(HarnessError, "台账版本缺失或无效，不支持"):
-            self.engine().resume(result["id"], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(), result["id"])
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version", data={"supported": RUN_SCHEMA_VERSION})
+        self.assertNotIn("schema_version", stops.of(caught.exception)["data"])
         self.assertEqual(engine.run["dispatches"], [])
 
     def test_task_artifacts_are_separate_from_final_artifacts_and_final_is_reserved(self):
         plan = self.plan()
         for reserved in ("final", "run"):
             plan["tasks"][0]["id"] = reserved
-            with self.subTest(reserved=reserved), self.assertRaisesRegex(HarnessError, "保留名"):
-                self.engine().start("Implement greet", plan)
+            with self.subTest(reserved=reserved):
+                with self.assertRaises(HarnessError) as caught:
+                    self.engine().start("Implement greet", plan)
+                assert_stop(self, caught.exception, "invalid_input", "input_schema", data={"option": "--plan"})
         self.assertFalse((self.repo / ".harness" / "runs").exists() and any((self.repo / ".harness" / "runs").iterdir()))
         result = self.engine().start("Implement greet", self.plan())
         task_diff = Path(result["accepted"]["greet"]["verification"]).parent / "change.diff"
@@ -524,15 +541,15 @@ class RuntimeChangesTests(RepoCase):
         backend = ScriptedBackend()
         # The plan does not exist yet: the approval is refused before any write or model call.
         raw = (engine.directory / "state.json").read_bytes()
-        with self.assertRaisesRegex(HarnessError, "首版计划尚未发布") as caught:
-            self.engine(backend).resume(engine.run["id"], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(engine.run["id"], approve_plan="proposal_" + "0" * 64)
         self.assertEqual((caught.exception.stop["reason"], (engine.directory / "state.json").read_bytes(), backend.calls),
-                         ("plan_unpublished", raw, []))
+                         ("plan_not_awaiting", raw, []))
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "awaiting_approval")
-        self.assertFalse(result["plan_approved"])
+        self.assertFalse(result["plan_approvals"])
         self.assertEqual([call["kind"] for call in backend.calls], ["decide"])
-        result = self.engine().resume(result["id"], approve_plan=True)
+        result = approve_first_plan(self.engine(), result["id"])
         self.assertEqual(result["status"], "completed")
 
     def test_hidden_staged_out_of_scope_content_never_reaches_acceptance(self):
@@ -544,8 +561,10 @@ class RuntimeChangesTests(RepoCase):
                 git.git(kwargs["cwd"], "add", "test_hello.py")
                 target.write_text(original)
         engine = self.engine(ScriptedBackend(hidden))
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope",
+                    data={"path": "test_hello.py"}, source={"task_id": "greet"})
         self.assertEqual(engine.run["accepted"], {})
         self.assertEqual(git.head(engine.worktree), engine.run["base_commit"])
 
@@ -558,8 +577,9 @@ class RuntimeChangesTests(RepoCase):
                 git.git(kwargs["cwd"], "add", "hello.py")
                 target.write_text(original)
         engine = self.engine(ScriptedBackend(staged_only))
-        with self.assertRaisesRegex(HarnessError, "修改了代码"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed", source={"dispatch_id": engine.run["dispatches"][-1]["id"]})
         self.assertEqual(engine.run["accepted"], {})
 
     def test_accept_rebuilds_index_from_reviewed_paths(self):
@@ -594,20 +614,24 @@ class RuntimeChangesTests(RepoCase):
     def test_post_accept_work_must_finish_on_resume_without_repeating_worker(self):
         backend = ScriptedBackend()
 
+        failure = sqlite3.OperationalError("memory storage temporarily unavailable")
+
         def memory_unavailable(engine):
             def unavailable(**kwargs):
-                raise sqlite3.OperationalError("memory storage temporarily unavailable")
+                raise failure
             engine.memory.remember = unavailable
         engine = self.engine(backend)
         memory_unavailable(engine)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "memory storage"):
+        with self.assertRaises(sqlite3.OperationalError) as caught:
             engine.start("Implement greet", self.plan())
+        self.assertIs(caught.exception, failure)
         accepted = engine.run["accepted"]["greet"]["commit"]
         self.assertIn("pending_post_accept", engine.run)
         resumed = self.engine(backend)
         memory_unavailable(resumed)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "memory storage"):
+        with self.assertRaises(sqlite3.OperationalError) as caught:
             resumed.resume(engine.run["id"])
+        self.assertIs(caught.exception, failure)
         self.assertEqual(resumed.run["status"], "blocked")
         self.assertEqual(resumed.run["accepted"]["greet"]["commit"], accepted)
         self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 1)

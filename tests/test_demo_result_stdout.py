@@ -91,6 +91,8 @@ def offline_cli(command):
 
 class DemoResultStdoutTests(unittest.TestCase):
     def test_completed_stdout_matches_its_saved_result(self):
+        from test_harness import result_identity
+
         for command in ("demo", "smoke"):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as scratch:
                 folder = Path(scratch).resolve()
@@ -123,8 +125,9 @@ class DemoResultStdoutTests(unittest.TestCase):
                     "snapshot_digest": approval["snapshot_digest"],
                     "attempts": [approval["attempt"]],
                     "verification_mode": "run_worktree",
+                    "finding_waivers": [],
                 }
-                self.assertEqual(ledger["result"], expected)
+                self.assertEqual(result_identity(ledger["result"]), expected)
                 self.assertEqual({key: value for key, value in stdout.items() if key != "result"}, {
                     "simulation": command == "demo",
                     "models_called": command == "smoke",

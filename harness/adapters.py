@@ -193,18 +193,26 @@ def cli_error_summary(job, provider, *, files=None):
         return ""
 
 
-def provider_schema(schema, strict=False):
-    """Project our richer local contract onto both CLIs' common schema core."""
-    core = {"type", "properties", "required", "additionalProperties", "items", "enum"}
-    result = {key: deepcopy(value) for key, value in schema.items() if key in core}
+PROVIDER_BOUNDS: dict[str, frozenset[str]] = {
+    # 2026-12-01, codex-cli 0.172.0 with gpt-6.2-sol.
+    "codex": frozenset({"maxLength", "pattern", "minItems", "maxItems", "minimum", "maximum"}),
+    # 2026-12-01, Claude Code 2.1.333 with claude-opus-5-5.
+    "claude": frozenset({"maxLength", "maxItems", "uniqueItems", "minimum", "maximum"}),
+}
+
+
+def provider_schema(schema, cli):
+    """Project the common schema core and bounds verified for this CLI."""
+    keys = {"type", "properties", "required", "additionalProperties", "items", "enum"} | PROVIDER_BOUNDS[cli]
+    result = {key: deepcopy(value) for key, value in schema.items() if key in keys}
     if "properties" in result:
-        result["properties"] = {name: provider_schema(value, strict) for name, value in result["properties"].items()}
-        if strict:
+        result["properties"] = {name: provider_schema(value, cli) for name, value in result["properties"].items()}
+        if cli == "codex":
             # Codex strict outputs reject optional keys; the local contract
             # still accepts their absence in supplied and legacy artifacts.
             result["required"] = list(result["properties"])
     if "items" in result:
-        result["items"] = provider_schema(result["items"], strict)
+        result["items"] = provider_schema(result["items"], cli)
     return result
 
 
@@ -231,6 +239,7 @@ def claude_worktree_git_deny_rules(cwd):
 class CLIBackend:
     def __init__(self, config, state):
         self.config, self.state = config, state
+        self._call_limits = None
 
     @staticmethod
     def process_environment():
@@ -252,19 +261,28 @@ class CLIBackend:
     def command(self, role, model, cwd, job, schema, run_path, *, parent_deadline=None, delete_scope=None):
         if role == "worker" and model["cli"] == "codex":
             raise HarnessError("当前 Codex 适配器仅支持只读角色，不能配置为 worker")
+        call_limits = self._call_limits
+        if call_limits is None:
+            # Standalone CLI probes build a command without a run invocation.
+            call_limits = {
+                "claude_max_turns": self.config.claude_max_turns(role),
+                "verify_timeout_seconds": self.config.data["runtime"]["verify_timeout_seconds"],
+            }
         claude, codex = mcp_configs(self.config, self.state, role, run_path)
         if role == "worker":
             # Run dispatches take delete_path's task scope from the ledger; only a
             # ledger-less probe passes an explicit delete_scope.
-            manifest = create_manifest(self.config, cwd, job.resolve(), run_path, parent_deadline=parent_deadline if parent_deadline is not None else getattr(self, "_parent_deadline", None),
-                                       delete_scope=delete_scope)
+            if parent_deadline is None:
+                parent_deadline = getattr(self, "_parent_deadline", None)
+            manifest = create_manifest(self.config, cwd, job.resolve(), run_path,
+                                       parent_deadline=parent_deadline, delete_scope=delete_scope)
             claude["mcpServers"]["harness_commands"] = {
                 "type": "stdio", "command": sys.executable,
-                "timeout": int(self.config.data["runtime"]["verify_timeout_seconds"] * 1000) + 10000,
+                "timeout": int(call_limits["verify_timeout_seconds"] * 1000) + 10000,
                 "args": [str(Path(__file__).with_name("command_entry.py").resolve()),
                          "--manifest", manifest["artifact"], "--sha256", manifest["artifact_digest"]]}
         write_json(job / "mcp.json", claude)
-        wire_schema = provider_schema(schema, strict=model["cli"] == "codex")
+        wire_schema = provider_schema(schema, model["cli"])
         write_json(job / "provider-schema.json", wire_schema)
         if model["cli"] == "codex":
             return ["codex", "exec", "--model", model["model"], "--ephemeral", "--ignore-user-config",
@@ -297,12 +315,13 @@ class CLIBackend:
                 "--strict-mcp-config", "--mcp-config", str(job / "mcp.json"),
                 "--output-format", "json",
                 "--json-schema", json.dumps(wire_schema),
-                "--max-turns", str(self.config.claude_max_turns(role)),
+                "--max-turns", str(call_limits["claude_max_turns"]),
                 "--permission-mode", "dontAsk", "--disallowedTools", "Agent,Task",
                 "--tools", tools]
 
-    def invoke(self, *, role, model, cwd, job, schema, prompt, run_path, on_start, task=None, kind=None, on_outcome=None):
-        parent_deadline = time.monotonic() + self.config.data["runtime"]["agent_timeout_seconds"]
+    def invoke(self, *, role, model, cwd, job, schema, prompt, run_path, on_start, call_limits, task=None, kind=None, on_outcome=None):
+        timeout = call_limits["agent_timeout_seconds"]
+        parent_deadline = time.monotonic() + timeout
         contract = job / "schema.json"
         if role == "worker":
             # The runtime published this immutable contract before charging the
@@ -314,15 +333,16 @@ class CLIBackend:
             write_json(contract, schema)
         (job / "prompt.txt").write_text(prompt, encoding="utf-8")
         self._parent_deadline = parent_deadline
+        self._call_limits = call_limits
         try:
             argv = self.command(role, model, cwd, job, schema, run_path)
         finally:
             self._parent_deadline = None
+            self._call_limits = None
         write_json(job / "command.json", argv)
         env = self.process_environment()
-        remaining = parent_deadline - time.monotonic()
-        if remaining <= 0:
-            raise HarnessError("Agent budget exhausted before CLI startup", stop=stops.make("budget", "agent_timeout", data={"role": role, "config_key": "runtime.agent_timeout_seconds", "limit_seconds": self.config.data["runtime"]["agent_timeout_seconds"]}, source={"dispatch_id": Path(job).name, **({"task_id": task["id"]} if task else {})}))
+        # The supervisor records a timeout even when preparation used the full
+        # deadline and it can confirm that the CLI never started.
         observed_outcome = None
         def record_outcome(value):
             nonlocal observed_outcome
@@ -331,7 +351,7 @@ class CLIBackend:
                 on_outcome(value)
         try:
             code = run_process(argv, cwd, job / "process", stdin=prompt,
-                               timeout=remaining, env=env, on_start=on_start,
+                               timeout=timeout, env=env, on_start=on_start,
                                execution_deadline=parent_deadline, on_outcome=record_outcome,
                                checkpoint=interrupts.deliver if interrupts.active() else None)
         except (Exception, KeyboardInterrupt, SystemExit) as error:
@@ -463,7 +483,7 @@ class CLIBackend:
 
 class DemoBackend:
     """Explicit offline simulation, only used by the demo command and tests."""
-    def invoke(self, *, role, model, cwd, job, schema, prompt, run_path, on_start, task=None, kind=None, on_outcome=None):
+    def invoke(self, *, role, model, cwd, job, schema, prompt, run_path, on_start, call_limits, task=None, kind=None, on_outcome=None):
         ids = {k: schema["properties"][k]["enum"][0] for k in ("task_id", "dispatch_id")}
         # Runtime-keyed fields are filled from the delivered contract's keys.
         if role == "worker":

@@ -13,6 +13,17 @@ from unittest import mock
 
 import run_shards
 
+# exec preserves ignored dispositions. Set one in a separate process so the
+# unittest process and the subprocess launch machinery use their usual handlers.
+SET_LAUNCH_SIGINT = """\
+import os
+import signal
+import sys
+
+signal.signal(signal.SIGINT, getattr(signal, sys.argv[1]))
+os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+"""
+
 BASE_SUITE = {
     "fake_support.py": "VALUE = 3\n",
     "test_fake_alpha.py": '''
@@ -240,14 +251,61 @@ class ShardRunnerTests(unittest.TestCase):
                     name: {method: 40 if method.endswith(".test_first") else None for method in methods}})
 
     def copy_runner(self):
-        for name in ("run_shards.py", "git_isolation.py"):
+        for name in ("run_shards.py", "git_isolation.py", "launch_signals.py"):
             shutil.copyfile(run_shards.ROOT / "tests" / name, self.root / "tests" / name)
 
-    def run_probe_cli(self, args):
-        proc = subprocess.run([sys.executable, "tests/run_shards.py", "--out", str(self.out), *args],
+    def run_probe_cli(self, args, *, launch_sigint=None):
+        command = [sys.executable, "tests/run_shards.py", "--out", str(self.out), *args]
+        if launch_sigint is not None:
+            command = [sys.executable, "-c", SET_LAUNCH_SIGINT, launch_sigint, *command[1:]]
+        proc = subprocess.run(command,
                               cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads((self.out / "result.json").read_text())
+
+    def test_launch_signals_restores_ignored_sigint_and_preserves_a_custom_handler(self):
+        probe = """\
+import importlib
+import signal
+import sys
+
+assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+if sys.argv[1] == "custom":
+    def custom_handler(signum, frame):
+        pass
+    signal.signal(signal.SIGINT, custom_handler)
+    expected = custom_handler
+else:
+    expected = signal.default_int_handler
+importlib.import_module("launch_signals")
+assert signal.getsignal(signal.SIGINT) is expected
+"""
+        for handler in ("ignored", "custom"):
+            with self.subTest(handler=handler):
+                result = subprocess.run([sys.executable, "-c", SET_LAUNCH_SIGINT, "SIG_IGN", "-c", probe, handler],
+                                        cwd=Path(run_shards.__file__).parent, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_collection_and_shards_handle_sigint_after_an_ignored_launch(self):
+        self.write_suite({"test_fake_sigint.py": '''
+            import os
+            import signal
+            import unittest
+
+            with open("sigint-handlers", "a", encoding="utf-8") as evidence:
+                print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, file=evidence)
+
+            class Interrupt(unittest.TestCase):
+                def test_sigint(self):
+                    with self.assertRaises(KeyboardInterrupt):
+                        os.kill(os.getpid(), signal.SIGINT)
+        '''})
+        self.copy_runner()
+        result = self.run_probe_cli(["--shards", "1"], launch_sigint="SIG_IGN")
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["collected"], result["executed"], result["outcomes"]["passed"]), (1, 1, 1))
+        self.assertEqual((self.root / "sigint-handlers").read_text().splitlines(), ["True", "True"])
 
     def test_default_cli_accounts_for_a_skip_between_stderr_and_cleanup_output(self):
         self.write_suite({**BASE_SUITE, "test_fake_skips.py": '''
@@ -848,7 +906,6 @@ def load_tests(loader, tests, pattern):
         self.assertEqual(result["shards"][1]["exit"], 0)
 
     def test_interrupt_stops_shard_processes_and_their_children(self):
-        pids = self.base / "pids"
         self.write_suite({"test_fake_slow.py": '''
             import os
             import subprocess
@@ -865,11 +922,18 @@ def load_tests(loader, tests, pattern):
                     os.replace(target.with_suffix(".tmp"), target)
                     time.sleep(120)
         '''})
-        script = ("import sys, run_shards; from pathlib import Path; "
-                  "sys.exit(run_shards.main(sys.argv[2:], root=Path(sys.argv[1])))")
-        env = {**os.environ, "FAKE_SHARD_PIDS": str(pids), "PYTHONPATH": str(Path(run_shards.__file__).parent)}
-        runner = subprocess.Popen([sys.executable, "-c", script, str(self.root), "--shards", "1", "--out", str(self.out)],
-                                  env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        self.copy_runner()
+        for disposition in ("SIG_DFL", "SIG_IGN"):
+            with self.subTest(disposition=disposition):
+                self.check_shard_interrupt(disposition)
+
+    def check_shard_interrupt(self, disposition):
+        pids = self.base / f"{disposition}.pids"
+        out = self.base / disposition
+        env = {**os.environ, "FAKE_SHARD_PIDS": str(pids)}
+        runner = subprocess.Popen([sys.executable, "-c", SET_LAUNCH_SIGINT, disposition,
+                                   "tests/run_shards.py", "--shards", "1", "--out", str(out)],
+                                  cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True)
         leftovers = []
 
@@ -893,7 +957,7 @@ def load_tests(loader, tests, pattern):
         leftovers.extend((shard_pid, child_pid))
         runner.send_signal(signal.SIGINT)
         output, _ = runner.communicate(timeout=30)
-        self.assertNotEqual(runner.returncode, 0, output)
+        self.assertEqual(runner.returncode, 130, output)
         for pid in (shard_pid, child_pid):
             deadline = time.monotonic() + 10
             while True:
@@ -904,7 +968,7 @@ def load_tests(loader, tests, pattern):
                 self.assertLess(time.monotonic(), deadline, f"process {pid} survived the interrupt")
                 time.sleep(0.05)
         leftovers.clear()
-        self.assertFalse((self.out / "result.json").exists())
+        self.assertFalse((out / "result.json").exists())
 
 
 if __name__ == "__main__":

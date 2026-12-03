@@ -5,15 +5,20 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from harness.config import DEFAULTS
+from harness.config import Config, DEFAULTS
 from harness.context import (REVIEW_CONTEXT_CHARS, compact_feedback, compact_held_reviews, compact_review,
-                             compact_reviews, review_digest, review_view)
+                             prompt_json, review_digest, review_view)
 from harness import stops
 from harness.contracts import BASIS_KINDS, review_approved
-from harness.input_projection import project_dispositions
+from harness.input_projection import project_dispositions, review_positions
+from harness.packets import PacketBuilder
 from harness.util import HarnessError, dump, read_json, write_json
-from test_harness import RepoCase, ROOT, walk_exit
+from test_dispatch_local_keys import index_records
+from test_final_attempt_switch import before_judgment
+from test_harness import RepoCase, ROOT, approve_first_plan, run_cli, walk_exit, write_project_config
+from test_review_batches import interrupt_at_event
 from test_runtime_changes import ScriptedBackend, finding, review_output, revised, set_review, trigger_kind, validated_review
 from test_review_conflicts import accept_conflict
 
@@ -46,10 +51,8 @@ def identities(review):
     return [(item["id"], item["severity"], item["basis"]["kind"]) for item in review["findings"]]
 
 
-# One constrained budget for BoundedReviewLifecycleTests; longer shared role text (RULES, skills) raises its floor.
-# The largest prompt of the tests that keep it, the first worker's, measured on the merged tree: 27.7K with a 116- and
-# a 215-character temporary directory alike.
-CONSTRAINED_CONTEXT_CHARS = 29000
+# Keep room for shared role text while keeping the review and redo prompts constrained.
+CONSTRAINED_CONTEXT_CHARS = 34000
 # A rework of the maximum rejection comes close to the default context: each required row carries its finding's
 # statement whole. These budgets leave about 3% above the largest prompts, measured on the merged tree with a 116-
 # and a 215-character temporary directory: the task's rework worker 118.9K and 119.6K, the whole run's next final
@@ -96,12 +99,12 @@ class BoundedReviewLifecycleTests(RepoCase):
                 self.assert_full_evidence(packet["trigger"]["feedback"], rejected)
                 self.assertEqual(engine.run["accepted"], {})
             elif kwargs["role"] == "worker" and engine.run["attempts"]["greet"] == 2:
-                self.assert_full_evidence(packet["prior_reviews"][0], rejected)
-                self.assertTrue(packet["feedback"]["review_in_prior_reviews"])
+                self.assert_full_evidence(packet["latest_prior_review"], rejected)
+                self.assertTrue(packet["feedback"]["review_ref"])
                 with (kwargs["cwd"] / "hello.py").open("a") as file:
                     file.write("# correction reviewed in a fresh dispatch\n")
             elif kwargs["kind"] == "review" and count == 2:
-                self.assert_full_evidence(packet["prior_reviews"][0], rejected)
+                self.assert_full_evidence(packet["latest_prior_review"], rejected)
 
         self.config.data["runtime"]["context_chars"] = MAXIMUM_REWORK_CONTEXT_CHARS["review"]
         backend = ScriptedBackend(repair)
@@ -135,7 +138,7 @@ class BoundedReviewLifecycleTests(RepoCase):
                 with (kwargs["cwd"] / "hello.py").open("a") as file:
                     file.write("# whole-run correction independently reviewed\n")
             elif kwargs["kind"] == "final_review" and final_count == 2:
-                self.assert_full_evidence(packet["prior_reviews"][0], rejected)
+                self.assert_full_evidence(packet["latest_prior_review"], rejected)
 
         self.config.data["runtime"]["context_chars"] = MAXIMUM_REWORK_CONTEXT_CHARS["final_review"]
         backend = ScriptedBackend(repair)
@@ -200,27 +203,27 @@ class BoundedReviewLifecycleTests(RepoCase):
         self.assertLessEqual(max(sizes), CONSTRAINED_CONTEXT_CHARS)
 
 
+def reject_finals(case, rejections, long_dispositions=False):
+    def change(backend, kwargs, packet, result):
+        finals = sum(call["kind"] == "final_review" for call in backend.calls)
+        if kwargs["kind"] == "final_review" and finals <= rejections:
+            set_review(result, [{**finding(), "id": f"final{finals}-{i}"} for i in range(30)])
+            if long_dispositions:
+                for row in result.get("finding_dispositions", {}).values():
+                    row["evidence"] = ["Checked the whole-run candidate against this finding " * 6]
+        elif trigger_kind(kwargs, packet) == "final":
+            task = copy.deepcopy(packet["original_tasks"][0])
+            task.update(id=f"correct{finals}", depends_on=["greet"])
+            revised(result, packet, "Resolve final findings", new_tasks=[task])
+        elif kwargs["role"] == "worker" and kwargs["task"]["id"].startswith("correct"):
+            with (kwargs["cwd"] / "hello.py").open("a") as file:
+                file.write(f"# correction {finals}\n")
+    case.config.data["runtime"].update(max_attempts=10, max_final_rejections=rejections + 1)
+    backend = ScriptedBackend(change)
+    return backend, case.engine(backend)
+
 class RepeatedFinalRejectionTests(RepoCase):
     """A final excerpt reaches the correction worker inside the persisted decide trigger."""
-
-    def reject_finals(self, rejections, long_dispositions=False):
-        def change(backend, kwargs, packet, result):
-            finals = sum(call["kind"] == "final_review" for call in backend.calls)
-            if kwargs["kind"] == "final_review" and finals <= rejections:
-                set_review(result, [{**finding(), "id": f"final{finals}-{i}"} for i in range(30)])
-                if long_dispositions:
-                    for row in result.get("finding_dispositions", {}).values():
-                        row["evidence"] = ["Checked the whole-run candidate against this finding " * 6]
-            elif trigger_kind(kwargs, packet) == "final":
-                task = copy.deepcopy(packet["original_tasks"][0])
-                task.update(id=f"correct{finals}", depends_on=["greet"])
-                revised(result, packet, "Resolve final findings", new_tasks=[task])
-            elif kwargs["role"] == "worker" and kwargs["task"]["id"].startswith("correct"):
-                with (kwargs["cwd"] / "hello.py").open("a") as file:
-                    file.write(f"# correction {finals}\n")
-        self.config.data["runtime"]["max_attempts"] = 10
-        backend = ScriptedBackend(change)
-        return backend, self.engine(backend)
 
     def assert_bound_final_feedback(self, backend, engine, task_id):
         """The correction worker got the last rejection's excerpt, bound to the saved review."""
@@ -229,6 +232,9 @@ class RepeatedFinalRejectionTests(RepoCase):
         record = worker[0]["packet"]["feedback"]["trigger"]["final_review"]
         excerpt = record["review"]
         rejected = engine.run["final_history"][int(task_id.removeprefix("correct")) - 1]
+        self.assertNotIn("review_ref", record)
+        self.assertIn(rejected["review_source"]["dispatch_id"],
+                      [row["dispatch_id"] for row in index_records(worker[0]["packet"])])
         # The decide's excerpt reached the worker inside the saved trigger, its dispositions as identity rows: every
         # row was resolved, so none is inline and the counts hold them all.
         self.assertTrue(excerpt["details_truncated"])
@@ -241,7 +247,7 @@ class RepeatedFinalRejectionTests(RepoCase):
         self.assertEqual(identities(excerpt), identities(rejected["review"]))
 
     def test_three_full_final_rejections_dispatch_correction_then_review_ninety_findings_in_two_batches(self):
-        backend, engine = self.reject_finals(3)
+        backend, engine = reject_finals(self, 3)
         result = engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
         self.assert_bound_final_feedback(backend, engine, "correct3")
         self.assertIn("correct3", result["accepted"])
@@ -254,7 +260,7 @@ class RepeatedFinalRejectionTests(RepoCase):
         self.assertEqual((len(last["approved_batches"]), len(last["required_findings"])), (1, 30))
 
     def test_identity_only_final_excerpt_dispatches_correction_and_final_acceptance_completes(self):
-        backend, engine = self.reject_finals(2, long_dispositions=True)
+        backend, engine = reject_finals(self, 2, long_dispositions=True)
         result = engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
         self.assert_bound_final_feedback(backend, engine, "correct2")
         self.assertEqual(result["status"], "completed")
@@ -293,7 +299,7 @@ SHORT_TEMPORARY_DIRECTORY = "/tmp"
 
 
 class LongReworkContextTests(RepoCase):
-    """Rule 14: a long rework stays within a fixed context once earlier mappings leave prior_reviews."""
+    """Rule 14: a long rework stays within a fixed context once earlier mappings leave the inline history."""
 
     PINNED_TEMPORARY_DIRECTORY = frozenset({"test_fourteen_rounds_reach_approval_within_a_fixed_context"})
 
@@ -304,32 +310,38 @@ class LongReworkContextTests(RepoCase):
             tempfile.tempdir = SHORT_TEMPORARY_DIRECTORY
         super().setUp()
 
-    def rework(self, rejections, new=5, **fields):
+    def rework(self, rejections, new=5, *, reject_batch=None, before_result=None, **fields):
         """Every worker changes the candidate; the first ``rejections`` task reviews each report ``new`` findings
-        (``fields`` replace a long finding's others).
+        (``fields`` replace a long finding's others). ``reject_batch=(rejections, batch)`` adds one rejection in
+        the next candidate's specified batch.
 
         Returns the backend, the run and each dispatch kind's required_chars in dispatch order.
         """
         self.config.data["runtime"]["max_attempts"] = 30
         rejected = []
+        batches = 0
 
         def change(backend, kwargs, packet, result):
+            nonlocal batches
             if kwargs["role"] == "worker":
+                batches = 0
                 with (Path(kwargs["cwd"]) / "hello.py").open("a", encoding="utf-8") as stream:
                     stream.write(f"# rework {sum(call['role'] == 'worker' for call in backend.calls)}\n")
                 for claim in result.get("repair_claims", {}).values():
                     claim["summary"] = ("Added the guard to the second branch and a test that drives the "
                                         "rejected value through it; the first branch keeps its earlier fix.")
             elif kwargs["kind"] == "review":
+                batches += 1
                 for row in result.get("finding_dispositions", {}).values():
                     row["evidence"] = ["Re-read the changed handler: the guard now covers both branches and "
                                        "the new test drives the rejected value through the second branch.",
                                        "Verification output shows the new test passing on this candidate."]
-                if len(rejected) < rejections:
+                if len(rejected) < rejections or reject_batch == (len(rejected), batches):
                     rejected.append(True)
                     set_review(result, [long_finding(len(rejected), index, **fields) for index in range(new)],
                                summary="Changes requested. " * 20)
         backend = ScriptedBackend(change)
+        backend.before_result = before_result
         engine = self.engine(backend)
         result = engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
         chars = {}
@@ -338,6 +350,286 @@ class LongReworkContextTests(RepoCase):
                 report = read_json(engine.directory / "dispatches" / entry["id"] / "context-report.json")
                 chars.setdefault(entry["kind"], []).append(report["required_chars"])
         return backend, result, chars
+
+    def assert_review_row(self, row, record, *, batch=None):
+        item = record if batch is None else batch
+        expected = {**item["review_source"], "attempt": record["attempt"],
+                    "status": record.get("status") if batch is None else None,
+                    "diff_artifact": record["diff_artifact"], "verification": record["verification"]}
+        expected.update({key: record[key] for key in ("worker_source", "head") if key in record})
+        original = Path(expected["artifact"]).read_bytes()
+        self.assertEqual(hashlib.sha256(original).hexdigest(), expected["artifact_digest"])
+        dispositions = json.loads(original).get("finding_dispositions")
+        if dispositions is not None:
+            expected["dispositions"] = [
+                {**{key: required[key] for key in ("review_dispatch_id", "finding_index", "label")},
+                 **dispositions[required["key"]]}
+                for required in item["required_findings"]
+            ]
+        self.assertEqual(row, expected)
+
+    def test_nine_rounds_of_thirty_findings_bound_review_history_in_every_task_packet(self):
+        required_sizes, without_claims = [], []
+
+        def measure_review(backend, kwargs, packet):
+            if kwargs["kind"] == "review":
+                core = kwargs["prompt"].split("\n\nREFERENCE MEMORY", 1)[0]
+                required = json.loads(core)
+                required_sizes.append(len(core))
+                del required["packet"]["repair_claims"]
+                without_claims.append(len(prompt_json(required)))
+
+        backend, run, chars = self.rework(8, new=30, before_result=measure_review)
+        self.assertEqual((run["status"], run["attempts"]), ("completed", {"greet": 9}))
+        history = run["review_history"]["greet"]
+        self.assertEqual([record["attempt"] for record in history], [*range(1, 9), *[9] * 4])
+        self.assertEqual([review_approved(record["review"]) for record in history], [False] * 8 + [True] * 4)
+        dispatches = [entry for entry in run["dispatches"] if entry.get("invoked")
+                      and entry["role"] in {"commander", "worker", "reviewer"}]
+        self.assertEqual([entry["kind"] for entry in dispatches], [call["kind"] for call in backend.calls])
+        self.assertTrue(all(entry["status"] == "completed" for entry in dispatches))
+        for sizes in (chars["implement"][2:], chars["review"][2:9], chars["review"][9:]):
+            self.assertLessEqual(max(sizes) - min(sizes), 100, sizes)
+        self.assertEqual(len(chars["implement"]), 9)
+        self.assertEqual(len(chars["review"]), 12)
+        self.assertEqual(required_sizes, chars["review"])
+        self.assertLess(max(required_sizes), DEFAULTS["runtime"]["context_chars"])
+        reviews = [call["packet"] for call in backend.calls if call["kind"] == "review"]
+        self.assertEqual([len(packet["required_findings"]) for packet in reviews], [0, 30] + [60] * 10)
+        self.assertEqual([len(packet["repair_claims"]) for packet in reviews[-4:]], [30, 0, 0, 0])
+        # Only the first batch has findings the worker submitted claims for.
+        # Compare the remaining required context across all four batches.
+        review_sizes = without_claims[2:]
+        self.assertLessEqual(max(review_sizes) - min(review_sizes), 100, review_sizes)
+        workers = 0
+        judged = 0
+        for call, entry in zip(backend.calls, dispatches):
+            kind, packet = call["kind"], call["packet"]
+            with self.subTest(kind=kind, registered=judged):
+                self.assertNotIn("prior_reviews", packet)
+                held = [holder for holder, _ in review_positions(packet) if "review" in holder]
+                self.assertLessEqual(len(held), 1)
+                if kind in {"implement", "review", "decide"}:
+                    records = index_records(packet) if judged else []
+                    self.assertEqual(len(records), judged)
+                    if not judged:
+                        self.assertNotIn("prior_reviews_index", packet)
+                    else:
+                        index = packet["prior_reviews_index"]["input_index"]
+                        self.assertIn(packet["input_evidence_indexes"][index], entry["input_evidence"])
+                    for row, record in zip(records, history[:judged]):
+                        self.assert_review_row(row, record)
+                if kind == "implement":
+                    workers += 1
+                prior = packet.get("latest_prior_review")
+                if kind in {"implement", "review"} and workers > 1:
+                    previous = history[workers - 2]
+                    self.assertEqual(prior["review_source"], previous["review_source"])
+                    self.assertEqual(prior["batch_count"], 1)
+                    original = read_json(Path(previous["review_source"]["artifact"]))
+                    self.assertEqual(prior["review"]["review_content_sha256"], review_digest(original))
+                    self.assertEqual(prior["worker_source"], previous["worker_source"])
+                    self.assertEqual(prior["diff_artifact"], previous["diff_artifact"])
+                    self.assertEqual(prior["verification"], previous["verification"])
+                    if kind == "implement":
+                        self.assertEqual(packet["feedback"]["review_ref"],
+                                         {"dispatch_id": previous["review_source"]["dispatch_id"]})
+                        self.assertNotIn("review", packet["feedback"])
+                else:
+                    self.assertIsNone(prior)
+                    if kind == "decide":
+                        self.assertEqual(len(held), 1)
+                    elif kind == "final_review":
+                        self.assertNotIn("prior_reviews_index", packet)
+                if kind == "review":
+                    judged += 1
+        self.assertEqual(judged, len(history))
+
+    def test_rejection_in_the_third_batch_is_the_next_workers_latest_review(self):
+        backend, run, _ = self.rework(5, new=30, reject_batch=(5, 3))
+        self.assertEqual(run["status"], "completed")
+        history = run["review_history"]["greet"]
+        batches = [record for record in history if record["attempt"] == 6]
+        self.assertEqual(len(batches), 3)
+        self.assertEqual([review_approved(record["review"]) for record in batches], [True, True, False])
+        worker = [call["packet"] for call in backend.calls if call["role"] == "worker"][-1]
+        latest = worker["latest_prior_review"]
+        self.assertEqual((latest["review_source"], latest["batch_count"]), (batches[-1]["review_source"], 3))
+        records = index_records(worker)
+        self.assertEqual(len(records), 8)
+        for row, batch in zip(records[-3:], batches):
+            self.assert_review_row(row, batch)
+
+    def assert_damaged_history_stops(self, target, *, ledger_copy=False):
+        build = PacketBuilder.runtime_packet
+        observed = []
+        publishes = {}
+
+        def damage(builder, packet, *, role, kind, task_id):
+            run = builder.context.run
+            history = run["review_history"].get("greet", [])
+            if kind == target and len(history) >= 3 and not observed:
+                if kind == "review":
+                    self.assertEqual(run["pending_task"]["stage"], "reviewing")
+                elif kind == "final_review":
+                    self.assertIn("greet", run["accepted"])
+                indexes = builder.context.directory / "input-indexes"
+                publishes.update({path: path.read_bytes() for path in indexes.glob("*.json")})
+                observed.append((builder.context, len(run["dispatches"]), len(builder.context.backend.calls),
+                                 copy.deepcopy(run["review_receipts"])))
+                record = history[1]
+                if ledger_copy:
+                    record["review"]["summary"] += " changed in the ledger"
+                else:
+                    path = Path(record["review_source"]["artifact"])
+                    original = path.read_bytes()
+                    self.assertIn(b"Changes requested.", original)
+                    path.write_bytes(original.replace(b"Changes requested.", b"changes requested.", 1))
+            return build(builder, packet, role=role, kind=kind, task_id=task_id)
+
+        with patch.object(PacketBuilder, "runtime_packet", damage), self.assertRaises(HarnessError) as caught:
+            self.rework(3, new=30)
+        (context, dispatches, calls, receipts), = observed
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("evidence", "runtime_integrity"))
+        saved = read_json(context.directory / "state.json")
+        self.assertEqual(len(saved["dispatches"]), dispatches)
+        self.assertEqual(len(context.backend.calls), calls)
+        self.assertEqual(saved["review_receipts"], receipts)
+        self.assertEqual((saved["stop"]["kind"], saved["stop"]["reason"]), ("evidence", "runtime_integrity"))
+        self.assertEqual({path: path.read_bytes() for path in (context.directory / "input-indexes").glob("*.json")},
+                         publishes)
+
+    def test_old_original_corruption_stops_the_next_worker_packet(self):
+        self.assert_damaged_history_stops("implement")
+
+    def test_old_original_corruption_stops_the_pending_candidate_review_packet(self):
+        self.assert_damaged_history_stops("review")
+
+    def test_old_original_corruption_stops_the_whole_run_review_packet(self):
+        self.assert_damaged_history_stops("final_review")
+
+    def test_changed_ledger_review_copy_cannot_supply_the_excerpt(self):
+        self.assert_damaged_history_stops("review", ledger_copy=True)
+
+    def test_source_only_record_corruption_stops_before_a_new_whole_run_review(self):
+        def missing_summary(backend, kwargs, packet, result):
+            if kwargs["kind"] == "final_review":
+                result.pop("summary")
+
+        backend = ScriptedBackend(missing_summary)
+        engine = self.engine(backend)
+        with before_judgment(backend, 1), self.assertRaises(KeyboardInterrupt):
+            engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
+        hello = engine.worktree / "hello.py"
+        mode = hello.stat().st_mode & 0o777
+        hello.chmod(mode ^ 0o020)
+        resumed = self.engine(backend)
+        with interrupt_at_event(resumed, "final_attempt_left"), self.assertRaises(KeyboardInterrupt):
+            resumed.resume(engine.run["id"])
+        saved = read_json(engine.directory / "state.json")
+        invalidated, = saved["final_history"]
+        self.assertEqual(invalidated["status"], "invalidated")
+        self.assertNotIn("review", invalidated)
+        artifact = Path(invalidated["review_source"]["artifact"])
+        original = artifact.read_bytes()
+        artifact.write_bytes(original.replace(b"{", b" ", 1))
+        indexes = set((engine.directory / "input-indexes").glob("*.json"))
+        calls = len(backend.calls)
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(saved["id"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("evidence", "runtime_integrity"))
+        self.assertEqual(set((engine.directory / "input-indexes").glob("*.json")), indexes)
+        self.assertEqual(len(backend.calls), calls)
+        old, started = read_json(engine.directory / "state.json")["final_history"]
+        self.assertEqual(old, invalidated)
+        self.assertNotIn("review_source", started)
+
+    def test_final_index_includes_a_source_only_record_a_left_rejection_and_a_batch(self):
+        backend, engine = reject_finals(self, 4)
+        change = backend.change
+
+        def source_only_first(backend, kwargs, packet, result):
+            change(backend, kwargs, packet, result)
+            if kwargs["kind"] == "final_review" and sum(call["kind"] == "final_review" for call in backend.calls) == 1:
+                result.pop("summary")
+
+        backend.change = source_only_first
+        with before_judgment(backend, 1, 2):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
+            hello = engine.worktree / "hello.py"
+            initial_mode = hello.stat().st_mode & 0o777
+            # Permissions change the review snapshot while Git still reports a clean tree.
+            hello.chmod(initial_mode ^ 0o020)
+            with self.assertRaises(KeyboardInterrupt):
+                self.engine(backend).resume(engine.run["id"])
+            hello.chmod(initial_mode ^ 0o002)
+            run = self.engine(backend).resume(engine.run["id"])
+
+        self.assertEqual(run["status"], "completed")
+        history = run["final_history"]
+        self.assertEqual([record["status"] for record in history],
+                         ["invalidated", "left_rejected", "rejected", "rejected", "approved"])
+        self.assertNotIn("review", history[0])
+        batch, = history[-1]["approved_batches"]
+        calls = [call["packet"] for call in backend.calls if call["kind"] == "final_review"]
+        self.assertEqual([len(packet["required_findings"]) for packet in calls], [0, 0, 30, 60, 60, 30])
+        self.assertNotIn("prior_reviews_index", calls[0])
+        for count, packet in enumerate(calls):
+            rows = index_records(packet) if count else []
+            self.assertEqual(len(rows), count)
+            for row, record in zip(rows, history[:-1]):
+                self.assert_review_row(row, record)
+        self.assert_review_row(rows[-1], history[-1], batch=batch)
+        self.assertNotIn("dispositions", rows[0])
+        for packet in calls[-2:]:
+            latest = packet["latest_prior_review"]
+            self.assertEqual((latest["review_source"], latest["batch_count"]),
+                             (history[-2]["review_source"], 1))
+
+    def test_resume_between_batches_rebuilds_the_same_review_packet_from_the_ledger(self):
+        build = PacketBuilder.runtime_packet
+        projections = []
+        original_engine = self.engine
+        started = []
+
+        def remember(backend):
+            engine = original_engine(backend)
+            started.append((backend, engine))
+            return engine
+
+        def interrupt(builder, packet, *, role, kind, task_id):
+            built = build(builder, packet, role=role, kind=kind, task_id=task_id)
+            pending = builder.context.run.get("pending_task", {})
+            history = builder.context.run["review_history"].get("greet", [])
+            if kind == "review" and pending.get("attempt") == 4 and len(history) == 4:
+                projections.append(built)
+                if len(projections) == 1:
+                    raise KeyboardInterrupt()
+            return built
+
+        with patch.object(PacketBuilder, "runtime_packet", interrupt):
+            with patch.object(self, "engine", remember), self.assertRaises(KeyboardInterrupt):
+                self.rework(3, new=30)
+            backend, engine = started[0]
+            saved = read_json(engine.directory / "state.json")
+            self.assertEqual(saved["pending_task"]["stage"], "reviewing")
+            self.assertNotIn("prior_reviews", saved["pending_task"])
+            self.assertEqual(len(saved["review_history"]["greet"]), 4)
+            self.assertEqual(len(projections), 1)
+            called = len(backend.calls)
+            result = self.engine(backend).resume(saved["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(projections, [projections[0]] * 2)
+        self.assertEqual([call["kind"] for call in backend.calls[called:]], ["review", "final_review"])
+        resumed = backend.calls[called]["packet"]
+        prior = saved["review_history"]["greet"][-2]
+        self.assertEqual(resumed["latest_prior_review"]["review_source"], prior["review_source"])
+        self.assertEqual(resumed["prior_reviews_index"], projections[0]["prior_reviews_index"])
+        self.assertEqual(index_records(resumed)[-1]["dispatch_id"],
+                         saved["review_history"]["greet"][-1]["review_source"]["dispatch_id"])
 
     def test_fourteen_rounds_reach_approval_within_a_fixed_context(self):
         """T6-1: thirteen rejections of five long findings, then approval, at context_chars 100000."""
@@ -428,7 +720,7 @@ class RegisteredPlanCapacityTests(RepoCase):
         self.assertEqual((stop["kind"], stop["reason"]), ("budget", "proposal_capacity"))
         self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("budget", "proposal_capacity"))
         # The registered plan alone overflows the budget: the load is its history's, not the proposal's.
-        self.assertGreater(data["registered_plan_chars"], HISTORY_OVERFLOW_CONTEXT_CHARS)
+        self.assertGreater(data["baseline_chars"], HISTORY_OVERFLOW_CONTEXT_CHARS)
         self.assertGreater(data["required_chars"], HISTORY_OVERFLOW_CONTEXT_CHARS)
         # The second revision was judged once and kept: no redo, nothing invalid, its receipt and original stay.
         commanders = [call for call in backend.calls if call["role"] == "commander"]
@@ -451,9 +743,12 @@ class RegisteredPlanCapacityTests(RepoCase):
         self.assertEqual((len(backend.calls), again["commander_receipts"], again["plan_history"]),
                          (calls, held["commander_receipts"], held["plan_history"]))
 
-        # Raised: the listed plain resume lands that same original, and the run goes on to its final approval.
-        self.config.data["runtime"]["context_chars"] = 100000
-        after = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+        # The measured proposal value lands the original. The later final review needs more.
+        landed = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+                           expect_status="blocked", expect_code=3)
+        self.assertEqual(landed["stop"]["data"]["scope"], "dispatch")
+        self.assertIn("correct2", landed["accepted"])
+        after = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
                           expect_status="completed")
         self.assertEqual([call["role"] for call in backend.calls[calls:]].count("commander"), 0)
         self.assertEqual(read_json(Path(after["plan_history"][2]["artifact"]))["source"]["dispatch_id"],
@@ -489,7 +784,7 @@ class RegisteredPlanCapacityTests(RepoCase):
         stop, data = stop_fields(held)
         self.assertEqual((len(held[field]), stop["kind"], stop["reason"]), (1, "budget", "proposal_capacity"))
         self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("budget", "proposal_capacity"))
-        self.assertGreater(data["registered_plan_chars"], HISTORY_OVERFLOW_CONTEXT_CHARS)
+        self.assertGreater(data["baseline_chars"], HISTORY_OVERFLOW_CONTEXT_CHARS)
         receipt = held["commander_receipts"][DECIDE_KEY]
         original = Path(receipt["artifact"]).read_bytes()
 
@@ -505,9 +800,12 @@ class RegisteredPlanCapacityTests(RepoCase):
                          (calls, held["commander_receipts"], held["plan_history"], held[field]))
         self.assertEqual(Path(receipt["artifact"]).read_bytes(), original)
 
-        # Raised: the listed plain resume lands that same original without a commander call.
-        self.config.data["runtime"]["context_chars"] = 100000
-        after = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+        # The proposal exit lands the original. A separate capacity gate guards the later review.
+        landed = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+                           expect_status="blocked", expect_code=3)
+        self.assertEqual(landed["stop"]["data"]["scope"], "dispatch")
+        self.assertIn("correct2", landed["accepted"])
+        after = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
                           expect_status="completed")
         self.assertNotIn("commander", [call["role"] for call in backend.calls[calls:]])
         self.assertEqual(read_json(Path(after["plan_history"][2]["artifact"]))["source"]["dispatch_id"],
@@ -521,72 +819,129 @@ class RegisteredPlanCapacityTests(RepoCase):
     def test_an_operator_answer_on_record_replays_the_kept_revision_to_the_same_stop(self):
         self.assert_recorded_input_replays_the_kept_revision("operator")
 
-    def test_a_first_plan_over_the_budget_by_the_empty_plan_alone_is_still_invalid_and_redone(self):
-        """A first plan has no registered plan: its first judgment over the budget stays invalid output."""
+    def test_empty_plan_lower_bound_prevents_planning_until_raised(self):
         self.config.data["runtime"]["context_chars"] = FIXED_PART_OVERFLOW_CONTEXT_CHARS
-        self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": ["true", str(index)]} for index in range(100)]
-        self.config.validate(self.config.data)
+        self.config.data["verification"]["commands"] = [
+            {"cwd": ".", "argv": ["true", str(index)]} for index in range(100)
+        ]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaises(HarnessError) as caught:
-            engine.start("Implement greet")
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", pause_after_plan=True)
         held = read_json(engine.directory / "state.json")
         stop, data = stop_fields(held)
-        self.assertEqual((stop["kind"], stop["reason"], data.get("role")), ("invalid_output", "redo_exhausted", "commander"))
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("invalid_output", "redo_exhausted"))
-        self.assertNotIn("registered_plan_chars", data)
-        commanders = [call for call in backend.calls if call["role"] == "commander"]
-        self.assertEqual((len(backend.calls), len(commanders)), (2, 2))
-        self.assertIn("previous_invalid", commanders[1]["packet"])
-        entries = [d for d in held["dispatches"] if d["role"] == "commander"]
-        self.assertEqual([d["status"] for d in entries], ["invalid", "invalid"])
-        self.assertEqual(entries[1]["retry_of"], entries[0]["id"])
-        self.assertEqual((held["commander_receipts"], held["tasks"], held["plan_history"]), ({}, [], []))
+        self.assertEqual((stop["kind"], stop["reason"]), ("budget", "context_capacity"))
+        report = held["context_capacity"]
+        self.assertEqual(report["assumptions"]["tasks"], 0)
+        self.assertEqual(data, {
+            "limit_key": "context_chars", "limit": FIXED_PART_OVERFLOW_CONTEXT_CHARS,
+            "limit_value": report["required_chars"], "limit_basis": "required",
+            "required_chars": report["required_chars"], "scope": "final_review", "empty_plan": True,
+        })
+        self.assertEqual((held["plan_history"], held["dispatches"], backend.calls), ([], [], []))
+        code, errors = run_cli(self, backend, ["resume", held["id"], "--no-dispatch"])
+        self.assertEqual(code, 3, errors)
+        self.assertEqual(stop_fields(read_json(engine.directory / "state.json")), (stop, data))
+        self.assertEqual(backend.calls, [])
+
+        # The listed lower bound clears this gate. The returned plan adds
+        # context and still needs more room.
+        after = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
+                          expect_status="blocked", expect_code=3)
+        self.assertEqual(after["stop"]["reason"], "redo_exhausted")
+        self.assertEqual([call["role"] for call in backend.calls], ["commander"] * 2)
+        after = self.engine(backend).resume(held["id"], **self.raise_resume_limits(
+            {"context_chars": report["projected_chars"] + 20000}))
+        self.assertEqual(after["status"], "awaiting_approval")
+        self.assertEqual([call["role"] for call in backend.calls], ["commander"] * 3)
+
+    def test_worker_grants_added_before_first_judgment_make_empty_baseline_overflow(self):
+        project = write_project_config(self.repo)
+        self.config = Config.load(ROOT / "harness.toml", project)
+        self.config.data["runtime"]["context_chars"] = FIXED_PART_OVERFLOW_CONTEXT_CHARS
+        backend = ScriptedBackend()
+        engine = self.engine(backend)
+        with patch.object(engine.services.receipts, "finish_commander_receipt", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.start("Implement greet", pause_after_plan=True)
+        state_path = engine.directory / "state.json"
+        returned = read_json(state_path)
+        receipt, = returned["commander_receipts"].values()
+        original = Path(receipt["artifact"]).read_bytes()
+
+        write_project_config(self.repo, worker_commands=[
+            {"cwd": ".", "argv": ["true", str(index), "x" * 400]} for index in range(100)
+        ])
+        self.config = Config.load(ROOT / "harness.toml", project)
+        self.config.data["runtime"]["context_chars"] = FIXED_PART_OVERFLOW_CONTEXT_CHARS
+        resumed = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            resumed.resume(returned["id"], no_dispatch=True)
+        held = read_json(state_path)
+        stop, data = stop_fields(held)
+        self.assertEqual((stop["kind"], stop["reason"]), ("budget", "proposal_capacity"))
+        self.assertEqual(stop["source"]["dispatch_id"], receipt["dispatch_id"])
+        self.assertEqual(held["plan_history"], [])
+        self.assertGreater(data["required_chars"], data["baseline_chars"])
+        self.assertGreater(data["baseline_chars"], data["limit"])
+        self.assertEqual(held["dispatches"][0]["status"], "completed")
+        self.assertEqual(len(backend.calls), 1)
+
+        after = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+                          expect_status="awaiting_approval")
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(after["plan_history"], [])
+        self.assertEqual(after["stop"]["source"]["request_id"], stop["source"]["request_id"])
+        after = approve_first_plan(self.engine(backend), after["id"], no_dispatch=True)
+        self.assertEqual(after["commander_receipts"], {})
+        revision = read_json(Path(after["plan_history"][0]["artifact"]))
+        self.assertEqual(revision["source"]["dispatch_id"], receipt["dispatch_id"])
+        self.assertEqual(Path(receipt["artifact"]).read_bytes(), original)
 
 
 class BoundedReviewEvidenceTests(unittest.TestCase):
-    def test_changed_truncated_tail_is_not_deduplicated_or_hidden_by_later_approval(self):
-        first = maximum_review()
-        second = copy.deepcopy(first)
-        second["findings"][0]["evidence"][-1] = second["findings"][0]["evidence"][-1][:-1] + "Z"
-        history = [{"review": first, "artifact": "/run/first-review.json"},
-                   {"review": second, "artifact": "/run/second-review.json"},
-                   {"review": review_output(summary="Reviewed later candidate", approved_memory_keys=[]),
-                    "artifact": "/run/third-review.json"}]
-        before = copy.deepcopy(history)
-        compacted = compact_reviews(history)
-        self.assertEqual(history, before)
-        self.assertEqual([item["artifact"] for item in compacted], [item["artifact"] for item in history])
-        findings = [item for record in compacted for item in record["review"]["findings"]]
-        self.assertEqual(len(findings), 31)
-        self.assertEqual(sum(item["id"] == first["findings"][0]["id"] for item in findings), 2)
-        self.assertEqual(set(identities({"findings": findings})), set(identities(first)))
-        self.assertTrue(compacted[0]["review"]["details_truncated"])
-        self.assertTrue(compacted[1]["review"]["details_truncated"])
+    def test_each_retained_review_has_a_full_excerpt_budget(self):
+        review = maximum_review()
+        tail = copy.deepcopy(review)
+        tail["findings"][0]["evidence"][-1] = tail["findings"][0]["evidence"][-1][:-1] + "Z"
+        latest = {"review": review, "artifact": "/run/latest.json", "review_source": {"dispatch_id": "R1"}}
+        feedback = {"review": tail, "artifact": "/run/feedback.json", "review_dispatch_id": "R2"}
+        digests = {"R1": review_digest(review), "R2": review_digest(tail)}
+        projected = project_dispositions({"latest_prior_review": latest, "feedback": feedback}, {})
+        packet = compact_held_reviews(projected, digests)
+        for holder, original, dispatch in ((packet["latest_prior_review"], review, "R1"),
+                                           (packet["feedback"], tail, "R2")):
+            view = holder["review"]
+            self.assertEqual(view, compact_review(original, holder["artifact"], REVIEW_CONTEXT_CHARS,
+                                                  digest=digests[dispatch]))
+            self.assertEqual(identities(view), identities(original))
+            self.assertTrue(view["details_truncated"])
+        self.assertNotEqual(packet["latest_prior_review"]["review"]["review_content_sha256"],
+                            packet["feedback"]["review"]["review_content_sha256"])
 
     def test_feedback_deduplicates_a_review_by_its_dispatch_never_by_equal_content(self):
         """Design 1, 7.1 case 19: two dispatches that returned the same review are two reviews."""
         review = maximum_review()
-        history = compact_reviews([{"review": review, "artifact": "/run/review.json", "review_source": {"dispatch_id": "R1"}}])
+        latest = {"review": review, "artifact": "/run/review.json", "review_source": {"dispatch_id": "R1"}}
         feedback = {"final_review": {"review": review, "artifact": "/run/review.json", "review_source": {"dispatch_id": "R1"}}}
 
         def shown(value):
-            # A packet omits a feedback review its prior_reviews holds, once its reviews are checked, then bounds the rest.
-            projected = project_dispositions({"prior_reviews": history, "feedback": compact_feedback(value)}, {})
+            # Projection checks dispatch identity before replacing a review body.
+            projected = project_dispositions({"latest_prior_review": latest, "feedback": compact_feedback(value)}, {})
             return compact_held_reviews(projected, {"R1": review_digest(review), "R2": review_digest(review)})["feedback"]
         compacted = shown(feedback)
-        self.assertTrue(compacted["final_review"]["review_in_prior_reviews"])
+        self.assertEqual(compacted["final_review"]["review_ref"], {"dispatch_id": "R1"})
         other = copy.deepcopy(feedback)
         other["final_review"].update(artifact="/run/other.json", review_source={"dispatch_id": "R2"})
         compacted = shown(other)
         self.assertIn("review", compacted["final_review"])
-        self.assertNotIn("review_in_prior_reviews", compacted["final_review"])
+        self.assertNotIn("review_ref", compacted["final_review"])
         self.assertEqual(identities(compacted["final_review"]["review"]), identities(review))
         self.assertLess(len(dump(compacted)), 12000)
         # A task rejection names its dispatch beside its review.
         task = {"task_id": "greet", "review": review, "artifact": "/run/other.json", "review_dispatch_id": "R2"}
-        self.assertNotIn("review_in_prior_reviews", shown(task))
-        self.assertTrue(shown({**task, "review_dispatch_id": "R1"})["review_in_prior_reviews"])
+        self.assertNotIn("review_ref", shown(task))
+        self.assertEqual(shown({**task, "review_dispatch_id": "R1"})["review_ref"], {"dispatch_id": "R1"})
 
     def test_review_without_full_artifact_is_never_silently_truncated(self):
         review = maximum_review()

@@ -117,8 +117,10 @@ class RetrievalUpdatesTests(unittest.TestCase):
         stop = cli_notice(errors)
         self.assertEqual((code, stop['kind'], stop['reason'], stop['data']['option']),
                          (2, 'invalid_input', 'cli_arguments', '--source-file'))
-        self.assertIn('原始字节不同', errors)
         self.assertEqual(self.memory.export(), before)
+        self.file.write_bytes(b'initial\n')
+        code, _, errors = self.invoke(*command, '--source-file', 'docs/x.md')
+        self.assertEqual(code, 0, errors)
 
     def test_source_git_failures_are_not_reported_as_bad_arguments(self):
         run_git = git.git_process

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from harness.budgets import work_attempts
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -82,11 +82,15 @@ class DecisionLifecycleTests(RepoCase):
 
     def test_batch_stop_saves_every_answer_and_retries_idempotently_without_calls(self):
         engine, backend, paths = self.batch_handoff()
-        write_json(paths[1], dict(read_json(paths[1]), decision='stop'))
+        answer = dict(read_json(paths[1]), decision='stop')
+        write_json(paths[1], answer)
         calls = len(backend.calls)
         for unused in range(2):
-            with self.assertRaisesRegex(HarnessError, '操作者决定停止'):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run['id'], operator_decision=paths)
+            assert_stop(self, caught.exception, "operator_decision", "operator_stopped",
+                        data={"request_kind": "handoff"},
+                        source={"request_id": answer["request_id"], "task_id": answer["task_id"]})
             self.assertEqual(len(self.saved(engine)['operator_decisions']), 2)
             self.assertEqual(len(backend.calls), calls)
         write_json(paths[1], dict(read_json(paths[1]), decision='continue', summary='Explicitly continue'))
@@ -95,9 +99,11 @@ class DecisionLifecycleTests(RepoCase):
     def test_batch_save_failure_rolls_back_memory_and_restart_recovers(self):
         engine, backend, paths = self.batch_handoff()
         values, records = engine.services.decisions.prepare_operator_decisions(paths)
-        with patch.object(engine.context, 'save', side_effect=OSError('disk unavailable')):
-            with self.assertRaises(OSError):
+        failure = OSError('disk unavailable')
+        with patch.object(engine.context, 'save', side_effect=failure):
+            with self.assertRaises(OSError) as caught:
                 engine.services.decisions.commit_resume_inputs(records)
+        self.assertIs(caught.exception, failure)
         self.assertEqual(engine.run['operator_decisions'], [])
         self.assertEqual(self.saved(engine)['operator_decisions'], [])
         result = self.engine(backend).resume(engine.run['id'], operator_decision=paths)
@@ -263,8 +269,11 @@ class DecisionLifecycleTests(RepoCase):
         self.assertTrue(any(c['role'] == 'worker' and c['task_id'] == 'dependent' for c in backend.calls))
         before = (engine.directory / 'state.json').read_bytes()
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, 'stale after subsequent model invocation'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], operator_decision=self.response(engine, 'stop'))
+        assert_stop(self, caught.exception, "invalid_input", "stale_request",
+                    data={"option": "--operator-decision"},
+                    source={"request_id": self.saved(engine)["decision_requests"][0]["id"]})
         self.assertEqual((engine.directory / 'state.json').read_bytes(), before)
         self.assertEqual(len(backend.calls), calls)
 
@@ -313,15 +322,17 @@ class DecisionLifecycleTests(RepoCase):
         engine, backend = self.blocked()
         before = self.saved(engine)
         self.assertEqual((before['agent_dispatches'], work_attempts(before)), (1, {'greet': 0}))
-        with self.assertRaisesRegex(HarnessError, '模型派发次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], operator_decision=self.response(engine))
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "used": 1, "limit": 1})
         state = self.saved(engine)
         self.assertEqual(len(state['operator_decisions']), 1)
         self.assertEqual(state['attempts'], before['attempts'])
         self.assertEqual(state['agent_dispatches'], before['agent_dispatches'])
         self.assertEqual(len(backend.calls), 1)
-        self.config.data['runtime']['max_agent_dispatches'] = 200
-        result = self.engine(backend).resume(engine.run['id'])
+        result = self.engine(backend).resume(engine.run['id'],
+            **self.raise_resume_limits({'max_agent_dispatches': 200}))
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(result['attempts'], {'greet': 2})
         self.assertEqual(work_attempts(result), {'greet': 1})

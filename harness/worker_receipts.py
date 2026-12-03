@@ -11,7 +11,7 @@ from .contracts import judge_work, validate_work_core
 from .recovery import bound_result, evidence_path, returned_result_files, run_files, snapshot_digest
 from .services import RuntimeService
 from .state_files import StateFiles, StateReadError
-from .util import EvidenceError, HarnessError, json_bytes, write_json
+from .util import EvidenceError, HarnessError, json_bytes, same_json, write_json
 from .worker_returns import NO_WORKER_OUTPUT, inspect_return, validate_return_evidence, worker_evidence_files
 
 # Worker inputs live beside the dispatch as immutable files; the ledger keeps
@@ -545,6 +545,18 @@ def delivered_work_contract(run, directory, dispatch_id):
 
 
 @stops.reads_evidence
+def require_candidate_handoff(run, task_id, source, attempt, digest):
+    """Check that the sealed worker dispatch published this exact task candidate."""
+    matches = [entry for entry in run["dispatches"] if entry.get("id") == source["dispatch_id"]]
+    expected = {"snapshot_digest": digest, "artifact_digest": source["artifact_digest"]}
+    if (len(matches) != 1 or matches[0].get("role") != "worker"
+            or matches[0].get("kind") != "implement" or matches[0].get("task_id") != task_id
+            or matches[0].get("worker_receipt_consumed") != "pending_task"
+            or not same_json(matches[0].get("worker_receipt", {}).get("attempt"), attempt)
+            or not same_json(matches[0].get("candidate_handoff"), expected)):
+        raise HarnessError("审阅候选的 worker 来源与已绑定的交付不同；保留证据")
+
+
 def read_worker_source(context, task_id, source):
     """Authenticate a sealed worker result by its bound reference, then recheck its core contract.
 

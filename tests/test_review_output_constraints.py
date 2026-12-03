@@ -116,11 +116,11 @@ class ReviewOutputConstraintTests(unittest.TestCase):
     def test_approval_subset_uses_current_proposals_and_does_not_mutate_schema(self):
         schema = envelope(REVIEW, "implement", "dispatch-1")
         before = copy.deepcopy(schema)
-        provider_before = provider_schema(schema)
+        provider_before = provider_schema(schema, "claude")
         keys = ["storage.format", "storage.ttl"]
         constraints = {item["path"]: item for item in review_output_constraints(schema, keys, ["implement"], [])}
         self.assertEqual(schema, before)
-        self.assertEqual(provider_schema(schema), provider_before)
+        self.assertEqual(provider_schema(schema, "claude"), provider_before)
         approval = constraints["response.approved_memory_keys"]
         self.assertEqual(approval["subsetOf"], keys)
         self.assertEqual(approval["maxItems"], 8)

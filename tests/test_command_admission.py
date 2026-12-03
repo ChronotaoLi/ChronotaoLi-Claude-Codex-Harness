@@ -243,9 +243,11 @@ print('done')
 
     def test_broker_late_signal_restores_handlers_and_retains_committed_lifecycle(self):
         pending = signal.sigpending
+        wait = signal.sigwait
         exit_call = command_server.CallSignals.__exit__
         previous = {sig: signal.getsignal(sig) for sig in command_server.SIGNALS}
         writes = []
+        consumed = []
         injected = False
 
         def snapshot():
@@ -259,8 +261,13 @@ print('done')
             injected = True
             return observed
 
+        def consume(signals):
+            signum = wait(signals)
+            consumed.append(signum)
+            return signum
+
         def handoff(signals, *exc):
-            with patch.object(signal, 'sigpending', snapshot):
+            with patch.object(signal, 'sigpending', snapshot), patch.object(signal, 'sigwait', consume):
                 return exit_call(signals, *exc)
 
         def write(path, value):
@@ -269,9 +276,10 @@ print('done')
         arguments = {'command_id': command_id(self.command)}
         with patch.object(command_server.CallSignals, '__exit__', handoff), \
                 patch.object(command_server, 'write_json', side_effect=write), \
-                self.assertRaisesRegex(KeyboardInterrupt, f"Command broker signal {signal.SIGINT}"):
+                self.assertRaises(KeyboardInterrupt):
             self.broker.run_command(arguments)
         self.assertTrue(injected)
+        self.assertEqual(consumed, [signal.SIGINT])
         receipts = [path for path in writes if path.name == 'receipt.json']
         self.assertEqual(len(receipts), 1)
         self.assertNotIn(receipts[0].with_name('output.outcome.json'), writes)
@@ -344,7 +352,9 @@ class AdmissionLockTests(unittest.TestCase):
 
     COMMAND = {'cwd': '.', 'argv': [sys.executable, '-c', 'pass']}
     SCOPE = {'task_id': 'cleanup', 'allowed_paths': ['legacy/**']}
-    CALLS = (('run_command', {'command_id': command_id(COMMAND)}), ('delete_path', {'path': 'legacy/old.txt'}))
+    CALLS = (('run_command', {'command_id': command_id(COMMAND)}),
+             ('delete_path', {'path': 'legacy/old.txt'}),
+             ('delete_lines', {'path': 'legacy/old.txt', 'start_line': 1, 'end_line': 1, 'sha256': '0' * 64}))
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -362,11 +372,12 @@ class AdmissionLockTests(unittest.TestCase):
         job = self.root / 'dispatches' / name
         run_path = self.root / 'runs' / name / 'state.json'
         run_path.parent.mkdir(parents=True)
-        state = {'schema_version': RUN_SCHEMA_VERSION, 'status': 'running', 'worktree': str(self.root),
+        state = {'schema_version': RUN_SCHEMA_VERSION, 'status': 'running', 'base_commit': 'base', 'worktree': str(self.root),
                  'expected_head': 'head', 'worktree_binding': {'fixture': True},
                  'tasks': [{'id': 'cleanup', 'allowed_paths': ['legacy/**']}],
                  'dispatches': [{'id': name, 'role': 'worker', 'kind': 'implement', 'status': 'running', 'task_id': 'cleanup',
-                                 'invoked': True, 'command_directory': str(job / 'commands')}]}
+                                 'invoked': True, 'command_directory': str(job / 'commands'),
+                                 'call_limits': {'agent_timeout_seconds': 30, 'claude_max_turns': 10, 'verify_timeout_seconds': 5}}]}
         write_json(run_path, state)
         meta = create_manifest(self.config, self.root, job, run_path)
         return job, run_path, state, Broker(meta['artifact'], meta['artifact_digest'])
@@ -499,7 +510,7 @@ class AdmissionLockTests(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), b'untouched')
                     self.assertEqual(command_processes(job, state=self.root), [])
 
-    def test_a_busy_lock_and_a_failed_lock_open_refuse_both_tools(self):
+    def test_a_busy_lock_and_a_failed_lock_open_refuse_all_mutating_tools(self):
         job, broker = self.unbound('unavailable')
         with held_lock(job / ADMISSION_LOCK):
             for name, arguments in self.CALLS:
@@ -581,7 +592,7 @@ class AdmissionLockTests(unittest.TestCase):
                 self.refused_without_a_file(job, broker, *self.CALLS[1])
             self.assertEqual(opened, [run_path.name, run_path.name])
 
-    def test_worktree_ancestor_lookup_failure_refuses_both_tools(self):
+    def test_worktree_ancestor_lookup_failure_refuses_all_mutating_tools(self):
         job, broker = self.unbound('worktree-ancestor')
         original = Path.lstat
         lookups = []

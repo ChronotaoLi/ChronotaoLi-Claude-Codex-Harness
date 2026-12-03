@@ -384,13 +384,13 @@ class ResultReceipts(RuntimeService):
         recorded with the question, which grants that candidate nothing. Every
         other decision needs the bound snapshot and HEAD before it is judged.
 
-        Four classes of checks (spec-6 2.3): evidence failures stop and keep the
-        receipt; the original's contract depends on it and its frozen baseline
-        only, so it can fail only on the first judgment (then invalid output); a
-        proposal missing only scope is held; the final review's capacity is a
-        running condition: invalid on the first judgment unless a revision's
-        registered plan overflows too, else (and on a replay) a kept proposal. A
-        judged original's entry is ``completed`` while its receipt stays.
+        Evidence failures stop and keep the receipt. Contract failures and
+        ignored evidence paths are invalid output on the first judgment. Git
+        evidence admission runs only at that judgment. A proposal missing
+        only scope is held. Final review capacity overflow is invalid on the
+        first judgment unless the registered or empty baseline also overflows.
+        That case and overflow on replay keep the proposal. A judged
+        original's entry is ``completed`` while its receipt stays.
         """
         receipt = self.context.run["commander_receipts"][key]
         self.validate_terminal_capture(receipt)
@@ -410,8 +410,8 @@ class ResultReceipts(RuntimeService):
         packet = receipt["request"]["packet"]
         asked = (isinstance(result, dict) and result.get("action") == "ask"
                  and result.get("task_id") == entry["task_id"] and result.get("dispatch_id") == entry["id"])
-        if not asked and self.candidate_changed(receipt):
-            raise HarnessError("指挥期间或之后修改了代码/HEAD；原指挥结果不能用于当前快照", stop=stops.make("workspace_mismatch", "candidate_changed", source={"dispatch_id": entry["id"]}))
+        if not asked:
+            self.require_bound_candidate(receipt, entry["id"])
         if asked:
             payload = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
             try:
@@ -438,22 +438,28 @@ class ResultReceipts(RuntimeService):
                 raise self.record_invalid(key, error) from error
             if action == "revise":
                 original = proposed if not self.context.run["tasks"] else None
-                overflow = None if judged else planning.capacity_overflow(proposed, original)
-                if overflow and overflow[1] is None:
-                    # First judgment: a first plan, or a revision oversized beyond the registered plan, is invalid output, before any hold.
-                    raise self.record_invalid(key, planning.capacity_error(overflow[0]))
+                invalid = []
+                if not judged:
+                    # Local Git failures escape to the dispatcher's receipt error path.
+                    _, ignored_error = planning.ignored_evidence(proposed)
+                    if ignored_error:
+                        invalid.append(ignored_error)
+                    report, baseline = planning.proposal_capacity(proposed, original)
+                    if report["status"] == "required_overflow" and baseline is None:
+                        invalid.append(planning.capacity_error(report))
+                    if invalid:
+                        raise self.record_invalid(key, "；".join(invalid))
                 if gaps:
                     if not judged or "error" in entry:
                         self.judged(entry)
                     raise planning.hold_stop(receipt, payload, gaps, proposed)
                 if judged:
-                    overflow = planning.capacity_overflow(proposed, original)
-                if overflow:
-                    # Kept on a replay, and on a first judgment when the registered plan overflows the same
-                    # records too: no redo of the commander's output removes that load.
+                    report, baseline = planning.proposal_capacity(proposed, original)
+                self.services.packets.record_final_context(report)
+                if report["status"] == "required_overflow":
                     if not judged:
                         self.judged(entry)
-                    raise planning.capacity_hold(receipt, *overflow)
+                    raise planning.capacity_hold(receipt, report, baseline)
         entry["status"] = "completed"
         entry.pop("error", None)
         self.context.save()
@@ -497,6 +503,13 @@ class ResultReceipts(RuntimeService):
         """Whether HEAD or the candidate snapshot differs from the one the call was bound to."""
         return (git.head(self.context.worktree, binding=self.context.run["worktree_binding"]) != self.context.run["expected_head"]
                 or snapshot_digest(self.context.snapshot()) != receipt["snapshot_digest"])
+
+    def require_bound_candidate(self, receipt, dispatch_id):
+        if self.candidate_changed(receipt):
+            raise HarnessError(
+                f"指挥决定回执绑定的候选（snapshot_digest={receipt['snapshot_digest']}）或 HEAD 已改变；"
+                "恢复原候选后普通 resume，持有的提案可扩大范围或退回；也可保留证据后 abandon",
+                stop=stops.make("workspace_mismatch", "candidate_changed", source={"dispatch_id": dispatch_id}))
 
     def finish_review_receipt(self, key):
         """Judge a returned review, under the contract its dispatch froze, without treating unvalidated JSON as approval."""

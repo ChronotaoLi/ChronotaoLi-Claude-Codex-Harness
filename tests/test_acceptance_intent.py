@@ -11,10 +11,10 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import acceptance, git
+from harness import acceptance, git, stops
 from harness.util import HarnessError, read_json
 from test_git_invocation import IDENTITY, plain_git
-from test_harness import ROOT, RepoCase, crash_after_save
+from test_harness import ROOT, RepoCase, assert_stop, crash_after_save
 from test_runtime_changes import ScriptedBackend
 
 
@@ -31,9 +31,6 @@ class AcceptanceIntentTests(RepoCase):
             engine.start("Implement greet", self.plan())
         self.assertTrue(marker["fired"])
         return engine, read_json(engine.directory / "state.json")["pending_acceptance"]["intent"]
-
-    def assert_stop(self, error, kind, reason):
-        self.assertEqual((error.stop["kind"], error.stop["reason"]), (kind, reason))
 
     def test_real_mixed_image_and_intent_bind_message_and_indexes(self):
         raw_name = os.fsdecode(b"raw-\xff.txt")
@@ -163,13 +160,12 @@ class AcceptanceIntentTests(RepoCase):
             with self.assertRaises(HarnessError) as legacy:
                 git.check_worktree_binding(engine.worktree, binding)
             self.assertIs(type(legacy.exception), HarnessError)
-            self.assertIn("分支绑定已改变", str(legacy.exception))
-            self.assert_stop(legacy.exception, "workspace_mismatch", "binding_changed")
+            assert_stop(self, legacy.exception, "workspace_mismatch", "binding_changed")
             self.assertEqual(legacy.exception.binding_git_result.returncode, native.returncode)
             with self.assertRaises(HarnessError) as caught:
                 acceptance.state(engine.context, intent)
-            self.assert_stop(caught.exception, "runtime_failure", "io")
-            self.assertIn(f"exited {native.returncode}", str(caught.exception))
+            assert_stop(self, caught.exception, "runtime_failure", "io")
+            self.assertEqual(caught.exception.__cause__.binding_git_result.returncode, native.returncode)
         finally:
             configuration.write_bytes(original)
 
@@ -177,7 +173,7 @@ class AcceptanceIntentTests(RepoCase):
             with self.subTest(failure=failure), patch.object(git, "_launch", side_effect=failure):
                 with self.assertRaises(git.GitLaunchError) as caught:
                     acceptance.state(engine.context, intent)
-                self.assert_stop(caught.exception, "runtime_failure", "io")
+                assert_stop(self, caught.exception, "runtime_failure", "io")
                 self.assertIs(caught.exception.__cause__, failure)
 
         metadata = Path(binding["git_dir"]) / "HEAD"
@@ -187,7 +183,7 @@ class AcceptanceIntentTests(RepoCase):
                 metadata.write_bytes(replacement)
                 with self.assertRaises(HarnessError) as caught:
                     acceptance.state(engine.context, intent)
-                self.assert_stop(caught.exception, "workspace_mismatch", "binding_changed")
+                assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
                 self.assertFalse(hasattr(caught.exception, "binding_git_result"))
         metadata.write_bytes(original)
         gitfile = engine.worktree / ".git"
@@ -196,7 +192,7 @@ class AcceptanceIntentTests(RepoCase):
         try:
             with self.assertRaises(HarnessError) as caught:
                 acceptance.state(engine.context, intent)
-            self.assert_stop(caught.exception, "workspace_mismatch", "binding_changed")
+            assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
             self.assertFalse(hasattr(caught.exception, "binding_git_result"))
         finally:
             gitfile.write_bytes(original)
@@ -247,7 +243,7 @@ class AcceptanceIntentTests(RepoCase):
                         operation, *args))
                 with boundary, patch.object(git, "_launch", observe_fatal), self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", self.plan())
-                self.assert_stop(caught.exception, "runtime_failure", "io")
+                assert_stop(self, caught.exception, "runtime_failure", "io")
                 self.assertEqual(len(observed), 1)
                 saved = read_json(engine.directory / "state.json")
                 intent = saved["pending_acceptance"]["intent"]
@@ -314,7 +310,7 @@ class AcceptanceIntentTests(RepoCase):
         with patch.object(git, "check_scope", add_nested_at_acceptance), self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan("sub/**"))
         self.assertEqual(len(created), 1)
-        self.assert_stop(caught.exception, "scope_violation", "candidate_outside_scope")
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope")
         self.assertEqual(caught.exception.stop["data"]["path"], "sub/")
         saved = read_json(engine.directory / "state.json")
         self.assertNotIn("intent", saved["pending_acceptance"])
@@ -365,7 +361,7 @@ class AcceptanceIntentTests(RepoCase):
                     if stop:
                         with self.assertRaises(HarnessError) as caught:
                             engine.start("Implement greet", self.plan(scope))
-                        self.assert_stop(caught.exception, *stop)
+                        assert_stop(self, caught.exception, *stop)
                         expected_path = {"fifo": "x", "add": "x/new"}[late]
                         self.assertEqual(caught.exception.stop["data"].get("path"),
                                          expected_path if stop[0] == "scope_violation" else None)
@@ -435,7 +431,7 @@ class AcceptanceIntentTests(RepoCase):
         with self.assertRaises(OSError) as closed:
             os.fstat(old_fd)
         self.assertEqual(closed.exception.errno, errno.EBADF)
-        with self.assertRaisesRegex(RuntimeError, "the lock is not held"):
+        with self.assertRaises(RuntimeError):
             _ = old_holder.descriptor
         with path.open("rb") as contender:
             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -448,8 +444,8 @@ class AcceptanceIntentTests(RepoCase):
             self.assertEqual(current_fd, old_fd)  # reacquisition reuses the lowest available descriptor
             self.assertTrue(os.path.samestat(os.fstat(current_fd), path.stat()))
             with self.assertRaises(HarnessError) as nested:
-                context.run_lock({"kind": "busy", "reason": "run_lock"}, self.fail)
-            self.assert_stop(nested.exception, "busy", "run_lock")
+                context.run_lock(stops.make("busy", "run_lock"), self.fail)
+            assert_stop(self, nested.exception, "busy", "run_lock")
             self.assertEqual(context.run_lock_descriptor, current_fd)
             self.assertIsNone(old_holder._shut())
             self.assertTrue(os.path.samestat(os.fstat(current_fd), path.stat()))

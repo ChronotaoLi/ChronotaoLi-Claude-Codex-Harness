@@ -1950,7 +1950,7 @@ MIGRATED = {
     "memory.py": [
         # Repository identity, provenance files outside state and the SQLite connection.
         ("__init__", "resolve"), ("_check_proposals", "resolve"), ("_source_hash", "read_bytes"),
-        ("_source_ledger", "resolve"), ("_source_ledger", "resolve"), ("_source_path", "is_file"),
+        ("source_status", "resolve"), ("source_status", "resolve"), ("_source_path", "is_file"),
         ("_source_path", "resolve"), ("_source_path", "stat"), ("_staleness", "resolve"),
         ("bind_source_files", "is_symlink"), ("bind_source_files", "read_bytes"),
         ("bind_source_files", "resolve"), ("connect", "resolve"), ("validate_proposals", "resolve"),
@@ -1970,12 +1970,14 @@ MIGRATED = {
         ("_safe", "lstat"), ("create_manifest", "resolve"), ("create_manifest", "os.stat"),
         ("create_manifest", "os.open"), ("_open_root", "open"), ("_openat", "os.open"),
         ("_lstatat", "os.stat"), ("_chain_change", "os.stat"), ("_fsync_directory", "os.open"),
+        ("_replace_lines", "os.open"),  # Exclusive write-only staging relative to the call directory fd.
     ],
     "cleanup.py": [
         ("_canonical", "is_symlink"), ("_canonical", "resolve"), ("common_dir", "resolve"),
         ("_check_missing_binding", "resolve"),
         ("_clean_worktree", "exists"), ("_clean_worktree", "exists"), ("_clean_worktree", "exists"),
-        ("_clean_worktree", "exists"), ("_clean_worktree", "exists"), ("_clean_worktree", "is_symlink"),
+        ("_clean_worktree", "exists"), ("_clean_worktree", "is_symlink"),
+        ("_worktree_removed", "lstat"),  # Check the checkout and Git admin paths for reappearance.
     ],
     "workspace_inputs.py": [
         ("_parent", "os.open"), ("_directories", "os.open"), ("_identity", "os.open"), ("_identity", "stat"),

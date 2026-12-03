@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend, decided, finding, revised, set_review, trigger_kind, update
 
 
@@ -31,8 +31,11 @@ class DispatchReplanTests(RepoCase):
         backend = self.backend()
         engine = self.engine(backend)
         original = self.plan()
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=greet"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", original)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "findings_open": True},
+                    source={"task_id": "greet", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(sum(engine.run["attempts"].values()), 1)
         self.assertEqual(engine.run["original_tasks"], original["tasks"])
         self.assertEqual(engine.run["tasks"], original["tasks"])
@@ -42,24 +45,34 @@ class DispatchReplanTests(RepoCase):
         self.assertEqual([c["kind"] for c in backend.calls], ["implement", "review", "decide"])
         calls = copy.deepcopy(backend.calls)
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                        data={"request_kind": "commander", "findings_open": True},
+                        source={"task_id": "greet", "request_id": engine.run["decision_requests"][-1]["id"]})
         self.assertEqual(backend.calls, calls)
 
     def test_continue_answer_does_not_force_an_infeasible_worker_or_change_acceptance(self):
         backend = self.backend(operator=True)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "worker", "findings_open": False},
+                    source={"task_id": "greet"})
         request = engine.run["decision_requests"][0]
         answer = self.repo / "choice.json"
         write_json(answer, {"schema_version": 1, "request_id": request["id"], "task_id": "greet",
                             "decision": "continue", "summary": "Continue without changing acceptance"})
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], operator_decision=answer)
+        saved = read_json(engine.directory / "state.json")
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "findings_open": False},
+                    source={"task_id": "greet", "request_id": saved["decision_requests"][-1]["id"]})
         self.assertEqual(sum(c["role"] == "worker" for c in backend.calls), 1)
         self.assertEqual(engine.run["tasks"], self.plan()["tasks"])
-        self.assertEqual(read_json(engine.directory / "state.json")["decision_requests"][-1]["kind"], "commander")
+        self.assertEqual(saved["decision_requests"][-1]["kind"], "commander")
 
     def test_interruption_after_decide_result_reuses_same_receipt(self):
         backend = self.backend()
@@ -70,8 +83,11 @@ class DispatchReplanTests(RepoCase):
                 raise KeyboardInterrupt()
         with patch("harness.dispatch.write_json", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", self.plan())
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander", "findings_open": True},
+                    source={"task_id": "greet"})
         self.assertEqual([c["kind"] for c in backend.calls], ["implement", "review", "decide"])
 
     def test_revision_can_resolve_prerequisite_then_accept_original_task(self):
@@ -92,8 +108,11 @@ class DispatchReplanTests(RepoCase):
                 result.pop("action")
         backend = ScriptedBackend(omit_action)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "commander"},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"]})
         # One worker ran under the deterministic first directive; the selection
         # without an action was invalid, redone once, and never became a route.
         self.assertEqual([c["kind"] for c in backend.calls], ["implement", "review", "decide", "decide"])
@@ -104,8 +123,12 @@ class DispatchReplanTests(RepoCase):
                             for d in selections))
         saved = read_json(engine.directory / "state.json")
         self.assertNotIn("commander:decide:run", saved["commander_receipts"])
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
-            self.engine(backend).resume(engine.run["id"])
+        resumed = self.engine(backend)
+        with self.assertRaises(HarnessError) as caught:
+            resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "commander"},
+                    source={"dispatch_id": resumed.run["dispatches"][-1]["id"]})
         self.assertEqual([c["kind"] for c in backend.calls][4:], ["decide", "decide"])
         self.assertEqual(read_json(engine.directory / "state.json")["attempts"], {"greet": 1})
 

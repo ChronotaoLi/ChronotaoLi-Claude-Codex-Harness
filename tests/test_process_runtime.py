@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from harness import interrupts
+import launch_signals
+from harness import interrupts, util
 from harness.process_runtime import ProcessSupervisor
 from harness.util import HarnessError, ProcessStartError, ProcessTimeout, read_json, run_process
 
@@ -114,34 +116,56 @@ class ProcessRuntimeTests(unittest.TestCase):
                 self.assertEqual(polls, [7, 7] if timeout_race else [7])
 
     def test_absolute_deadline_wins_over_wait_checkpoint(self):
-        checks = []
+        steps = []
         waits = []
+        now = 100.0
+        deadline = now + .25
+        remaining = 1 / 32
+        finishing = False
         wait = subprocess.Popen.wait
+        finish = ProcessSupervisor.finish
 
         def wait_slice(process, timeout=None):
+            nonlocal now
+            if finishing:
+                return wait(process, timeout=timeout)
+            steps.append("wait")
             waits.append(timeout)
-            return wait(process, timeout=timeout)
+            try:
+                return wait(process, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                now += timeout
+                raise
+
+        def finish_process(supervisor, primary=None):
+            nonlocal finishing
+            finishing = True
+            return finish(supervisor, primary)
 
         def checkpoint():
-            checks.append(time.monotonic())
-            if len(checks) > 1:
-                raise KeyboardInterrupt("pending during final slice")
+            if steps:
+                self.fail("checkpoint ran after the final wait slice")
+            steps.append("checkpoint")
 
         def started(pid):
-            # Leave less than a full slice in the original execution budget.
-            time.sleep(max(0, deadline - time.monotonic() - .04))
+            nonlocal now
+            steps.append("started")
+            now = deadline - remaining
 
-        deadline = time.monotonic() + .25
-        with patch.object(subprocess.Popen, "wait", wait_slice):
+        # The supervisor and subprocess keep their real clocks for signal and reap.
+        with (patch.object(util, "time", SimpleNamespace(monotonic=lambda: now)),
+              patch.object(subprocess.Popen, "wait", wait_slice),
+              patch.object(ProcessSupervisor, "finish", finish_process)):
             with self.assertRaises(ProcessTimeout) as caught:
                 self.invoke("import time; time.sleep(10)", timeout=10, execution_deadline=deadline,
                             checkpoint=checkpoint, on_start=started)
-        self.assertEqual(len(checks), 1)
-        (final_slice,) = waits
-        self.assertGreater(final_slice, 0)
-        self.assertLess(final_slice, .1)
-        self.assertEqual(caught.exception.outcome.termination_reason, "timeout")
-        self.assertTrue(caught.exception.outcome.exit_confirmed)
+        self.assertEqual(steps, ["checkpoint", "started", "wait"])
+        self.assertEqual(waits, [remaining])
+        outcome = caught.exception.outcome
+        self.assertEqual(outcome.termination_reason, "timeout")
+        self.assertIn("sigterm", outcome.cleanup_actions)
+        self.assertIn(outcome.exit_code, (-signal.SIGTERM, -signal.SIGKILL))
+        self.assertTrue(outcome.exit_confirmed)
 
     def test_wait_without_checkpoint_throttles_heartbeat_and_keeps_timeout(self):
         stream = io.StringIO()
@@ -280,14 +304,16 @@ class ProcessRuntimeTests(unittest.TestCase):
     def test_receipt_failure_is_not_success(self):
         from harness.util import write_json
         calls = []
+        failure = OSError('receipt fault')
         def fault(path, value):
             calls.append(value)
             if len(calls) == 3:
-                raise OSError('receipt fault')
+                raise failure
             return write_json(path, value)
         with patch('harness.util.write_json', side_effect=fault):
-            with self.assertRaisesRegex(OSError, 'receipt fault') as caught:
+            with self.assertRaises(OSError) as caught:
                 self.invoke('pass')
+        self.assertIs(caught.exception, failure)
         self.assertEqual(caught.exception.outcome.exit_code, 0)
         self.assertFalse(caught.exception.outcome.evidence_complete)
 
@@ -415,24 +441,28 @@ while not os.path.exists(sys.argv[2]):
         self.assertNotIn('sigterm', outcome.cleanup_actions)
 
     def test_intent_failure_prevents_start(self):
-        with patch('harness.util.write_json', side_effect=OSError('intent fault')), \
+        failure = OSError('intent fault')
+        with patch('harness.util.write_json', side_effect=failure), \
                 patch('harness.util.subprocess.Popen') as popen:
-            with self.assertRaisesRegex(OSError, 'intent fault'):
+            with self.assertRaises(OSError) as caught:
                 self.invoke('pass')
+        self.assertIs(caught.exception, failure)
         popen.assert_not_called()
 
     def test_pid_persistence_failure_still_cleans_started_child(self):
         from harness.util import write_json
         calls = []
         outcomes = []
+        failure = OSError('pid fault')
         def fault(path, value):
             calls.append(value)
             if len(calls) == 2:
-                raise OSError('pid fault')
+                raise failure
             return write_json(path, value)
         with patch('harness.util.write_json', side_effect=fault):
-            with self.assertRaisesRegex(OSError, 'pid fault') as caught:
+            with self.assertRaises(OSError) as caught:
                 self.invoke('import time; time.sleep(30)', on_outcome=outcomes.append)
+        self.assertIs(caught.exception, failure)
         self.assertTrue(caught.exception.outcome.started)
         self.assertTrue(caught.exception.outcome.exit_confirmed)
         self.assertFalse(caught.exception.outcome.evidence_complete)

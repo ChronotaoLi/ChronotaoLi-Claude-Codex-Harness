@@ -4,23 +4,24 @@ from __future__ import annotations
 import sys
 from copy import deepcopy
 
-from . import git, git_query, rework, stops, task_constraints
+from . import finding_waivers, git, git_query, rework, stops, task_constraints
 from .commands import command_id
 from .context import (
-    capacity_report, compact_checks, compact_held_reviews, compact_plan, compact_reviews, field_size_report,
+    capacity_report, compact_checks, compact_held_reviews, compact_plan, field_size_report, latest_review_view,
     instruction_file_changes,
 )
 from .contracts import (envelope, output_constraints, quotable_tasks, received_constraints, review_output_constraints,
                         review_schema, with_keys)
 from .path_evidence import project_paths
-from .input_projection import (inline_complete, project_commands, project_dispositions, project_history,
-                               project_review_dispositions, review_positions)
+from .input_projection import (project_commands, project_dispositions, project_history,
+                               project_review_index, review_positions)
 from .services import RuntimeService
 from .shared import read_skill, skills_catalog
 from .util import HarnessError
 from .verification_plan import build_verification_plan, project_finding_sources, verification_role_view, recent_costs
 from .continuation import packet as continuation_packet
-from .review_progress import entries, repair_findings, required_findings, verify_history, with_statements
+from .review_progress import (STATEMENT, bound_deduction, entries, repair_findings, required_findings, review_items,
+                              series_key, validate_review_source, verify_history, with_statements)
 from .recovery import run_files, snapshot_digest
 
 
@@ -32,7 +33,7 @@ def review_constraints(contract, kind, packet):
 
 def _reviewed(record):
     """Whether a whole-run record view holds review content: a review is registered with it, never after a failed verification."""
-    return isinstance(record, dict) and not {"review", "review_in_prior_reviews", "review_source",
+    return isinstance(record, dict) and not {"review", "review_ref", "review_source",
                                              "required_findings"}.isdisjoint(record)
 
 
@@ -47,7 +48,7 @@ def _feedback_histories(feedback):
     found = set()
     while isinstance(feedback, dict):
         tid = feedback.get("task_id")
-        if isinstance(tid, str) and not {"review", "review_in_prior_reviews", "acceptance"}.isdisjoint(feedback):
+        if isinstance(tid, str) and not {"review", "review_ref", "acceptance"}.isdisjoint(feedback):
             found.add((tid, False))
         if _reviewed(feedback.get("final_review")):
             found.add(("final", True))
@@ -67,7 +68,7 @@ def _feedback_histories(feedback):
 def carried_histories(run, packet):
     """The review histories a task-level packet holds content of: (task ID, False) for a task's, ("final", True) for the whole run's.
 
-    Its own history's positions (prior_reviews, recovery, required_findings) are built
+    Its own history's positions (latest_prior_review, recovery, required_findings) are built
     from its task. The positions that can hold another history's are its feedback, saved
     by an earlier call, and each dependency's summary, which the dependency's approving
     review wrote; each is read from its own source fields. A value elsewhere that
@@ -92,18 +93,18 @@ class PacketBuilder(RuntimeService):
         return compact_plan(self.context.run["original_tasks"], self.context.run["tasks"])
 
     def final_review_packet(self, *, checks, diff_artifact, changed_paths, ignored_paths,
-                            tasks=None, original_tasks=None, history=None, required=None):
+                            tasks=None, original_tasks=None, required=None):
         """Build the shared final-review evidence before runtime projections.
 
         Callers supply only the evidence available at their stage. Capacity
         preflight uses empty future evidence; final acceptance supplies the
-        verified artifacts and excludes its active attempt from history.
+        verified artifacts. History is projected after authentication.
         """
         tasks = self.context.run["tasks"] if tasks is None else tasks
         original_tasks = self.context.run["original_tasks"] if original_tasks is None else original_tasks
-        history = self.context.run.get("final_history", []) if history is None else history
         if required is None:
             # Capacity preflight; a final review passes its saved mapping instead.
+            history = self.context.run.get("final_history", [])
             required = required_findings(
                 self.context.run, "final", snapshot_digest(self.context.snapshot()), files=run_files(self.context),
                 whole_run=True, records=history) if entries(history, whole_run=True) else []
@@ -115,17 +116,12 @@ class PacketBuilder(RuntimeService):
             "instruction_file_changes": instruction_file_changes(changed_paths),
             "ignored_paths": ignored_paths,
             "tool_constraints": self.tool_constraints(),
-            "prior_reviews": compact_reviews([item for item in history if item["status"] != "running"]),
             "required_findings": required,
         }
 
     def role_input(self, *, role, kind, task_id, schema, dispatch_id, packet, task=None):
         """Construct the same mandatory role envelope for dispatch and estimates."""
-        # Task IDs key the constraint map, so one may spell a path evidence field; it holds no paths.
-        constraints = packet.get("task_constraints")
-        packet = project_paths({**packet, "task_constraints": {}} if constraints else packet, self.context.directory)
-        if constraints:
-            packet = {**packet, "task_constraints": deepcopy(constraints)}
+        packet = project_paths(packet, self.context.directory)
         packet = project_commands(packet, self.context.directory)
         # A worker's runtime-keyed repair_claims follow the required findings
         # computed into this packet; a reviewer's schema arrives already keyed
@@ -159,7 +155,7 @@ class PacketBuilder(RuntimeService):
         """Preflight a candidate plan without consuming a dispatch or rejecting estimates.
 
         Required size excludes unknown future summaries/output/path lengths and
-        the revisable, count-dependent decision projection and unaccepted tasks' constraints. The
+        the revisable decision and finding waiver projections and unaccepted tasks' constraints. The
         projection reserves bounded summaries, output excerpts and generous paths;
         only the required lower bound can establish that a plan cannot fit.
         """
@@ -184,6 +180,14 @@ class PacketBuilder(RuntimeService):
         # so their current projection cannot establish a hard future lower bound.
         for field in ("operator_decisions", "operator_decision_index"):
             required["packet"].pop(field, None)
+        # Charge the actual inline waivers and their index in the estimate alone.
+        required_packet = required["packet"]
+        required_packet.pop("finding_waivers", None)
+        if (waiver_index := required_packet.pop("finding_waivers_index", None)) is not None:
+            indexes = required_packet["input_evidence_indexes"]
+            indexes.pop(waiver_index["input_index"])
+            if not indexes:
+                required_packet.pop("input_evidence_indexes")
         # So can an unaccepted task's constraint; an accepted task's last record no longer changes.
         frozen = {tid: value for tid, value in required["packet"].pop("task_constraints", {}).items()
                   if tid in self.context.run["accepted"]}
@@ -192,11 +196,12 @@ class PacketBuilder(RuntimeService):
         # The operator refs the bound permits are those records alone.
         required["output_constraints"] = review_constraints(contract, "final_review", required["packet"])
         packet = projected["packet"]
-        limits = self.context.config.data["runtime"]
+        limits = self.context.limits()
         # Include a UUID-sized suffix as a reserve for distinct recovery artifacts.
         # A task's raw invocation count may pass max_attempts through exempt waits,
         # but every invocation is also a model dispatch.
-        suffix = f"{max(limits['max_attempts'], limits['max_agent_dispatches'])}-{dispatch_id}"
+        dispatch_limit = limits.value("max_agent_dispatches")
+        suffix = f"{dispatch_limit}-{dispatch_id}"
         for task in tasks:
             if task["id"] not in packet["accepted"]:
                 folder = self.context.directory / "verification" / "tasks" / task["id"] / suffix
@@ -208,7 +213,7 @@ class PacketBuilder(RuntimeService):
         # A generous attempt number for the projected artifact path length: no
         # separate final-attempt limit exists, so use the larger of the dispatch
         # limit and the next recorded attempt.
-        final_suffix = f"{max(limits['max_agent_dispatches'], len(self.context.run.get('final_history', [])) + 1)}-{dispatch_id}"
+        final_suffix = f"{max(dispatch_limit, len(self.context.run.get('final_history', [])) + 1)}-{dispatch_id}"
         final_folder = self.context.directory / "verification" / "final" / final_suffix
         packet["diff_artifact"] = str(final_folder / "change.diff")
         # Reserve the listing's bound: 100 entries whose JSON list stays within 8 KiB.
@@ -217,7 +222,7 @@ class PacketBuilder(RuntimeService):
         for index, check in enumerate(packet["verification"]):
             check.update(stdout="x" * 250, stderr="x" * 250,
                          log=str(final_folder / f"check-{index}"), output_truncated=True)
-        report = capacity_report(required, projected, limits["context_chars"])
+        report = capacity_report(required, projected, limits.value("context_chars"))
         # The three largest required packet fields name what an oversized plan must shrink.
         sizes = [row for row in field_size_report(required["packet"]) if len(row["path"]) == 1]
         report["largest_fields"] = [{"field": str(row["path"][0]), "chars": row["chars"]}
@@ -226,7 +231,8 @@ class PacketBuilder(RuntimeService):
             "pending_summary_chars": 600, "verification_output_chars_per_command": 500,
             "verification_commands": len(checks), "tasks": len(tasks),
             "includes_existing_review_history": True, "includes_future_review_history": False,
-            "decisions_in_projection_only": True, "final_checkpoints_index_only": True,
+            "decisions_in_projection_only": True, "finding_waivers_in_projection_only": True,
+            "final_checkpoints_index_only": True,
             "ignored_paths_bytes": git.IGNORED_LIMIT_BYTES, "projection_is_guarantee": False,
         }
         return report
@@ -238,6 +244,7 @@ class PacketBuilder(RuntimeService):
                 "command_execution": {"worker_only": True, "tool": "mcp__harness_commands__run_command",
                                       "list_tool": "mcp__harness_commands__list_commands",
                                       "delete_tool": "mcp__harness_commands__delete_path",
+                                      "delete_lines_tool": "mcp__harness_commands__delete_lines",
                                       "worker_command_ids": [command_id(c) for c in self.context.config.data["permissions"]["worker_commands"]],
                                       "verification_command_ids": [command_id(c) for c in self.context.config.data["verification"]["commands"]]},
                 "file_tools": ["mcp__harness__json_check", "mcp__harness__file_sha256", "mcp__harness__file_diff"]}
@@ -247,7 +254,7 @@ class PacketBuilder(RuntimeService):
         return {"head": self.context.run["expected_head"],
                 "clean": git.clean(self.context.worktree, binding=self.context.run["worktree_binding"])}
 
-    def verified_histories(self, packet, *, role, kind, task_id):
+    def verified_histories(self, packet, *, role, kind, task_id, project_candidates=True):
         """The read-only traversal of the review histories a call's packet projects or carries content of.
 
         Returns the call's scope (None for a run-level view) and each traversed history's Fold: a
@@ -264,27 +271,54 @@ class PacketBuilder(RuntimeService):
         # every source authenticated, every saved mapping and approval checked.
         histories = [tid for tid in run.get("review_history", {}) if scope is None or tid == scope]
         carried = set() if scope is None else carried_histories(run, packet)
-        folds = {tid: verify_history(run, tid, files=files) for tid in run.get("review_history", {})
+        folds = {tid: verify_history(run, tid, files=files, index=project_candidates) for tid in run.get("review_history", {})
                  if tid in histories or (tid, False) in carried}
-        whole = (verify_history(run, "final", files=files, whole_run=True)
+        whole = (verify_history(run, "final", files=files, whole_run=True, index=project_candidates)
                  if scope is None or ("final", True) in carried else None)
         return scope, folds, whole
+
+    def finding_waiver_rows(self, *, role, kind, task_id, folds, whole):
+        """Applicable rows with their statements from admitted source reviews."""
+        run = self.context.run
+        rows = finding_waivers.packet_order(run, finding_waivers.applicable(run, role, kind, task_id))
+        if not rows:
+            return []
+        files = run_files(self.context)
+        if whole is None and any(row["scope"] == "final" for row in rows):
+            whole = verify_history(run, "final", files=files, whole_run=True, index=False)
+        histories = {**folds, "final": whole}
+        sources = {scope: {step.entry["review_source"]["dispatch_id"]: step.entry
+                           for step in histories[scope].steps if step.admissible}
+                   for scope in {row["scope"] for row in rows} if histories.get(scope) is not None}
+        result, originals = [], {}
+        for row in rows:
+            scope = row["scope"]
+            history = histories.get(scope)
+            findings = []
+            for identity in row["findings"]:
+                ident, index = identity["review_dispatch_id"], identity["finding_index"]
+                key = ident, index
+                if history is None or key not in history.issues:
+                    raise HarnessError("问题裁定未指向已认证的阻断问题；保留证据",
+                                       stop=stops.make("evidence", "runtime_integrity",
+                                                       source={"dispatch_id": ident}))
+                if ident not in originals:
+                    originals[ident] = validate_review_source(
+                        run, scope, sources[scope][ident], files=files,
+                        kind="final_review" if scope == "final" else "review")
+                statement = originals[ident]["findings"][index]
+                findings.append({**identity, "label": statement["id"], **{
+                    field: deepcopy(statement[field]) for field in STATEMENT}})
+            result.append({field: row[field] for field in ("id", "scope", "reason", "artifact", "artifact_digest")}
+                          | {"findings": findings})
+        return result
 
     def runtime_packet(self, packet, *, role, kind, task_id):
         """The packet a role receives, projected from the one its caller built.
 
-        Each past review it holds, a prior_reviews entry or one nested in its feedback or decide trigger, is
-        taken in this order. 1. Authentication: the traversals (verified_histories) check every entry of the
-        histories it holds against its original; every review it holds must name its dispatch, and one held with
-        dispositions a dispatch they keyed. 2. Deduplication: a feedback review prior_reviews holds is omitted by
-        its dispatch, whatever its shape, its body neither read nor copied; a review left without a review's shape
-        is damaged evidence. 3. Projection: dispositions become the keyed rows (project_dispositions, steps 1 to 3).
-        4. Compaction: each review left is kept whole or excerpted by its size as sent, after projection and with
-        its review_content_sha256 (compact_held_reviews). 5. Digest: that field, bound as compaction measures it,
-        is the digest authentication took of the original (Fold.digests), never one of a ledger copy, a feedback
-        object or a saved projection such as pending_task's prior_reviews. The caller prepared the packet from
-        ledger copies before step 1 (compact_reviews, compact_feedback): a copy it could not read is damaged
-        evidence too, and the digest field it wrote holds only a digest's length.
+        Authenticate the complete histories before selecting one latest review. Deduplicate nested
+        reviews by the inline dispatch, project dispositions, then bound each retained review using
+        its authenticated digest. The complete fold also supplies index rows for the current series.
         """
         if role == "commander":
             packet = {**packet, "workspace": self.workspace_facts()}
@@ -302,9 +336,42 @@ class PacketBuilder(RuntimeService):
             packet = {**packet, "required_findings": repair_findings(self.context.run, task_id, files=run_files(self.context))}
         scope, folds, whole = self.verified_histories(packet, role=role, kind=kind, task_id=task_id)
         checked = whole if scope is None else folds.get(scope)
+        if role != "commander" and checked is not None:
+            whole_run = kind == "final_review"
+            current = None
+            if whole_run and checked.history and checked.history[-1]["status"] == "running":
+                current = checked.history[-1]
+            elif kind == "review":
+                pending = self.context.run.get("pending_task")
+                if pending is not None and pending["task_id"] == task_id:
+                    current = pending
+            current_key = (series_key(current, (current.get("snapshot_digest"), checked.deduction_key))
+                           if current is not None else None)
+            counts = {}
+            latest = None
+            for record, items in review_items(checked.history, checked.steps, whole_run):
+                for item, step in items:
+                    if step is None:
+                        source = item["review_source"]
+                        waiver_ids, _ = bound_deduction(self.context.run, "final" if whole_run else scope,
+                                                        source["dispatch_id"])
+                        round_key = source["snapshot_digest"], waiver_ids
+                    else:
+                        round_key = step.round_key
+                    key = series_key(record, round_key)
+                    counts[key] = counts.get(key, 0) + 1
+                    if current is None or key != current_key:
+                        latest = record, item, key
+            if latest is not None:
+                record, item, key = latest
+                ident = item["review_source"]["dispatch_id"]
+                row = next(row for row in checked.review_records if row["dispatch_id"] == ident)
+                candidate = {field: row[field] for field in ("diff_artifact", "verification", "worker_source", "head")
+                             if field in row}
+                packet = {**packet, "latest_prior_review": latest_review_view(record, item, counts[key], candidate=candidate)}
         traversed = {**{(tid, False): fold for tid, fold in folds.items()},
                      **({("final", True): whole} if whole is not None else {})}
-        owners = {record["dispatch_id"]: history for history, fold in traversed.items() for record in fold.keyed}
+        owners = {record["dispatch_id"]: history for history, fold in traversed.items() for record in fold.review_records}
         # Keys never leave their dispatch: every past disposition becomes an identity row of this traversal.
         packet = project_dispositions(
             packet, {record["dispatch_id"]: record for fold in traversed.values() for record in fold.keyed})
@@ -325,31 +392,28 @@ class PacketBuilder(RuntimeService):
                 packet = {**packet, "task_constraints": constraints}
         elif (constraint := task_constraints.current(self.context.run, scope)) is not None:
             packet = {**packet, "task_constraint": constraint}
-        # Stale authority is refused before this packet publishes any review or rework index (the
+        waivers = self.finding_waiver_rows(role=role, kind=kind, task_id=task_id, folds=folds, whole=whole)
+        # Stale authority is refused before this packet publishes any waiver, review or rework index (the
         # continuation projection above may already have written its own).
         self.context.store.check_current()
+        packet = finding_waivers.project_packet(packet, waivers, self.context.directory)
         reworked = rework.subject(self.context.run, packet, role=role, task_id=task_id, whole=whole)
-        # The index covers the histories this packet shows: its own with prior_reviews, each one a review it holds
-        # with dispositions belongs to, and the one a commander's rework reads, whose latest evidence is read back
-        # there; batch by batch, in the order the run dispatched their reviews. The full ledger decides, not
-        # prior_reviews: a review packet's may predate its candidate's earlier batches, and a whole-run one omits
-        # its current attempt. Publish when any of those dispositions is not shown inline, or when the rework cuts a
-        # latest evidence, whatever is inline: it is read back there.
-        shown = [owners[ident] for holder, ident in review_positions(packet) if "dispositions" in holder.get("review", {})]
-        own = ([("final", True) if scope is None else (scope, False)]
-               if "prior_reviews" in packet and checked is not None else [])
-        read = [reworked] if role == "commander" and reworked in traversed else []
+        shown = {owners[ident] for _, ident in review_positions(packet) if isinstance(ident, str) and ident in owners}
+        # Include the role's own history, every history whose review it holds, and the commander's rework.
+        # The traversals also check histories that supply only summaries or gate facts.
+        if role != "commander":
+            shown.add(("final", True) if scope is None else (scope, False))
+        elif reworked is not None:
+            shown.add(reworked)
         order = {entry["id"]: index for index, entry in enumerate(self.context.run["dispatches"])}
-        records = sorted((record for history in dict.fromkeys([*own, *shown, *read]) for record in traversed[history].keyed),
+        records = sorted((record for history in shown if history in traversed
+                          for record in traversed[history].review_records),
                          key=lambda record: order[record["dispatch_id"]])
-        complete = inline_complete(packet)
-        # From this traversal's Fold, after the five steps: an entry it could not authenticate stopped it above.
-        view, indexes, cut = (rework.packet_rework(self.context.run, reworked, traversed.get(reworked), role=role,
-                                                   limit=self.context.config.data["runtime"]["max_attempts"],
-                                                   directory=self.context.directory)
-                              if reworked is not None else (None, {}, False))
-        if cut or any(record["dispatch_id"] not in complete for record in records):
-            packet = project_review_dispositions(packet, self.context.directory, records)
+        view, indexes, _ = (rework.packet_rework(self.context.run, reworked, traversed.get(reworked), role=role,
+                                                 limits=self.context.limits(),
+                                                 directory=self.context.directory)
+                            if reworked is not None else (None, {}, False))
+        packet = project_review_index(packet, self.context.directory, records)
         if indexes:
             packet = {**packet, "input_evidence_indexes": {**packet.get("input_evidence_indexes", {}), **indexes}}
         if view is not None:
@@ -361,16 +425,27 @@ class PacketBuilder(RuntimeService):
         packet = self.services.decisions.decision_packet(packet, role=role, kind=kind, task_id=task_id)
         return self.services.progress.progress_packet(packet, role=role, kind=kind, task_id=task_id)
 
-    def preflight_final_context(self, tasks=None, original_tasks=None):
-        report = self.final_context_capacity(tasks, original_tasks)
+    def record_final_context(self, report):
         if report != self.context.run.get("context_capacity"):
             self.context.run["context_capacity"] = report
             self.context.save()
             self.context.event("final_context_preflight", report=report)
-        if report["status"] == "required_overflow":
-            fields = "、".join(f"{row['field']} {row['chars']}" for row in report["largest_fields"])
-            raise HarnessError(f"计划的整体审阅必要上下文 {report['required_chars']} 字符超过预算 "
-                               f"{report['budget_chars']}；最大的字段：{fields}；请增加 context_chars 后恢复，尚未派发 worker", stop=stops.make("budget", "context_capacity", data={"config_key": "runtime.context_chars", "required_chars": report["required_chars"], "budget_chars": report["budget_chars"], "scope": "final_review"}))
         if report["status"] == "projected_overflow":
             print(f"[harness] 整体审阅预计上下文 {report['projected_chars']} 字符，超过预算 "
                   f"{report['budget_chars']}；建议提前增加 context_chars。此估计不保证后续历史容量。", file=sys.stderr, flush=True)
+
+    def preflight_final_context(self, tasks=None, original_tasks=None, *, empty_plan=False):
+        report = self.final_context_capacity(tasks, original_tasks)
+        self.record_final_context(report)
+        if report["status"] == "required_overflow":
+            fields = "、".join(f"{row['field']} {row['chars']}" for row in report["largest_fields"])
+            data = {**stops.limit_data("context_chars", report["budget_chars"], "required",
+                                       report["required_chars"]),
+                    "required_chars": report["required_chars"], "scope": "final_review"}
+            detail = "尚未派发 worker"
+            if empty_plan:
+                data["empty_plan"] = True
+                detail = "尚未派发规划；计划本身还会增加必要上下文"
+            raise HarnessError(f"计划的整体审阅必要上下文 {report['required_chars']} 字符超过预算 "
+                               f"{report['budget_chars']}；最大的字段：{fields}；{detail}",
+                               stop=stops.make("budget", "context_capacity", data=data))

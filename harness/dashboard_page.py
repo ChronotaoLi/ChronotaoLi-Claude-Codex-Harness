@@ -844,20 +844,18 @@ APP_JS = r""""use strict";
     return parts.length ? el("div", "item-sub", parts.join(" · ")) : null;
   }
 
-  // Names the setting that satisfies a continuation request. The gate refuses a kind it does not know, so an
-  // unrecognized request only lists both keys to check, and a budget whose seconds the worker request contract
-  // refuses (a whole number from 1 to MAX_REQUEST_SECONDS) names no target.
-  function continuationHint(request) {
+  // Show the applicable grant or limit only when the request has a recognized kind and a usable target.
+  function continuationHint(request, runId) {
     var kind = request ? request.kind : null;
     if (kind === "commands") { return "在目标仓库的 .harness/project.toml 的 permissions.worker_commands 追加请求的精确命令（目录与 argv）后普通 resume 继续；需要先修正时可拒绝该请求。"; }
     if (kind === "budget") {
       var seconds = request.minimum_timeout_seconds;
       if (Number.isInteger(seconds) && seconds > 0 && seconds <= MAX_REQUEST_SECONDS) {
-        return "把 runtime.agent_timeout_seconds 提高到至少 " + seconds + " 秒后普通 resume 继续（目标仓库的 .harness/project.toml 写了这个键时以它为准）；需要先修正时可拒绝该请求。";
+        return "运行 resume " + runId + " --limit agent_timeout_seconds=" + seconds + " 继续；需要先修正时可拒绝该请求。";
       }
-      return "请求所需的时限不可用（minimum_timeout_seconds 不是有效秒数），无法给出 runtime.agent_timeout_seconds 的目标值；可对照上面的请求原文核对这个键（目标仓库的 .harness/project.toml 写了这个键时以它为准）。";
+      return "请求所需的时限不可用；请核对请求原文的 minimum_timeout_seconds，再确定 agent_timeout_seconds 的目标值。";
     }
-    return "续作请求的类型或内容无法识别；可核对目标仓库的 .harness/project.toml 中的 permissions.worker_commands 与 runtime.agent_timeout_seconds。";
+    return "续作请求的类型或内容无法识别。请核对保存的请求，再决定是否拒绝该请求。";
   }
 
   // Only what needs the operator now; a recorded quota wait, the rework record and call errors are shown where they belong.
@@ -883,12 +881,23 @@ APP_JS = r""""use strict";
       add("warn", "运行已中断", [notice("不会自动继续，需要显式恢复。")]);
     }
     if (run.status === "paused") { add("warn", "运行已暂停", [notice("不会自动继续，需要显式恢复。")]); }
+    var pendingPlan = summary.pending_plan;
+    if (pendingPlan) {
+      var planRows = pendingPlan.error
+        ? [notice("待定首版不可用：" + pendingPlan.error, "error-text")]
+        : [line("item-sub", pendingPlan.kind === "supplied" ? "供给计划" : "指挥计划", " · 请求 ",
+          mono(pendingPlan.request_id), pendingPlan.approved ? " · 已登记批准" : null),
+          pendingPlan.reason ? notice(pendingPlan.reason) : null,
+          longText("plan:" + pendingPlan.request_id, JSON.stringify(pendingPlan.tasks, null, 2), TEXT_EXCERPT)];
+      add(pendingPlan.error ? "warn" : "info", "待定首版计划", planRows.filter(function (node) { return node !== null; }));
+    }
     if (run.status === "awaiting_approval") {
       var bounds = summary.scope;
       add("warn", "计划等待批准", [notice("普通恢复不会批准计划。"),
         bounds ? notice(bounds.declared ? "范围边界：" + bounds.entries.join("、") +
           "；计划模式是否在边界内见 status 的 scope_summary（分组只做导航）" : "范围边界未声明：首版计划不受边界约束", "hint") : null,
-        resumeHint(data.id, "--approve-plan")].filter(function (node) { return node !== null; }));
+        pendingPlan && !pendingPlan.error
+          ? resumeHint(data.id, "--approve-plan " + pendingPlan.request_id) : null].filter(function (node) { return node !== null; }));
     }
     (summary.pending_decisions || []).forEach(function (item, index) {
       add("warn", "等待操作者决定" + (item.task_id ? "：" + item.task_id : ""), [
@@ -916,7 +925,7 @@ APP_JS = r""""use strict";
       add("warn", cont.state === "revision_pending" ? "续作请求已拒绝，等待修订" : "worker 请求续作授权", [
         line("item-sub", "任务 " + show(cont.task_id) + " · 状态 " + show(cont.state)),
         cont.request ? longText("continuation:request", JSON.stringify(cont.request), TEXT_EXCERPT) : null,
-        cont.state === "revision_pending" ? null : notice(continuationHint(cont.request), "hint"),
+        cont.state === "revision_pending" ? null : notice(continuationHint(cont.request, data.id), "hint"),
         cont.state === "revision_pending" ? null : resumeHint(data.id, "--reject-request FILE")]);
     }
     items.sort(function (a, b) { return (a.tone === "bad" ? 0 : 1) - (b.tone === "bad" ? 0 : 1); });
@@ -1092,6 +1101,29 @@ APP_JS = r""""use strict";
     box.appendChild(ul);
     return box;
   }
+  function findingStatement(row) {
+    var item = el("li");
+    attr(item, "data-finding", show(row.review_dispatch_id) + "#" + show(row.finding_index));
+    item.appendChild(line("item-head", mono(row.label), mono(row.location)));
+    item.appendChild(el("p", "excerpt", excerpt(row.message)));
+    item.appendChild(line("item-sub", idMono(row.review_dispatch_id), " #", show(row.finding_index)));
+    return item;
+  }
+  function waivedRework(record) {
+    var rows = objects(record.findings).filter(function (row) { return row.status === "waived"; });
+    if (!rows.length) { return null; }
+    var box = el("div");
+    attr(box, "data-rework-waived", rows.length);
+    box.appendChild(el("p", null, "已裁定的问题：" + rows.length + " 条"));
+    var list = el("ul", "items");
+    rows.forEach(function (row) {
+      var item = findingStatement(row);
+      item.appendChild(line("item-sub", "裁定 ", idMono(row.waiver_id)));
+      list.appendChild(item);
+    });
+    box.appendChild(list);
+    return box;
+  }
   function newBlocking(row) {
     var kinds = row.new_by_basis && typeof row.new_by_basis === "object" ? row.new_by_basis : {};
     var parts = Object.keys(kinds).map(function (kind) { return kind + " " + show(kinds[kind]); });
@@ -1125,15 +1157,19 @@ APP_JS = r""""use strict";
       "（剩余 " + show(budget.remaining) + "）"));
     box.appendChild(reworkSizes(attempts));
     box.appendChild(reworkFindings(record, attempts));
+    var waived = waivedRework(record);
+    if (waived) { box.appendChild(waived); }
     box.appendChild(attemptTable("rework-task:" + id, attempts, ["尝试", "规模", "相对变化", "新阻断（按出处）", "解决", "重开",
-      "仍 open", "未判定", "结论", "指挥决定"], function (row) {
+      "仍 open", "未判定", "结论", "指挥决定", "已裁定"], function (row) {
       var size = sizeOf(row), change = row.change && typeof row.change === "object" ? row.change : null;
       var decision = row.decision && typeof row.decision === "object" ? row.decision : null;
-      return [show(row.attempt) + (row.exempt ? "（豁免）" : ""), size ? lines(size) + " · " + fmtBytes(size.diff_bytes) : "无候选测量",
+      var interrupted = !row.exempt && (row.termination_reason === "cancelled" || row.termination_reason === "interrupted");
+      return [show(row.attempt) + (row.exempt ? "（豁免）" : interrupted ? " · 这次调用期间 Harness 被中断（已计一次）" : ""), size ? lines(size) + " · " + fmtBytes(size.diff_bytes) : "无候选测量",
         change ? "相对第 " + show(change.from_attempt) + " 次：新增 " + signed(change.added_lines) + "，删除 " + signed(change.deleted_lines)
           : size && sized.indexOf(row) > 0 ? "基线变了，不比较" : optional(null),
         newBlocking(row), row.resolved, row.reopened, row.still_open, unobserved(row), conclusion(row),
-        decision ? line(null, show(decision.action) + " · " + excerpt(decision.reason) + " · ", idMono(decision.dispatch_id)) : optional(null)];
+        decision ? line(null, show(decision.action) + " · " + excerpt(decision.reason) + " · ", idMono(decision.dispatch_id)) : optional(null),
+        row.waived];
     }));
     return box;
   }
@@ -1141,12 +1177,16 @@ APP_JS = r""""use strict";
     var attempts = objects(record.attempts);
     var box = el("div", "alert tone-info");
     attr(box, "data-rework-item", "final");
-    box.appendChild(el("h3", null, "整体验收"));
+    var budget = record.final_rejections || {};
+    box.appendChild(el("h3", null, "整体否决 已用 " + show(budget.used) + " / 上限 " + show(budget.limit) +
+      "（剩余 " + show(budget.remaining) + "）"));
     box.appendChild(reworkFindings(record, attempts));
+    var waived = waivedRework(record);
+    if (waived) { box.appendChild(waived); }
     box.appendChild(attemptTable("rework-final", attempts, ["整体尝试", "HEAD", "审阅批数", "新阻断（按出处）", "解决", "重开",
-      "仍 open", "未判定", "结论"], function (row) {
+      "仍 open", "未判定", "结论", "已裁定", "重审来源"], function (row) {
       return [show(row.attempt), mono(row.head), objects(row.reviews).length, newBlocking(row), row.resolved, row.reopened,
-        row.still_open, unobserved(row), conclusion(row)];
+        row.still_open, unobserved(row), conclusion(row), row.waived, optional(row.rereview_of)];
     }));
     return box;
   }
@@ -1161,7 +1201,13 @@ APP_JS = r""""use strict";
   // Until the run ends: each unaccepted task with a rejected, invalidated, unreviewed or owner-returned attempt, and
   // the whole run once it was rejected; an item that cannot be computed is shown as unavailable on its own.
   function reworkSection(rework, run, accepted) {
-    if (!rework || typeof rework !== "object" || run.status === "completed" || run.status === "abandoned") { return null; }
+    if (!rework || typeof rework !== "object") { return null; }
+    if (rework.unavailable !== undefined) {
+      var unavailable = el("p", "alert tone-info", "返工记录不可用：" + show(rework.unavailable));
+      attr(unavailable, "data-rework", "true");
+      return unavailable;
+    }
+    if (run.status === "completed" || run.status === "abandoned") { return null; }
     var tasks = rework.tasks && typeof rework.tasks === "object" ? rework.tasks : {};
     var items = [];
     Object.keys(tasks).forEach(function (id) {
@@ -1585,21 +1631,26 @@ APP_JS = r""""use strict";
     return panel;
   }
 
-  function budgetMeter(label, used, limit) {
+  function budgetUnavailable(reason) {
+    return "预算不可用：" + show(reason);
+  }
+
+  function budgetMeter(label, budget) {
     var node = el("div", "mini");
     node.appendChild(el("h3", null, label));
-    node.appendChild(el("div", "metric-value", show(used) + " / " + show(limit)));
-    if (typeof used === "number" && typeof limit === "number" && limit > 0) {
-      var ratio = used / limit;
-      var bar = el("progress", ratio >= 1 ? "tone-bad" : ratio >= 0.8 ? "tone-warn" : null);
-      bar.max = limit;
-      bar.value = Math.min(used, limit);
-      attr(bar, "aria-label", label + " " + used + " / " + limit);
-      node.appendChild(bar);
-      node.appendChild(el("p", "metric-note", "剩余 " + Math.max(0, limit - used)));
-    } else {
-      node.appendChild(el("p", "metric-note", "已用或上限不可用"));
+    if (budget.unavailable !== undefined) {
+      node.appendChild(notice(budgetUnavailable(budget.unavailable)));
+      return node;
     }
+    var used = budget.used, limit = budget.limit, ratio = used / limit;
+    node.appendChild(el("div", "metric-value", show(used) + " / " + show(limit)));
+    var bar = el("progress", ratio >= 1 ? "tone-bad" : ratio >= 0.8 ? "tone-warn" : null);
+    bar.max = limit;
+    bar.value = Math.min(used, limit);
+    attr(bar, "aria-label", label + " " + used + " / " + limit);
+    node.appendChild(bar);
+    node.appendChild(el("p", "metric-note", "起始 " + show(budget.initial) + " · 追加 " + show(budget.added) +
+      " · 剩余 " + show(budget.remaining)));
     return node;
   }
 
@@ -1751,33 +1802,57 @@ APP_JS = r""""use strict";
     return section;
   }
 
+  function runBudgets(budget, reason, plannedTasks) {
+    var node = el("div");
+    node.appendChild(el("h3", null, "预算"));
+    if (!budget || budget.unavailable !== undefined) {
+      node.appendChild(notice(budgetUnavailable(budget ? budget.unavailable : reason)));
+      return node;
+    }
+    var rows = [];
+    objects(plannedTasks).forEach(function (task) {
+      var id = task.id, row = own(budget.tasks, id);
+      if (!row) { return; }
+      if (row.unavailable !== undefined) {
+        rows.push([id, budgetUnavailable(row.unavailable), "", "", "", "", "", ""]);
+      } else {
+        rows.push([id, row.accepted ? "已接受" : "未接受", show(row.used) + " / " + show(row.limit), row.initial,
+          row.added, row.remaining, row.exempt, row.interrupted]);
+      }
+    });
+    if (rows.length) {
+      node.appendChild(table(["任务", "验收", "已用 / 上限", "起始", "追加", "剩余", "豁免", "被中断"], rows, "budget-tasks"));
+    }
+    var meters = el("div", "grid-cards");
+    meters.appendChild(budgetMeter("整体否决", budget.final_rejections));
+    meters.appendChild(budgetMeter("模型派发", budget.agent_dispatches));
+    node.appendChild(meters);
+    var limits = budget.limits, roles = limits.claude_max_turns_by_role;
+    var keys = ["context_chars", "agent_timeout_seconds", "verify_timeout_seconds", "claude_max_turns"];
+    var pairs = keys.map(function (key) { return [key, limitChange(limits[key])]; });
+    Object.keys(roles).forEach(function (role) {
+      pairs.push(["claude_max_turns_by_role." + role, limitChange(roles[role])]);
+    });
+    pairs.push(["提高次数", budget.raises]);
+    var total = budget.worker_invocations;
+    pairs.push(["worker 调用总数", typeof total === "number" ? total : budgetUnavailable(total.unavailable)]);
+    node.appendChild(kv(pairs));
+    return node;
+  }
+
+  function limitChange(row) {
+    return show(row.initial) + " → " + show(row.limit);
+  }
+
   function budgetPanel(data, summary) {
     var panel = el("div");
-    var b = data.budgets || {};
-    var limits = b.limits || {};
-    var attempts = summary.budgets && summary.budgets.work_attempts ? summary.budgets.work_attempts : b.attempts;
-    panel.appendChild(el("h3", null, "预算"));
-    var meters = el("div", "grid-cards");
-    // There is no run-wide worker limit: show the sum of task attempts.
-    var total = el("div", "mini");
-    total.appendChild(el("h3", null, "worker 尝试总数"));
-    total.appendChild(el("div", "metric-value", show(b.attempts_total)));
-    total.appendChild(el("p", "metric-note", "各任务 attempts 之和；全 run 上限由模型派发数约束"));
-    meters.appendChild(total);
-    meters.appendChild(budgetMeter("模型派发", b.agent_dispatches, limits.max_agent_dispatches));
-    panel.appendChild(meters);
+    panel.appendChild(runBudgets(summary.budgets, data.summary_error, data.tasks));
     var remaining = summary.remaining_model_calls;
     if (remaining && typeof remaining.message === "string") {
       var bound = notice(remaining.message + "；只读投影，不改变预算。", "hint");
       attr(bound, "data-remaining-calls", show(remaining.lower_bound));
       panel.appendChild(bound);
     }
-    panel.appendChild(kv([
-      ["任务尝试（work_attempts）", attempts && Object.keys(attempts).length ? Object.keys(attempts).map(function (key) {
-        return key + "=" + attempts[key] + "/" + show(limits.max_attempts); }).join("，") : UNAVAILABLE],
-      ["单次调用超时（秒）", limits.agent_timeout_seconds]
-    ]));
-
     panel.appendChild(quotaSection(data.quota));
 
     var calls = data.invocations;
@@ -1812,10 +1887,6 @@ APP_JS = r""""use strict";
       explanation.appendChild(kv(Object.keys(dimensions).map(function (key) {
         return [key, typeof dimensions[key] === "object" ? JSON.stringify(dimensions[key]) : dimensions[key]];
       })));
-      explanation.appendChild(el("h3", null, "预算已用 / 上限 / 剩余"));
-      explanation.appendChild(kv(Object.keys(summary.budget_explanation.limits || {}).map(function (key) {
-        return [key, JSON.stringify(summary.budget_explanation.limits[key])];
-      })));
       panel.appendChild(explanation);
     }
     return panel;
@@ -1844,10 +1915,34 @@ APP_JS = r""""use strict";
     return panel;
   }
 
+  function waiverList(rows, marker) {
+    var list = el("ul", "items");
+    attr(list, marker, "true");
+    rows.forEach(function (row) {
+      var item = el("li");
+      attr(item, "data-waiver-state", row.state);
+      item.appendChild(line("item-head", idMono(row.id), " · 序号 ", show(row.sequence), " · ", show(row.scope)));
+      if (row.state === "unavailable") {
+        item.appendChild(el("p", null, "裁定记录不可用"));
+      } else {
+        item.appendChild(el("p", null, row.state === "withdrawn" ? "已撤回" : "有效"));
+        item.appendChild(line("item-sub", "撤回记录 ", row.withdrawn_by ? idMono(row.withdrawn_by) : "无",
+          " · 首次绑定 ", row.bound_by ? idMono(row.bound_by) : "无"));
+        item.appendChild(el("p", "excerpt", row.reason));
+        var findings = el("ul", "items");
+        objects(row.findings).forEach(function (finding) { findings.appendChild(findingStatement(finding)); });
+        item.appendChild(findings);
+      }
+      list.appendChild(item);
+    });
+    return list;
+  }
+
   function metaPanel(data, run, summary) {
     var panel = el("div");
     var unavailable = data.unavailable || [];
     var result = summary.result;
+    var recordedWaivers = objects(summary.finding_waivers || data.finding_waivers);
     panel.appendChild(kv([
       ["run", mono(data.id)], ["台账状态（原始值）", run.status], ["分支", mono(run.branch)], ["工作树（仅显示）", mono(run.worktree)], ["工作树已删除", run.worktree_removed],
       ["仓库（仅显示）", mono(run.repo)], ["配置（仅显示）", mono(run.config_path)], ["指挥", run.commander],
@@ -1859,7 +1954,8 @@ APP_JS = r""""use strict";
         ["结果提交", mono(result.commit)],
         ["结果树", mono(result.tree)],
         ["批准它的整体尝试", Array.isArray(result.attempts) ? result.attempts.join("、") : UNAVAILABLE],
-        ["验证模式", result.verification_mode]
+        ["验证模式", result.verification_mode],
+        ["完成时的忽略文件", completionIgnoredFiles(result.ignored_files)]
       ] : []),
       ["台账版本", data.schema_version],
       ["创建该 run 的操作记录", run.created_by_operation],
@@ -1872,6 +1968,17 @@ APP_JS = r""""use strict";
     ]));
     if (result) {
       panel.appendChild(notice("结果来自台账记录，分支之后可能已移动。"));
+      if (Array.isArray(result.finding_waivers) && result.finding_waivers.length) {
+        var completedWaivers = result.finding_waivers.map(function (id) {
+          return recordedWaivers.find(function (item) { return item.id === id; }) || {id: id, state: "unavailable"};
+        });
+        panel.appendChild(el("h3", null, "完成时有效的问题裁定"));
+        panel.appendChild(waiverList(completedWaivers, "data-result-finding-waivers"));
+      }
+    }
+    if (recordedWaivers.length) {
+      panel.appendChild(el("h3", null, "问题裁定"));
+      panel.appendChild(waiverList(recordedWaivers, "data-finding-waivers"));
     }
     if (summary.worker_outcomes) {
       panel.appendChild(el("h3", null, "worker 结果计数（观测值，不等于接受）"));
@@ -1914,18 +2021,34 @@ APP_JS = r""""use strict";
             (typeof item.status === "string" ? "（" + item.status + "）" : ""));
           attr(verdict, "data-approved", String(item.approved));
           batches.push([task, row.attempt, item.batch, verdict, item.usable === true ? "可用" : "不可用", mono(item.review_dispatch_id),
-            mono(row.snapshot_digest), raised.filter(function (finding) { return finding.review_dispatch_id === item.review_dispatch_id; }).length]);
+            mono(row.snapshot_digest), raised.filter(function (finding) { return finding.review_dispatch_id === item.review_dispatch_id; }).length,
+            item.round]);
         });
       });
     });
     if (batches.length || missing.length) {
       panel.appendChild(el("h3", null, "审阅批次（只读台账）"));
       if (batches.length) {
-        panel.appendChild(table(["任务", "尝试", "批", "结论", "可用性", "审阅 dispatch", "候选摘要", "新阻断数"], batches, "review-batches"));
+        panel.appendChild(table(["任务", "尝试", "批", "结论", "可用性", "审阅 dispatch", "候选摘要", "新阻断数", "轮次"], batches, "review-batches"));
       }
       missing.forEach(function (text) { panel.appendChild(notice(text, "tone-warn")); });
     }
     return panel;
+  }
+  function completionIgnoredFiles(observation) {
+    if (!observation) return UNAVAILABLE;
+    if (observation.status === "unavailable") return "不可用：" + observation.error;
+    var summary = observation.entry_count + " 个（显示 " + observation.entries.length +
+      " 个，按大小降序；观察于 " + observation.observed_at + "）";
+    var content = el("div", null, summary);
+    if (observation.entries.length) {
+      content.appendChild(list(observation.entries.map(function (entry) {
+        var item = put(el("span"), mono(entry.path));
+        put(item, entry.bytes === null ? "（大小未知）" : "（" + entry.bytes + " 字节）");
+        return item;
+      })));
+    }
+    return content;
   }
 
   function filesView(runId, index, state) {

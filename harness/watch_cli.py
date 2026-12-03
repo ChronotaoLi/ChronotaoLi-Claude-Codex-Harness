@@ -12,30 +12,51 @@ from .watch import RunWatcher, watching
 STOPPED = frozenset(("completed", "abandoned", "blocked", "interrupted", "paused", "awaiting_approval"))
 
 
-def watch_run(state, run_id, *, follow=False, stdout=None):
-    from .cli import status_summary
+def _watch_budgets(block, accepted_tasks):
+    if "unavailable" in block:
+        return block
 
+    def count_view(row):
+        return row if "unavailable" in row else {key: row[key] for key in ("used", "limit", "remaining")}
+
+    accepted = set(accepted_tasks)
+    return {"tasks": {task_id: count_view(row) for task_id, row in block["tasks"].items()
+                      if task_id not in accepted},
+            "final_rejections": count_view(block["final_rejections"]),
+            "agent_dispatches": count_view(block["agent_dispatches"])}
+
+
+def watch_run(state, run_id, *, follow=False, stdout=None):
     stdout = sys.stdout if stdout is None else stdout
 
     def watch_observer(observer):
         def snapshot_loop(watcher):
             previous = None
             while True:
-                run, error = observer._read_ledger(run_id)
+                try:
+                    run, error = observer._read_ledger(run_id)
+                except observe.ObserveError as failure:
+                    stop = stops.make("runtime_failure", "io", data={
+                        "error_type": observe.error_type(failure, ledger=True),
+                    })
+                    raise HarnessError(f"无法观察运行 {run_id}：{failure}", stop=stop) from failure
+                integrity_stop = stops.make("evidence", "load_integrity")
                 if error:
-                    raise HarnessError(error)
+                    raise HarnessError(error, stop=integrity_stop)
                 require_current_ledger(run)
                 if run.get("id") != run_id:
-                    raise HarnessError("运行台账 ID 与观察目录不符")
-                summary = status_summary(run)
+                    raise HarnessError("运行台账 ID 与观察目录不符", stop=stops.make(
+                        "invalid_input", "cli_arguments", data={"option": "run_id"}))
+                summary = observer.run_summary(run, run_id, integrity_stop=integrity_stop, include_held=False)
+                dispatches = run.get("dispatches")
                 active = [{key: item.get(key) for key in ("id", "role", "task_id", "pgid", "process_state")}
-                          for item in run.get("dispatches", [])
+                          for item in (dispatches if isinstance(dispatches, list) else [])
                           if isinstance(item, dict) and item.get("status") == "running"]
                 snapshot = {"type": "snapshot", "id": run_id, "backend": watcher.backend,
                             "status": summary["status"], "current_task": summary["current_task"],
                             "accepted_tasks": summary["accepted_tasks"][:50],
                             "accepted_task_count": len(summary["accepted_tasks"]),
-                            "work_attempts": summary["budgets"]["work_attempts"],
+                            "budgets": _watch_budgets(summary["budgets"], summary["accepted_tasks"]),
                             "stop": ({key: summary["stop"][key] for key in ("kind", "reason", "title", "exit_code")}
                                      if summary.get("stop") else None),
                             "active_dispatches": active[:20],
@@ -46,12 +67,15 @@ def watch_run(state, run_id, *, follow=False, stdout=None):
                                            if summary.get("quota_wait") else None),
                             "task_constraints": summary.get("task_constraints"),
                             "process_observation": "ledger_only"}
-                # Ledger strings can hold lone surrogates; escape them as util.dump does so UTF-8 stdout can write the line.
-                encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode(
-                    "utf-8", errors="backslashreplace").decode("utf-8")
-                if encoded != previous:
+                for key in ("pending_plan", "scope_summary"):
+                    if key in summary:
+                        snapshot[key] = summary[key]
+                if snapshot != previous:
+                    # Keep ledger task order and escape lone surrogates for UTF-8 stdout.
+                    encoded = json.dumps(snapshot, ensure_ascii=False).encode(
+                        "utf-8", errors="backslashreplace").decode("utf-8")
                     print(encoded, file=stdout, flush=True)
-                    previous = encoded
+                    previous = snapshot
                 if not follow and summary["status"] in STOPPED:
                     return 0
                 while not watcher.wait(30):
@@ -63,7 +87,11 @@ def watch_run(state, run_id, *, follow=False, stdout=None):
     try:
         return observe.observing(state, watch_observer, required=True)
     except observe.ObserveError as error:
-        stop = None
-        if getattr(error, "_initial_run_missing", False):
+        if isinstance(error, observe.InvalidPath) or getattr(error, "_initial_run_missing", False):
             stop = stops.make("invalid_input", "cli_arguments", data={"option": "run_id"})
+        else:
+            # Native registration can refuse the ledger before the first snapshot reads it.
+            step = error.step if isinstance(error, observe.PathRefused) else None
+            ledger = step is not None and step.leaf and step.name == "state.json"
+            stop = stops.make("runtime_failure", "io", data={"error_type": observe.error_type(error, ledger=ledger)})
         raise HarnessError(f"无法观察运行 {run_id}：{error}", stop=stop) from error

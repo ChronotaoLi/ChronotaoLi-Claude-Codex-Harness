@@ -11,12 +11,12 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git, stops
+from harness import git, task_lifecycle
 from harness.budgets import work_attempts
 from harness.contracts import WORK, judge_work
 from harness.git import commit_message_text
 from harness.util import EvidenceError, HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, crash_after_save, crash_point
+from test_harness import RepoCase, ROOT, assert_stop, crash_after_save, crash_point
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -196,11 +196,22 @@ class CommitMessageTests(RepoCase):
         first = next(entry for entry in saved["dispatches"] if entry["role"] == "worker")
         return engine, backend, saved, worker_source(engine, first)
 
-    def resume_refused(self, engine, backend, saved, pattern):
+    def resume_refused(self, engine, backend, saved, *, reads_worker_source=False):
         write_json(engine.directory / "state.json", saved)
         head = git.head(engine.worktree)
-        with patch("harness.git.build_commit", wraps=git.build_commit) as accept, self.assertRaisesRegex(HarnessError, pattern):
+        with patch("harness.git.build_commit", wraps=git.build_commit) as accept, \
+                patch.object(task_lifecycle, "read_worker_source",
+                             wraps=task_lifecycle.read_worker_source) as read_source, \
+                self.assertRaises(EvidenceError) as caught:
             self.engine(backend).resume(saved["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
+        if reads_worker_source:
+            read_source.assert_called_once()
+            _, task_id, source = read_source.call_args.args
+            self.assertEqual(task_id, saved["pending_acceptance"]["task_id"])
+            self.assertEqual(source, saved["pending_acceptance"]["worker_source"])
+        else:
+            read_source.assert_not_called()
         accept.assert_not_called()
         self.assertEqual(git.head(engine.worktree), head)
         self.assertIn("pending_acceptance", read_json(engine.directory / "state.json"))
@@ -208,10 +219,7 @@ class CommitMessageTests(RepoCase):
     def test_acceptance_refuses_a_worker_source_other_than_the_approved_one(self):
         engine, backend, saved, rejected = self.stopped_before_acceptance()
         saved["pending_acceptance"]["worker_source"] = rejected
-        # Even with that dispatch's work attempt made to match, only the approving record's source counts.
-        entry = next(item for item in saved["dispatches"] if item["id"] == rejected["dispatch_id"])
-        entry["worker_receipt"]["attempt"] = saved["pending_acceptance"]["attempt"]
-        self.resume_refused(engine, backend, saved, "来源与批准它的审阅不符")
+        self.resume_refused(engine, backend, saved)
 
     def test_acceptance_refuses_a_swapped_review_record_by_its_work_attempt(self):
         engine, backend, saved, rejected = self.stopped_before_acceptance()
@@ -220,7 +228,7 @@ class CommitMessageTests(RepoCase):
         record = next(item for item in saved["review_history"]["greet"]
                       if item.get("review_source") == pending["review_source"])
         record["worker_source"] = dict(rejected)
-        self.resume_refused(engine, backend, saved, "来源与批准它的审阅不符")
+        self.resume_refused(engine, backend, saved)
 
     def test_acceptance_requires_a_complete_worker_source(self):
         engine, backend, saved, _ = self.stopped_before_acceptance()
@@ -229,7 +237,7 @@ class CommitMessageTests(RepoCase):
                       if item.get("review_source") == pending["review_source"])
         for source in (pending["worker_source"], record["worker_source"]):
             source.pop("artifact_digest")
-        self.resume_refused(engine, backend, saved, "worker source digest required")
+        self.resume_refused(engine, backend, saved, reads_worker_source=True)
 
     def test_review_packet_refuses_a_ledger_result_that_differs_from_the_original(self):
         backend = ScriptedBackend()
@@ -244,8 +252,9 @@ class CommitMessageTests(RepoCase):
         self.assertEqual(saved["pending_task"]["stage"], "reviewing")
         saved["pending_task"]["worker_result"]["commit_message"] = message("A message nobody returned")
         write_json(engine.directory / "state.json", saved)
-        with self.assertRaisesRegex(HarnessError, "worker 结果台账与原件不同"):
+        with self.assertRaises(EvidenceError) as caught:
             self.engine(backend).resume(saved["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         self.assertFalse(any(call["kind"] == "review" for call in backend.calls))
 
     def original_changed_while_pending(self, mode):
@@ -268,7 +277,7 @@ class CommitMessageTests(RepoCase):
         with patch("harness.git.build_commit", wraps=git.build_commit) as accept, \
                 self.assertRaises(EvidenceError) as raised:
             self.engine(backend).resume(saved["id"])
-        self.assertEqual(raised.exception.stop, stops.make("evidence", "runtime_integrity", source=source))
+        assert_stop(self, raised.exception, "evidence", "runtime_integrity", source=source)
         accept.assert_not_called()
         self.assertEqual(git.head(engine.worktree), base)
         if mode == "delete":

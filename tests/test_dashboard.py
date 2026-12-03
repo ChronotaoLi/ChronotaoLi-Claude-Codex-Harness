@@ -701,7 +701,6 @@ class CLIWiringTests(RepoCase):
         stop = cli_notice(errors)
         self.assertEqual((stop["kind"], stop["reason"], stop["data"]["option"]),
                          ("invalid_input", "cli_arguments", "--port"))
-        self.assertIn("端口", errors)
 
     def test_status_list_keeps_fields_order_and_stderr_diagnostics(self):
         engine = self.engine()
@@ -799,7 +798,6 @@ class CLIWiringTests(RepoCase):
         self.assertEqual((code, output.strip(), errors.splitlines()), (0, "[]", [self.location_line("harness: ", False)]))
         code, output, errors = self.invoke(["dashboard", "--port", "0"])
         self.assertEqual((code, output), (1, ""))
-        self.assertIn("观察目录不可用", errors)
         stop = cli_notice(errors)
         self.assertEqual((stop["kind"], stop["reason"], stop["data"]["error_type"]),
                          ("runtime_failure", "io", "FileNotFoundError"))

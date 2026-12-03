@@ -5,11 +5,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from harness import stops
 from harness.recovery import bound_bytes, bound_result
 from harness.state_files import StateFiles
 from harness.util import EvidenceError, read_json
-from test_harness import ROOT, RepoCase, crash_after_save
+from test_harness import ROOT, RepoCase, crash_after_save, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -54,9 +53,10 @@ class BoundEvidenceTests(unittest.TestCase):
             files = StateFiles(root).under(artifact.name)
             source = {"artifact": str(artifact)}
             saved = []
-            with self.assertRaisesRegex(EvidenceError, "审阅原始结果缺失或无法读取") as caught:
+            with self.assertRaises(EvidenceError) as caught:
                 bound_bytes(files, source, "审阅", bind=lambda: saved.append(dict(source)))
-            self.assertEqual(stops.of(caught.exception)["source"], {"artifact": str(artifact)})
+            assert_stop(self, caught.exception, 'evidence', 'runtime_integrity',
+                        source={"artifact": str(artifact)})
             self.assertNotIn("artifact_digest", source)
             self.assertEqual(saved, [])
 
@@ -147,7 +147,6 @@ class FinalSnapshotRecoveryTests(RepoCase):
         calls = list(backend.calls)
         with self.assertRaises(EvidenceError) as caught:
             self.engine(backend).resume(engine.run["id"])
-        stop = stops.of(caught.exception)
-        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         self.assertEqual(read_json(ledger)["final_history"], before["final_history"])
         self.assertEqual(backend.calls, calls)

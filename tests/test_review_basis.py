@@ -20,7 +20,7 @@ from harness.receipts import ResultReceipts
 from harness.recovery import run_files
 from harness.util import HarnessError, dump, read_json
 from git_isolation import fixture_git
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, approve_first_plan, published_and_paused
 import test_final_attempt_switch as switch   # by module: a TestCase imported by name is collected again here
 import test_review_batches as batches
 import test_review_request_freeze as freeze
@@ -644,7 +644,7 @@ class OperatorBasisTests(BasisCase):
     def constrained(self, plan_value, *constraints):
         """A run paused after its plan, ``constraints`` ((task_id, summary), ...) registered in order by the constrain
         command; returns the run's ID and the records."""
-        ident = self.engine(ScriptedBackend()).start(GOAL, plan_value, pause_after_plan=True)["id"]
+        ident = published_and_paused(self.engine(ScriptedBackend()), GOAL, plan_value)["id"]
         return ident, [self.engine(ScriptedBackend()).constrain(ident, {"task_id": task_id, "summary": summary})["constraint"]
                        for task_id, summary in constraints]
 
@@ -658,7 +658,7 @@ class OperatorBasisTests(BasisCase):
         engine = self.engine(backend)
         before = freeze.before_task_judgment if key == freeze.TASK_KEY else freeze.before_final_judgment
         with before(), self.assertRaises(KeyboardInterrupt):
-            engine.resume(ident, approve_plan=True)
+            approve_first_plan(engine, ident)
         saved = batches.state(engine)
         receipt = saved["review_receipts"][key]["dispatch_id"]
         return engine, saved, receipt, progress.frozen_request(saved, receipt, files=run_files(engine.context))
@@ -691,7 +691,7 @@ class OperatorBasisTests(BasisCase):
         ident, (other,) = self.constrained(plan(OTHER), ("other", OTHER_LIMIT))
         backend = first_review([operator(other, "never from a script")])
         engine = self.engine(backend)
-        result = self.accepted(backend, engine, lambda: engine.resume(ident, approve_plan=True))
+        result = self.accepted(backend, engine, lambda: approve_first_plan(engine, ident))
         self.assertEqual(result["status"], "completed")
         self.assert_redone(backend, result)
         first = progress.frozen_request(result, reviews(result)[0]["id"], files=run_files(engine.context))
@@ -762,7 +762,7 @@ class OperatorBasisTests(BasisCase):
                 set_review(result, [], finding_dispositions={"f1": {"status": "resolved", "evidence": premise}})
         backend = ScriptedBackend(change)
         with self.assertRaises(HarnessError):
-            self.engine(backend).resume(ident, approve_plan=True)
+            approve_first_plan(self.engine(backend), ident)
         saved = batches.state(self.loaded(ident, backend))
         self.assertEqual(batches.stop_of(saved), ("budget", "task_attempts"))
         first = reviews(saved)[0]["id"]
@@ -773,8 +773,7 @@ class OperatorBasisTests(BasisCase):
         saved, files = batches.state(engine), run_files(engine.context)
         self.assertTrue(progress.findings_admissible(saved, saved["review_history"]["greet"][0], files=files))
 
-        self.config.data["runtime"]["max_attempts"] = 2
-        result = self.engine(backend).resume(ident)
+        result = self.engine(backend).resume(ident, **self.raise_resume_limits({"task_attempts.greet": 2}))
         self.assertEqual(result["status"], "completed")
         self.assert_valid_rejection(backend, result, [0])
         worker, review = batches.calls(backend, role="worker", task_id="greet")[1], batches.calls(backend, kind="review")[1]

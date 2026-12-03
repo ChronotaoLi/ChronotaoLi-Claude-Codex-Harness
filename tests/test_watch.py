@@ -11,6 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import launch_signals
 from harness import state_files
 from harness.observe import InvalidPath, NotFound, PathRefused, StateReader
 from harness.watch import RunWatcher, WatchError, _Inotify, watching
@@ -357,9 +358,11 @@ class RunWatcherTests(unittest.TestCase):
 
             replacement.write_text("{}")
             replacement.replace(state)
-            with patch.object(watcher._native, "add", side_effect=WatchError("registration failed")):
-                with self.assertRaisesRegex(WatchError, "registration failed"):
+            failure = WatchError("registration failed")
+            with patch.object(watcher._native, "add", side_effect=failure):
+                with self.assertRaises(WatchError) as caught:
                     watcher.wait(1)
+            self.assertIs(caught.exception, failure)
             self.assertEqual(released.call_count, len(prior) + 4)
             failed_fd = released.call_args.args[0]
             with self.assertRaises(OSError):

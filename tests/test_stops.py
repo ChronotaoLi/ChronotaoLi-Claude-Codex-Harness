@@ -13,7 +13,7 @@ from unittest.mock import patch
 from harness import cli, stops
 from harness.run_context import RunContext
 from harness.util import HarnessError, ProcessTimeout, read_json, write_json
-from test_harness import ROOT, RepoCase, commit_recorder, no_command_exit
+from test_harness import ROOT, RepoCase, assert_stop, commit_recorder, no_command_exit, approve_first_plan_args
 from test_operations import OperationCase
 from test_runtime_changes import ScriptedBackend
 
@@ -31,7 +31,7 @@ def notices(stderr):
 
 class RegistryTests(unittest.TestCase):
     def test_registry_shape_and_projection(self):
-        self.assertEqual(len(stops.REGISTRY), 67)
+        self.assertEqual(len(stops.REGISTRY), 72)
         self.assertLessEqual({("plan_approval", "initial_plan"), ("interrupted", "signal"),
                               ("unclassified", "untyped_harness_error"), ("unclassified", "unexpected_exception")},
                              set(stops.REGISTRY))
@@ -46,13 +46,17 @@ class RegistryTests(unittest.TestCase):
             stops.make("interrupted", "signal", data={"unknown": 1})
         with self.assertRaises(KeyError):
             stops.make("plan_approval", "initial_plan", source={"task_id": "t"})
-        value = stops.make("plan_approval", "initial_plan", data={"revision": 0, "task_count": 2},
-                           source={"artifact": "/runs/r/plans/0.json", "artifact_digest": "a" * 64})
+        request_id = "proposal_" + "a" * 64
+        value = stops.make("plan_approval", "initial_plan", data={"task_count": 2},
+                           source={"request_id": request_id, "dispatch_id": "dispatch-a",
+                                   "artifact": "/runs/r/dispatches/dispatch-a/returned-result.json",
+                                   "artifact_digest": "a" * 64})
         stops.validate(value)
         projected = stops.project(value, "run_ab12")
-        self.assertEqual(projected["exits"], ["status run_ab12 --full", "resume run_ab12 --approve-plan"])
+        self.assertEqual(projected["exits"], ["status run_ab12", f"resume run_ab12 --approve-plan {request_id}",
+                                             "resume run_ab12 --reject-request FILE", "abandon run_ab12"])
         self.assertEqual((projected["title"], projected["exit_code"]), ("计划等待明确批准", 0))
-        self.assertEqual(projected["data"], {"revision": 0, "task_count": 2})
+        self.assertEqual(projected["data"], {"task_count": 2})
         self.assertNotIn("detail", stops.project(value, "run_ab12", omit_detail=True))
 
     def test_transport_failure_row_projects_like_the_other_provider_failures(self):
@@ -88,8 +92,11 @@ class RegistryTests(unittest.TestCase):
         stops.validate(value)
         projected = stops.project(value, "run_ab12")
         self.assertEqual((projected["data"], projected["exits"]), (shown, ["resume run_ab12"]))
-        self.assertEqual(stops.make("budget", "agent_turns", data={"role": "worker", "exit_confirmed": False})["data"],
-                         {"role": "worker", "exit_confirmed": False})
+        turn_data = {"limit_key": "claude_max_turns_by_role.worker", "limit": 5,
+                     "limit_value": 10, "limit_basis": "suggested", "role": "worker", "exit_confirmed": False}
+        self.assertEqual(stops.make("budget", "agent_turns", data=turn_data)["data"], turn_data)
+        missing_value = {key: value for key, value in turn_data.items() if key != "limit_value"}
+        self.assertEqual(stops.make("budget", "agent_turns", data=missing_value)["kind"], "unclassified")
         # A label off the identifier shape, a body type outside the CLI's table, an unknown, repeated or empty
         # list of names, an unknown HTTP state or a non-boolean fact is dropped and named, never kept.
         for name, item in (("api_error", "UNRECOGNIZED_SECRET\n"), ("api_error", "x" * 65), ("api_error", "9lives"),
@@ -164,14 +171,54 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(stops.of(SystemExit(2))["kind"], "interrupted")
 
     def test_unfit_field_values_are_dropped_not_raised(self):
-        value = stops.make("plan_approval", "initial_plan", data={"revision": -1, "task_count": True},
-                           source={"artifact": "relative/path", "artifact_digest": "not-a-digest"})
+        value = stops.make("plan_approval", "initial_plan", data={"task_count": True},
+                           source={"request_id": "proposal_" + "a" * 64, "artifact": "relative/path",
+                                   "artifact_digest": "not-a-digest"})
         stops.validate(value)
-        self.assertEqual(value["data"]["dropped_fields"], ["artifact", "artifact_digest", "revision", "task_count"])
-        self.assertEqual(value["source"], {})
+        self.assertEqual(value["data"]["dropped_fields"], ["artifact", "artifact_digest", "task_count"])
+        self.assertEqual(value["source"], {"request_id": "proposal_" + "a" * 64})
         # A carried value that is not a valid stop never breaks the boundary.
         error = HarnessError("text", stop={"kind": "nonsense"})
         self.assertEqual(stops.of(error)["data"]["error_type"], "InvalidStop")
+
+    def test_limit_exit_is_bounded_by_the_cli_maximum(self):
+        from harness.limits import VALUE_LIMIT, parse
+        key, current = "agent_timeout_seconds", VALUE_LIMIT - 1
+        stop = stops.make("budget", "agent_timeout", data={
+            "role": "worker", **stops.limit_data(key, current, "suggested")})
+        exit = stops.project(stop, "run_x")["exits"][1]
+        self.assertEqual(parse(exit.split()[3:]), {key: VALUE_LIMIT})
+        self.assertEqual(stop["data"]["limit"], current)
+        self.assertIn("实际需要值未知", stops.limit_diagnostic(stop))
+
+    def test_saturated_stops_keep_evidence_and_other_exits(self):
+        from harness.limits import VALUE_LIMIT
+        cap = VALUE_LIMIT
+        rows = [
+            (("budget", "context_capacity"), "context_chars", cap - 1, "required", cap + 1,
+             {"required_chars": cap + 1, "scope": "dispatch"}, ["abandon run_x"]),
+            (("budget", "proposal_capacity"), "context_chars", cap - 1, "required", cap + 1,
+             {"required_chars": cap + 1, "baseline_chars": cap}, ["resume run_x --reject-request FILE"]),
+            (("budget", "task_attempts"), "task_attempts.greet", cap, "next", cap + 1,
+             {"used": cap}, ["status run_x", "constrain run_x FILE", "waive run_x FILE", "abandon run_x"]),
+            (("budget", "final_rejections"), "final_rejections", cap - 1, "next", cap + 1,
+             {"used": cap, "attempt": 4}, ["status run_x", "waive run_x FILE", "abandon run_x"]),
+            (("budget", "agent_timeout"), "agent_timeout_seconds", cap, "suggested", None,
+             {"role": "worker"}, ["resume run_x"]),
+            (("verification", "final_timeout"), "verify_timeout_seconds", cap + 1, "suggested", None,
+             {"attempt": 1}, ["resume run_x"]),
+        ]
+        for row, key, current, basis, target, facts, exits in rows:
+            with self.subTest(row=row):
+                data = {**stops.limit_data(key, current, basis, target), **facts}
+                stop = stops.of(HarnessError("gate", stop=stops.make(*row, data=data)))
+                projected = stops.project(stop, "run_x")
+                self.assertEqual((projected["kind"], projected["reason"]), row)
+                self.assertEqual(projected["data"], {"limit_key": key, "limit": current, "limit_value": cap,
+                                                    "limit_basis": basis, **facts})
+                self.assertEqual(projected["exits"], exits)
+                self.assertIn("最大值", projected["detail"])
+                self.assertNotIn("--limit " + key, projected["detail"])
 
     def test_omission_counts_belong_to_this_rows_list_fields(self):
         key, base = ("provider_quota", "usage_limit"), {"role": "worker", "provider": "claude"}
@@ -188,7 +235,8 @@ class RegistryTests(unittest.TestCase):
                           (("budget", "agent_dispatches"), "full_windows_omitted")):
             with self.subTest(row=row, field=name), self.assertRaises(KeyError):
                 stops.make(*row, data={name: 1})
-        foreign = stops.make("budget", "agent_dispatches", data={"used": 1, "limit": 1})
+        foreign = stops.make("budget", "agent_dispatches",
+                             data={**stops.limit_data("max_agent_dispatches", 1, "next", 2), "used": 1})
         foreign["data"]["full_windows_omitted"] = 1
         with self.assertRaises(HarnessError):
             stops.validate(foreign)
@@ -216,6 +264,12 @@ class FitProperty(unittest.TestCase):
         many = rng.choice((1, 5, 40, 200))
         if check is stops._int:
             return rng.randint(0, 10 ** 12)
+        if check is stops._positive_int:
+            return rng.randint(1, 10 ** 12)
+        if check is stops._limit_key:
+            return "max_agent_dispatches"
+        if check is stops._limit_value:
+            return rng.randint(1, 999_999_999)
         if check is stops._bool:
             return rng.choice((True, False))
         if check is stops._id:
@@ -245,6 +299,9 @@ class FitProperty(unittest.TestCase):
             return {self.ident(rng): [self.text(rng, 1, 600) for _ in range(many)] for _ in range(rng.randint(1, 6))}
         if check is stops._ids:
             return [self.ident(rng) for _ in range(many)]
+        if getattr(check, "shape", None) is stops._waiver_problems:
+            return [{"review_dispatch_id": self.ident(rng), "finding_index": i, "problem": "waived",
+                     "waiver_id": self.ident(rng)} for i in range(many)]
         if check is stops._quota_windows:
             return [{"bucket": self.text(rng, 1, 160), "used_percent": rng.choice((100, 250.5)),
                      "resets_at": rng.choice((None, self.text(rng, 1, 40)))} for _ in range(rng.choice((1, 16, 40)))]
@@ -280,7 +337,10 @@ class FitProperty(unittest.TestCase):
                     # Every exit whose condition held in the input still applies, and every exit can be filled.
                     for flag in conditions:
                         name = flag.lstrip("!")
-                        held = data[name] is False if flag.startswith("!") else bool(data[name])
+                        if flag == "limit_can_advance":
+                            held = stops._holds(data, flag)
+                        else:
+                            held = data[name] is False if flag.startswith("!") else bool(data[name])
                         self.assertEqual(stops._holds(final["data"], flag), held, (key, flag))
                     filled = {**final["data"], **final["source"]}
                     self.assertTrue(all(name in filled for name in stops.required_fields(*key, final["data"])))
@@ -312,6 +372,9 @@ class FitProperty(unittest.TestCase):
             return texts
         if check is stops._command_list:
             return [{"cwd": "app", "argv": ["cmd", text]} for text in texts]
+        if getattr(check, "shape", None) is stops._waiver_problems:
+            return [{"review_dispatch_id": f"d{i}" + "x" * 105, "finding_index": i, "problem": "waived",
+                     "waiver_id": f"w{i}" + "x" * 105} for i in range(start, start + 40)]
         if check is stops._quota_windows:
             return [{"bucket": text[:160], "used_percent": 100, "resets_at": None} for text in texts]
         if check is stops._ids:
@@ -698,7 +761,7 @@ class StopCauseCLITests(OperationCase):
                     if command == "resume":
                         with contextlib.redirect_stderr(io.StringIO()):
                             run = self.engine().start("Implement greet", plan(), pause_after_plan=True)
-                        args = ["resume", run["id"], "--approve-plan"]
+                        args = ["resume", run["id"], *approve_first_plan_args(self, run["id"])]
                     stderr = CauseFaultStderr(fault)
                     code, stdout, errors = self.invoke([*args, "--operation-id", operation_id], errors=stderr,
                                                        **{"harness.scheduler.Scheduler.next_step": fail})
@@ -749,6 +812,7 @@ class StopCauseCLITests(OperationCase):
         args = ["resume", run_id]
         baseline_code, _, baseline_errors = self.invoke(args)
         baseline, = notices(baseline_errors)
+        replayed = self.ledger(run_id)
 
         def resume(*args, **kwargs):
             raise HarnessError("外层", stop=result["stop"]) from OSError(errno.EIO, "内层")
@@ -763,7 +827,7 @@ class StopCauseCLITests(OperationCase):
         record = self.record(notice["operation_id"])
         self.assertEqual(record["error"], "外层")
         self.assertEqual(record["stop"], {**baseline["stop"], "detail": "外层"})
-        self.assertEqual(self.ledger(run_id), result)
+        self.assertEqual(self.ledger(run_id), replayed)
 
     def test_refused_stop_save_shows_the_error_that_triggered_it(self):
         engine = self.engine()
@@ -776,7 +840,7 @@ class StopCauseCLITests(OperationCase):
             ledger.write_bytes(written[-1])
             raise OSError(errno.EIO, "first failure")
 
-        code, _, errors = self.invoke(["resume", run["id"], "--approve-plan"],
+        code, _, errors = self.invoke(["resume", run["id"], *approve_first_plan_args(self, run["id"])],
                                       **{"harness.scheduler.Scheduler.next_step": fail_after_another_write})
         self.assertEqual(code, 1, errors)
         self.assertEqual(ledger.read_bytes(), written[0])
@@ -801,7 +865,7 @@ class LedgerStopTests(OperationCase):
         path = engine.directory / "state.json"
         saved = read_json(path)
         self.assertEqual(saved["stop"]["kind"], "budget")
-        plan_stop = stops.make("plan_approval", "initial_plan")
+        plan_stop = stops.make("plan_approval", "supplied_plan", source={"request_id": "plan_" + "a" * 64})
         cases = {
             "blocked without stop": lambda run: run.pop("stop"),
             "running with stop": lambda run: run.update(status="running"),
@@ -819,8 +883,9 @@ class LedgerStopTests(OperationCase):
                 write_json(path, run)
                 before = path.read_bytes()
                 for action in (lambda: self.engine().resume(run["id"]), lambda: self.engine().abandon(run["id"])):
-                    with self.assertRaisesRegex(HarnessError, "停止记录与状态不符"):
+                    with self.assertRaises(HarnessError) as caught:
                         action()
+                    assert_stop(self, caught.exception, "evidence", "load_integrity")
                     self.assertEqual(path.read_bytes(), before)
 
     def test_every_commit_keeps_stop_with_its_status(self):
@@ -836,11 +901,11 @@ class LedgerStopTests(OperationCase):
             code, _, err = self.invoke(["resume", run_id])
             self.assertEqual(code, 0)  # a plain resume reports the waiting plan again
             self.assertEqual(self.ledger(run_id)["stop"]["kind"], "plan_approval")
-            code, _, _ = self.invoke(["resume", run_id, "--approve-plan"])
+            code, _, _ = self.invoke(["resume", run_id, *approve_first_plan_args(self, run_id)])
             self.assertEqual(code, 3)
             self.assertEqual((states[-1]["status"], states[-1]["stop"]["kind"]), ("blocked", "budget"))
-            self.config.data["runtime"]["max_agent_dispatches"] = 50
-            code, _, _ = self.invoke(["resume", run_id])
+            limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+            code, _, _ = self.invoke(["resume", run_id, *limits])
             self.assertEqual(code, 0)
         self.assertEqual(states[-1]["status"], "completed")
         for state in states:
@@ -856,13 +921,14 @@ class LedgerStopTests(OperationCase):
         result = engine.start("Implement greet", plan(), pause_after_plan=True)
         self.assertEqual(result["status"], "awaiting_approval")
         stop = read_json(engine.directory / "state.json")["stop"]
-        first = result["plan_history"][0]
-        self.assertEqual((stop["kind"], stop["reason"]), ("plan_approval", "initial_plan"))
-        self.assertEqual(stop["source"], {"artifact": first["artifact"], "artifact_digest": first["artifact_digest"]})
-        self.assertEqual(stop["data"], {"revision": 0, "task_count": len(result["tasks"])})
+        request_id = stop["source"]["request_id"]
+        self.assertEqual((stop["kind"], stop["reason"]), ("plan_approval", "supplied_plan"))
+        self.assertEqual(stop["source"], {"request_id": request_id})
+        self.assertEqual(stop["data"], {"task_count": len(result["original_tasks"]), "missing_commands": {}})
+        self.assertEqual(result["plan_history"], [])
         code, out, _ = self.invoke(["status", result["id"]])
         self.assertEqual(code, 0)
-        self.assertIn(f"resume {result['id']} --approve-plan", json.loads(out)["stop"]["exits"])
+        self.assertIn(f"resume {result['id']} --approve-plan {request_id}", json.loads(out)["stop"]["exits"])
 
     def test_interrupt_between_stop_save_and_event(self):
         self.config.data["runtime"]["max_agent_dispatches"] = 1
@@ -882,10 +948,10 @@ class LedgerStopTests(OperationCase):
         self.assertEqual(saved["stop"], stops.of(caught.exception))
         self.assertIn("KeyboardInterrupt", errors.getvalue())
         self.assertNotIn('"run_stopped"', (engine.directory / "events.jsonl").read_text())
-        self.config.data["runtime"]["max_agent_dispatches"] = 50
         recorder, states = commit_recorder()
         with recorder:
-            result = self.engine(backend).resume(saved["id"])
+            result = self.engine(backend).resume(saved["id"],
+                **self.raise_resume_limits({"max_agent_dispatches": 50}))
         self.assertEqual(result["status"], "completed")
         self.assertNotIn("stop", next(state for state in states if state["status"] == "running"))
 
@@ -1000,8 +1066,13 @@ class LedgerStopTests(OperationCase):
             engine = self.engine(backend)
             with self.assertRaises(HarnessError):
                 engine.start("Implement greet", plan())
-            with self.assertRaisesRegex(HarnessError, "环境受阻"):
-                self.engine(backend).resume(engine.run["id"])
+            resumed = self.engine(backend)
+            with self.assertRaises(HarnessError) as caught:
+                resumed.resume(engine.run["id"])
+            worker = [entry for entry in resumed.run["dispatches"] if entry["role"] == "worker"][-1]
+            assert_stop(self, caught.exception, "environment", "worker_blocked",
+                        data={"invalid_output": True},
+                        source={"task_id": "greet", "dispatch_id": worker["id"]})
         self.assertGreater(len(states), 5)
         for state in states:
             with self.subTest(revision=state["store_revision"]):
@@ -1066,10 +1137,12 @@ class WorkerRecoveryProjectionTests(RepoCase):
                               summary="x" * 32001)
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         stop_text = str(caught.exception)
         worker = next(entry for entry in engine.run["dispatches"] if entry["role"] == "worker")
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    data={"invalid_output": True}, source={"task_id": "greet", "dispatch_id": worker["id"]})
         self.assertEqual((worker["status"], worker["error"]), ("invalid_blocked", engine.run["feedback"]["output_error"]))
         self.assertNotEqual(worker["error"], stop_text)
         update = self.outside / "environment-update.json"
@@ -1082,20 +1155,25 @@ class WorkerRecoveryProjectionTests(RepoCase):
         self.assertEqual(packet["feedback"]["output_error"], worker["error"])
         self.assertEqual(whole.count(worker["error"]), 1)
         self.assertNotIn("error", packet["recovery"]["source"])
-        self.assertNotIn("环境受阻", whole)
+        self.assertNotIn(stop_text, whole)
         self.assertEqual(packet["recovery"]["source"]["dispatch_id"], worker["id"])
 
 
 class RecoveryCapacityTests(RepoCase):
-    """A resume whose worker context sits just inside the budget completes exactly as before 4a."""
-    FAILURE = "service unavailable: " + "x" * 1900
-    # Smaller than the failure text (1,921 characters), so a second copy of it would exceed the budget; larger than
-    # the decide's lead over the worker here (1,001 characters on the merged tree, the same with a 116- and a
-    # 215-character temporary directory).
+    """The recovered worker fits near capacity with one copy of the failure."""
+    SHORT_FAILURE = "service unavailable"
+    FAILURE = SHORT_FAILURE + ": " + "x" * 1900
+    # Make the recovered worker require more context than the preceding commander.
+    INSTRUCTION = "Keep the implementation within the task's acceptance criteria.\n" * 32
+    # Less than the size of another copy of the failure.
     MARGIN = 1450
 
-    def scenario(self, padding, failure):
-        backend = ScriptedBackend()
+    def scenario(self, padding, failure, *, extra_instruction=""):
+        def instruct(backend, kwargs, packet, result):
+            if kwargs["kind"] == "decide":
+                result["instruction"] = self.INSTRUCTION + extra_instruction
+
+        backend = ScriptedBackend(instruct)
 
         def fail_first(backend, kwargs, packet):
             if kwargs["role"] == "worker" and len(backend.calls) == 1:
@@ -1115,15 +1193,34 @@ class RecoveryCapacityTests(RepoCase):
 
     def test_resume_at_the_capacity_edge_completes(self):
         budget = self.config.data["runtime"]["context_chars"]
-        _, _, calibrated = self.scenario(60000, "service unavailable")
-        padding = 60000 + (budget - self.MARGIN) - (calibrated + len(self.FAILURE) - len("service unavailable"))
+        calibration_padding = 60000
+        calibration, _, calibrated = self.scenario(calibration_padding, self.SHORT_FAILURE)
+        self.assertEqual(calibration["status"], "completed", calibration.get("stop"))
+        target = budget - self.MARGIN
+        padding = calibration_padding + target - calibrated - (len(self.FAILURE) - len(self.SHORT_FAILURE))
         result, backend, required = self.scenario(padding, self.FAILURE)
-        self.assertEqual(result["status"], "completed")
-        # Within a few characters of the calibrated edge: still far closer than one more copy of the failure.
-        self.assertLessEqual(abs(required - (budget - self.MARGIN)), 20)
+        self.assertEqual(result["status"], "completed", result.get("stop"))
+        self.assertAlmostEqual(required, target, delta=20)
+        self.assertGreater(budget - required, 0)
+        self.assertLess(budget - required, len(self.FAILURE))
         self.assertEqual(result["attempts"], {"greet": 2})
         self.assertEqual(result["agent_dispatches"], 5)
-        self.assertEqual([call["role"] for call in backend.calls].count("worker"), 2)
+        workers = [call["packet"] for call in backend.calls if call["role"] == "worker"]
+        self.assertEqual(len(workers), 2)
+        commander = next(call["packet"] for call in backend.calls if call["kind"] == "decide")
+        for packet in (commander, workers[-1]):
+            self.assertEqual(json.dumps(packet, ensure_ascii=False).count(self.FAILURE), 1)
+
+        # Put a second copy in the worker-only instruction at the same goal and budget.
+        blocked, backend, _ = self.scenario(padding, self.FAILURE, extra_instruction=self.FAILURE)
+        self.assertEqual(blocked["status"], "blocked", blocked.get("stop"))
+        stop = blocked["stop"]
+        self.assertEqual((stop["kind"], stop["reason"]), ("budget", "context_capacity"))
+        self.assertEqual(stop["data"]["scope"], "dispatch")
+        self.assertAlmostEqual(stop["data"]["required_chars"], required + len(self.FAILURE), delta=20)
+        self.assertEqual(blocked["attempts"], {"greet": 1})
+        self.assertEqual(blocked["agent_dispatches"], 2)
+        self.assertEqual([call["role"] for call in backend.calls], ["worker", "commander"])
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from harness.planning import Planner
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import HarnessError, read_json
 from harness.workspace_inputs import prepare_run
-from test_harness import ROOT, run_cli
+from test_harness import ROOT, run_cli, approve_first_plan, approve_first_plan_args
 from test_runtime_changes import ScriptedBackend, decided, revised, trigger_kind, update
 from test_scope_boundary import DECIDE_KEY, HeldCase, blocked_then, implement_after_rejection, rejection, request_of, saved
 import test_final_stage_recovery as final_stage
@@ -47,20 +47,25 @@ class NoDispatchTests(HeldCase):
     failed_check_outcome = final_stage.FinalStageRecoveryTests.failed_check_outcome
     fail_final_check = final_stage.FinalStageRecoveryTests.fail_final_check
 
-    def settle(self, engine, backend, **options):
+    def settle(self, engine, backend, *, approve=False, **options):
         """``resume --no-dispatch``: no model call, and ``paused`` saved alone; returns the saved ledger."""
         calls = len(backend.calls)
-        result = self.engine(backend).resume(engine.run["id"], no_dispatch=True, **options)
+        runtime = self.engine(backend)
+        ident = engine.run["id"]
+        if approve:
+            result = approve_first_plan(runtime, ident, no_dispatch=True, **options)
+        else:
+            result = runtime.resume(ident, no_dispatch=True, **options)
         after = saved(engine)
         self.assertEqual((result["status"], after["status"], len(backend.calls)), ("paused", "paused", calls))
         self.assertEqual([key for key in ("stop", "quota_wait") if key in after], [])
         self.assertEqual([key for key in RECEIPTS if after[key]], [])
         return after
 
-    def continued(self, engine, backend, status="completed"):
+    def continued(self, engine, backend, status="completed", **resume_options):
         """An ordinary resume in a fresh process reloads the paused ledger and continues; its first model call."""
         calls = len(backend.calls)
-        self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], status)
+        self.assertEqual(self.engine(backend).resume(engine.run["id"], **resume_options)["status"], status)
         return backend.calls[calls]
 
     def test_returned_implement_lands_then_pauses_before_its_worker(self):
@@ -123,9 +128,9 @@ class NoDispatchTests(HeldCase):
                          ("blocked", "scope_extension", before["stop"]["source"]["request_id"], calls))
 
     def test_rejected_first_plan_pauses_before_the_planning_decide(self):
-        """Final ruling 1 (a): the rejection keeps the old stop until the plan loop; the pause must not save it."""
+        """A rejected first plan can pause before the replacement planning call."""
         def change(backend, kwargs, packet, result):
-            if trigger_kind(kwargs, packet) == "plan" and "rejected_revision" in packet:
+            if trigger_kind(kwargs, packet) == "plan" and "rejected_proposals" in packet:
                 result["new_tasks"][0]["allowed_paths"] = ["src/**"]
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
@@ -137,7 +142,7 @@ class NoDispatchTests(HeldCase):
         self.assertEqual(after["tasks"], [])
         self.assertEqual(status_summary(after)["status"], "paused")
         first = self.continued(engine, backend, "awaiting_approval")
-        self.assertEqual((first["role"], first["packet"]["trigger"]["kind"], first["packet"]["rejected_revision"]["reason"]),
+        self.assertEqual((first["role"], first["packet"]["trigger"]["kind"], first["packet"]["rejected_proposals"][0]["reason"]),
                          ("commander", "plan", "Plan inside src"))
 
     def test_rejected_revision_pauses_before_the_decide_that_reads_it(self):
@@ -146,7 +151,7 @@ class NoDispatchTests(HeldCase):
         after = self.settle(engine, backend, reject_request=rejection(self, request_id))
         self.assertNotIn("pending_directive", after)
         first = self.continued(engine, backend)
-        self.assertEqual((first["role"], first["packet"]["rejected_revision"]["request_id"]), ("commander", request_id))
+        self.assertEqual((first["role"], first["packet"]["rejected_proposals"][0]["request_id"]), ("commander", request_id))
 
     def test_sealed_worker_return_replays_to_its_review_then_pauses(self):
         """Final ruling 1 (b): the replay runs before the execution loop clears the stop; with --step, the first pause wins."""
@@ -199,8 +204,8 @@ class NoDispatchTests(HeldCase):
         engine = self.engine(backend)
         engine.start("Implement greet", plan(), pause_after_plan=True)
         self.assertEqual(self.engine(backend).resume(engine.run["id"], no_dispatch=True)["status"], "awaiting_approval")
-        self.assertEqual((saved(engine)["plan_approved"], backend.calls), (False, []))
-        self.assertTrue(self.settle(engine, backend, approve_plan=True)["plan_approved"])
+        self.assertEqual((saved(engine)["plan_approvals"], backend.calls), ([], []))
+        self.assertTrue(self.settle(engine, backend, approve=True)["plan_approvals"])
         self.assertEqual(self.continued(engine, backend)["role"], "worker")
 
     def test_pause_ends_with_its_resume_on_a_reused_runtime(self):
@@ -208,7 +213,7 @@ class NoDispatchTests(HeldCase):
         runtime = self.engine(backend)
         runtime.start("Implement greet", plan(), pause_after_plan=True)
         paused = runtime.run["id"]
-        self.assertEqual(runtime.resume(paused, approve_plan=True, no_dispatch=True)["status"], "paused")
+        self.assertEqual(approve_first_plan(runtime, paused, no_dispatch=True)["status"], "paused")
         self.assertEqual(backend.calls, [])
         self.assertEqual(runtime.start("Implement greet", plan())["status"], "completed")
         self.assertNotEqual(runtime.run["id"], paused)
@@ -285,7 +290,7 @@ class NoDispatchTests(HeldCase):
         backend = ScriptedBackend()
         engine = self.engine(backend)
         engine.start("Implement greet", plan(), pause_after_plan=True)
-        code, errors = run_cli(self, backend, ["resume", engine.run["id"], "--approve-plan", "--no-dispatch",
+        code, errors = run_cli(self, backend, ["resume", engine.run["id"], *approve_first_plan_args(self, engine.run["id"]), "--no-dispatch",
                                                "--operation-id", "op-settle"])
         self.assertEqual((code, saved(engine)["status"], backend.calls), (0, "paused", []), errors)
         record = read_json(self.repo / ".harness" / "operations" / "op-settle.json")

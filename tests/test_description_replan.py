@@ -13,7 +13,7 @@ from harness import git
 from harness.contracts import review_approved, task_revision_error, validate_plan
 from harness.util import HarnessError, read_json, write_json
 import harness.worker_receipts as worker_receipts_module
-from test_harness import ROOT, RepoCase, walk_exit
+from test_harness import assert_stop, ROOT, RepoCase, walk_exit
 from test_runtime_changes import (READ_ONLY, ScriptedBackend, current_tasks, finding, revised, set_review, trigger_kind,
                                   update)
 
@@ -117,11 +117,12 @@ class DescriptionReplanTests(RepoCase):
     def plan_file(self, engine, revision=1):
         return read_json(engine.directory / "plans" / f"revision-{revision}.json")
 
-    def assert_stops_without_reset_or_calls(self, engine, backend, pattern=""):
+    def assert_stops_without_reset_or_calls(self, engine, backend, kind, reason, *, data=None, source=None):
         calls = copy.deepcopy(backend.calls)
         resumed = self.engine(backend)
-        with patch("harness.planning.git.archive_and_reset") as archive, self.assertRaisesRegex(HarnessError, pattern):
+        with patch("harness.planning.git.archive_and_reset") as archive, self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, kind, reason, data=data, source=source)
         archive.assert_not_called()
         self.assertEqual(backend.calls, calls)
         self.assert_no_archive(engine)
@@ -216,14 +217,16 @@ class DescriptionReplanTests(RepoCase):
                 else:
                     (engine.worktree / "extra.txt").write_text("An additional in-scope untracked file\n")
                 snapshot = engine.context.snapshot()
-                resumed = self.assert_stops_without_reset_or_calls(engine, backend, "修订保留候选的代码或暂存区已变化")
+                resumed = self.assert_stops_without_reset_or_calls(
+                    engine, backend, "workspace_mismatch", "candidate_changed")
                 self.assertEqual(resumed.context.snapshot(), snapshot)
                 self.assertIn("pending_revision", read_json(engine.directory / "state.json"))
 
     def test_published_guard_rejects_later_candidate_mutation_before_dispatch(self):
         engine, backend = self.interrupted("published")
         (engine.worktree / "notes.txt").unlink()
-        self.assert_stops_without_reset_or_calls(engine, backend, "待派发指令的代码快照已变化")
+        self.assert_stops_without_reset_or_calls(engine, backend, "workspace_mismatch", "candidate_changed",
+                                                 source={"task_id": "greet"})
         self.assertEqual((engine.worktree / "hello.py").read_text(), CANDIDATE)
 
     def test_missing_or_changed_plan_or_original_stops_without_new_calls(self):
@@ -233,13 +236,21 @@ class DescriptionReplanTests(RepoCase):
             with self.subTest(boundary=boundary, target=target, change=change):
                 engine, backend = self.interrupted(boundary)
                 content = self.plan_file(engine)
-                artifact = (engine.directory / "plans" / "revision-1.json" if target == "plan"
-                            else Path(content["source"]["artifact"]))
+                if target == "original":
+                    source = content["source"]
+                else:
+                    ledger = read_json(engine.directory / "state.json")
+                    reference = ledger["pending_revision"] if boundary == "pending" else ledger["plan_history"][-1]
+                    source = {key: reference[key] for key in ("artifact", "artifact_digest")}
+                artifact = Path(source["artifact"])
                 if change == "missing":
                     artifact.unlink()
                 else:
                     artifact.write_bytes(artifact.read_bytes() + b"\n")
-                self.assert_stops_without_reset_or_calls(engine, backend)
+                if boundary == "published" and change == "changed":
+                    source = None
+                self.assert_stops_without_reset_or_calls(engine, backend, "evidence", "runtime_integrity",
+                                                         source=source)
                 self.assert_candidate(engine.worktree)
 
     def test_pending_revision_replays_original_against_ledger_before_any_reset(self):
@@ -260,8 +271,47 @@ class DescriptionReplanTests(RepoCase):
                     write_json(path, content)
                     saved["pending_revision"]["artifact_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
                     write_json(engine.directory / "state.json", saved)
-                self.assert_stops_without_reset_or_calls(engine, backend)
+                self.assert_stops_without_reset_or_calls(engine, backend, "evidence", "runtime_integrity")
                 self.assert_candidate(engine.worktree)
+
+    def plan_with_requirement(self, **kwargs):
+        plan = DescriptionReplanTests.plan(self, **kwargs)
+        plan["tasks"][0]["evidence_requirements"] = [
+            {"id": "greeting", "acceptance_index": 0, "kind": "static", "path": "hello.py"}]
+        return plan
+
+    def test_pending_revision_rejects_type_only_change_in_bound_plan(self):
+        with patch.object(self, "plan", side_effect=self.plan_with_requirement):
+            engine, backend = self.interrupted()
+        path = engine.directory / "plans" / "revision-1.json"
+        content = read_json(path)
+        content["tasks"][0]["evidence_requirements"][0]["acceptance_index"] = False
+        write_json(path, content)
+        ledger = engine.directory / "state.json"
+        saved = read_json(ledger)
+        saved["pending_revision"]["artifact_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        write_json(ledger, saved)
+        calls = list(backend.calls)
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(saved["id"])
+        stop = caught.exception.stop
+        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
+        self.assertEqual(backend.calls, calls)
+        self.assert_candidate(engine.worktree)
+        self.assert_no_archive(engine)
+
+    def test_directive_gate_rechecks_type_of_live_task_copy(self):
+        with patch.object(self, "plan", side_effect=self.plan_with_requirement):
+            engine, _ = self.interrupted("published")
+        planning = engine.services.planning
+        snapshot = engine.context.snapshot()
+        planning.check_directive("greet", snapshot)
+        engine.run["tasks"][0]["evidence_requirements"][0]["acceptance_index"] = False
+        with self.assertRaises(HarnessError) as caught:
+            planning.check_directive("greet", snapshot)
+        stop = caught.exception.stop
+        self.assertEqual((stop["kind"], stop["reason"]), ("workspace_mismatch", "directive_mismatch"))
+        self.assert_candidate(engine.worktree)
 
     def test_published_directive_rejects_ledger_tampering_and_task_rebinding(self):
         for change in ("description", "acceptance", "scope", "current_task", "directive"):
@@ -279,7 +329,11 @@ class DescriptionReplanTests(RepoCase):
                 else:
                     saved["tasks"][0]["acceptance"].append("An unexplained acceptance change")
                 write_json(engine.directory / "state.json", saved)
-                self.assert_stops_without_reset_or_calls(engine, backend)
+                kind, reason = {
+                    "directive": ("runtime_failure", "invariant"),
+                    "current_task": ("evidence", "load_integrity"),
+                }.get(change, ("evidence", "runtime_integrity"))
+                self.assert_stops_without_reset_or_calls(engine, backend, kind, reason)
                 self.assert_candidate(engine.worktree)
 
     def test_head_or_git_binding_change_stops_without_archiving_candidate(self):
@@ -292,7 +346,12 @@ class DescriptionReplanTests(RepoCase):
                 else:
                     gitfile = engine.worktree / ".git"
                     gitfile.write_bytes(gitfile.read_bytes() + b"\n")
-                self.assert_stops_without_reset_or_calls(engine, backend)
+                if change == "head":
+                    self.assert_stops_without_reset_or_calls(
+                        engine, backend, "workspace_mismatch", "head_changed",
+                        data={"expected_head": engine.run["expected_head"]})
+                else:
+                    self.assert_stops_without_reset_or_calls(engine, backend, "workspace_mismatch", "binding_changed")
                 self.assertEqual((engine.worktree / "hello.py").read_text(), CANDIDATE)
                 self.assertEqual((engine.worktree / "notes.txt").read_text(), NOTES)
 
@@ -308,9 +367,10 @@ class DescriptionReplanTests(RepoCase):
                 raise OSError(28, "No space left on device")
             return original(path, value)
 
-        with patch.object(worker_receipts_module, "write_json", fail_worker), self.assertRaisesRegex(
-                HarnessError, "no budget was charged"):
+        with patch.object(worker_receipts_module, "write_json", fail_worker), self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "runtime_failure", "io",
+                    data={"error_type": "OSError"})
         after = read_json(engine.directory / "state.json")
         self.assertEqual(after["pending_directive"], saved["pending_directive"])
         self.assertEqual(after["attempts"], saved["attempts"])
@@ -335,13 +395,14 @@ class DescriptionReplanTests(RepoCase):
                 else:
                     git.git(engine.worktree, "add", "hello.py")
                 resumed = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "待派发指令的代码快照已变化"):
+                with self.assertRaises(HarnessError) as caught:
                     resumed.resume(engine.run["id"])
+                assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed",
+                            source={"task_id": "greet"})
                 after = read_json(engine.directory / "state.json")
                 self.assertEqual(after["pending_directive"], saved["pending_directive"])
                 self.assertEqual((after["attempts"], after["agent_dispatches"]), (saved["attempts"], saved["agent_dispatches"]))
-                entry = after["dispatches"][-1]
-                self.assertEqual((entry["role"], entry["invoked"]), ("worker", False))
+                self.assertEqual(after["dispatches"], saved["dispatches"])
                 self.assertEqual(len(backend.worker_ids), 1)
                 # Restoring the bound candidate lets the same directive dispatch.
                 if target == "bytes":
@@ -353,8 +414,16 @@ class DescriptionReplanTests(RepoCase):
                     git.git(engine.worktree, "add", "hello.py")
                     (engine.worktree / "hello.py").write_text(CANDIDATE)
                 # Row candidate-changed: the listed plain resume after the restore.
-                walk_exit(self, engine.directory, ("workspace_mismatch", "candidate_changed"), backend=backend,
-                          expect_status="completed")
+                result = walk_exit(self, engine.directory, ("workspace_mismatch", "candidate_changed"),
+                                   backend=backend, expect_status="completed")
+                worker, = [entry for entry in result["dispatches"][len(saved["dispatches"]):]
+                           if entry["role"] == "worker"]
+                self.assertIs(worker["invoked"], True)
+                self.assertEqual(worker["id"], backend.worker_ids[-1])
+                self.assertEqual(worker["directive_source"], saved["pending_directive"]["source"])
+                self.assertEqual(worker["snapshot_digest"], saved["pending_directive"]["snapshot_digest"])
+                self.assertEqual(result["attempts"], {"greet": 2})
+                self.assertEqual(backend.retained_seen, [2])
 
     def test_new_prerequisite_still_archives_candidate_before_other_task(self):
         backend = DescriptionBackend(self, prerequisite=True)
@@ -506,3 +575,26 @@ class DescriptionReplanTests(RepoCase):
                     engine, backend, revision, lambda content: change(content["tasks"]))
                 with self.assertRaises(HarnessError):
                     validate_plan({"tasks": versions[revision]})
+
+    def test_resume_refuses_a_plan_mirror_with_a_different_json_type(self):
+        plan = self.plan()
+        plan["tasks"][0]["evidence_requirements"] = [
+            {"id": "greeting", "acceptance_index": 0, "kind": "static", "path": "hello.py"}]
+        engine, backend = self.published_revisions(1, plan)
+        ledger = engine.directory / "state.json"
+        events = engine.directory / "events.jsonl"
+        saved, logged, dispatched = read_json(ledger), events.read_bytes(), copy.deepcopy(backend.calls)
+        for field in ("tasks", "original_tasks"):
+            for value in (False, 0.0):
+                with self.subTest(mirror=field, replacement=type(value)):
+                    changed = copy.deepcopy(saved)
+                    changed[field][0]["evidence_requirements"][0]["acceptance_index"] = value
+                    self.assertEqual(changed, saved)
+                    write_json(ledger, changed)
+                    raw = ledger.read_bytes()
+                    with self.assertRaises(HarnessError) as caught:
+                        self.engine(backend).resume(saved["id"])
+                    self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                                     ("evidence", "runtime_integrity"))
+                    self.assertEqual((ledger.read_bytes(), events.read_bytes(), backend.calls),
+                                     (raw, logged, dispatched))

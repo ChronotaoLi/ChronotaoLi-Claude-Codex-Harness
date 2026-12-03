@@ -271,7 +271,7 @@ class QuotaWait(RuntimeService):
             return {"wait": False, "reason": "unsaved_state"}
         if limit == 0:
             return {"wait": False, "reason": "disabled", "limit": limit}
-        if self.context.run["agent_dispatches"] >= self.context.config.data["runtime"]["max_agent_dispatches"]:
+        if self.context.run["agent_dispatches"] >= self.context.limits().value("max_agent_dispatches"):
             return {"wait": False, "reason": "dispatch_budget", "limit": limit}
         sampler = self.services.quota
         if not sampler.enabled():

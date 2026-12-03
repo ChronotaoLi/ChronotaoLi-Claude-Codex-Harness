@@ -8,7 +8,7 @@ import unittest
 from harness.command_server import Broker, command_id, create_manifest
 from harness.progress import CheckpointDeclarationError
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_progress_checkpoints import Runtime
 from test_runtime_changes import ScriptedBackend
 
@@ -84,8 +84,9 @@ class BrokerCheckpointLifecycleTests(RepoCase):
 
         backend = ScriptedBackend(block)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
         self.assertEqual(len(engine.run['task_checkpoints']), 1)
         raw = [Path(receipts[0][s + '_path']).read_bytes() for s in ('stdout', 'stderr')]
         for stream in ('stdout', 'stderr'):
@@ -142,6 +143,10 @@ class BrokerCheckpointBoundaryTests(unittest.TestCase):
         for path in (link, parent_link / self.output.name):
             with self.subTest(path=path), self.assertRaises(CheckpointDeclarationError):
                 self.runtime._declared_checkpoint_file(str(path), evidence_dispatch='worker')
-        self.output.write_bytes(b'x' * (1024 * 1024 + 1))
-        with self.assertRaisesRegex(CheckpointDeclarationError, 'exceeds 1 MiB'):
+        limit = 1024 * 1024
+        self.output.write_bytes(b'x' * limit)
+        self.assertEqual(self.runtime._declared_checkpoint_file(str(self.output), evidence_dispatch='worker'),
+                         b'x' * limit)
+        self.output.write_bytes(b'x' * (limit + 1))
+        with self.assertRaises(CheckpointDeclarationError):
             self.runtime._declared_checkpoint_file(str(self.output), evidence_dispatch='worker')

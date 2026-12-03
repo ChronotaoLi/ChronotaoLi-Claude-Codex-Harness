@@ -13,7 +13,7 @@ from .worker_receipts import read_worker_source
 from .commands import available_through
 from .recovery import RECOVERY_BUSY_KEYS, bound_result, run_files, snapshot_digest
 from .runtime_evidence import optional_bytes
-from .util import EvidenceError, HarnessError, dump, write_json
+from .util import EvidenceError, HarnessError, dump, same_json, write_json
 
 def _snapshot(context):
     if hasattr(context, 'snapshot'):
@@ -71,7 +71,7 @@ def _complete(context, category, row):
     record, _ = bound_result(run_files(context).under(category, row['id'] + '.json'), row, category)
     projection = {k: v for k, v in row.items() if k not in ('artifact', 'artifact_digest')}
     if (not isinstance(record, dict) or 'snapshot' in projection or 'snapshot' not in record
-            or _projection(record) != projection
+            or not same_json(_projection(record), projection)
             or row['id'] != _identity(category, {k: v for k, v in record.items() if k != 'id'})):
         raise HarnessError('evidence artifact disagrees with ledger')
     if snapshot_digest(record['snapshot']) != record.get('snapshot_digest'):
@@ -107,7 +107,8 @@ def prepare_continuation(context, task_id, result, worker_source, snapshot):
     rejections, _ = _rejections(context, history)
     stored = read_worker_source(context, task_id, worker_source)
     content = lambda value: {k: v for k, v in value.items() if k not in ('task_id', 'dispatch_id')}
-    if content(stored) != content(result) or result.get('status') != 'blocked' or result.get('blocker_kind') != 'continuation' or not result.get('continuation_request'):
+    if (not same_json(content(stored), content(result)) or result.get('status') != 'blocked'
+            or result.get('blocker_kind') != 'continuation' or not result.get('continuation_request')):
         raise HarnessError('continuation must bind the original blocked worker result', stop=stops.make("runtime_failure", "invariant"))
     if context.run.get('current_task') != task_id or task_id in context.run['accepted']:
         raise HarnessError('continuation requires current unaccepted task', stop=stops.make("runtime_failure", "invariant"))
@@ -156,14 +157,15 @@ def continuation_gate(context, current_snapshot=None):
     source_index = next(i for i, d in enumerate(context.run['dispatches']) if d['id'] == row['source']['dispatch_id'])
     if any(d.get('invoked', True) for d in context.run['dispatches'][source_index + 1:]):
         raise HarnessError('pending continuation superseded by a model invocation', stop=stops.make("runtime_failure", "invariant"))
-    config, request = _config(context), row['request']
+    request = row['request']
     if request['kind'] == 'commands':
+        config = _config(context)
         missing = [c for c in request['commands'] if available_through(c, config) is None]
         if missing:
             return {'kind': 'commands', 'task_id': row['task_id'], 'missing_commands': deepcopy(missing)}
     elif request['kind'] == 'budget':
         minimum = request['minimum_timeout_seconds']
-        if config['runtime']['agent_timeout_seconds'] < minimum:
+        if context.limits().value('agent_timeout_seconds') < minimum:
             return {'kind': 'budget', 'task_id': row['task_id'], 'minimum_timeout_seconds': minimum}
     else:
         raise HarnessError('unknown continuation kind', stop=stops.make("runtime_failure", "invariant"))
@@ -178,9 +180,9 @@ def continuation_stop(context, blocker):
     if blocker['kind'] == 'commands':
         return stops.make('continuation', 'commands_required', data={'missing_commands': blocker['missing_commands']},
                           source=source)
-    return stops.make('continuation', 'timeout_required', source=source, data={
-        'config_key': 'runtime.agent_timeout_seconds', 'minimum_timeout_seconds': blocker['minimum_timeout_seconds'],
-        'agent_timeout_seconds': _config(context)['runtime']['agent_timeout_seconds']})
+    key = 'agent_timeout_seconds'
+    return stops.make('continuation', 'timeout_required', source=source, data=stops.limit_data(
+        key, context.limits().value(key), 'required', blocker['minimum_timeout_seconds']))
 
 
 def resolve_continuation(context, current_snapshot=None):

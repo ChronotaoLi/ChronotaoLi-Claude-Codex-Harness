@@ -5,11 +5,12 @@ import json
 import unittest
 from pathlib import Path
 
+from harness import limits as run_limits
 from harness.config import DEFAULTS
 from harness.context import ContextCapacityError, compact_plan, compose, prompt_json
 from harness.contracts import apply_revision, task_revision_error
 from harness.util import HarnessError, dump, read_json
-from test_harness import RepoCase, ROOT, walk_exit
+from test_harness import RepoCase, ROOT, walk_exit, published_and_paused
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
@@ -105,7 +106,7 @@ class FinalContextCapacityTests(RepoCase):
             tasks.append(task)
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        engine.start("Implement greeting throughout the project", {"tasks": tasks}, pause_after_plan=True)
+        published_and_paused(engine, "Implement greeting throughout the project", {"tasks": tasks})
         report = engine.services.packets.final_context_capacity()
         self.assertEqual(report["status"], "projected_overflow")
         self.assertLess(report["required_chars"], report["budget_chars"])
@@ -114,9 +115,12 @@ class FinalContextCapacityTests(RepoCase):
         self.assertEqual(sum(engine.run["attempts"].values()), 0)
         self.assertEqual(engine.run["accepted"], {})
         self.config.data["runtime"]["context_chars"] = report["projected_chars"]
+        self.assertEqual(engine.services.packets.final_context_capacity(), report)
+        engine.run["limit_raises"].append(run_limits.prepare(
+            engine.run, {"context_chars": report["projected_chars"]}))
         self.assertEqual(engine.services.packets.final_context_capacity()["status"], "fits")
 
-    def test_required_overflow_saves_plan_before_workers_and_resumes_with_larger_budget(self):
+    def test_required_overflow_stops_before_plan_publication_and_resumes_with_larger_budget(self):
         plan = self.plan()
         plan["tasks"][0]["description"] = "Detailed acceptance context " * 1500
         backend = ScriptedBackend()
@@ -127,16 +131,22 @@ class FinalContextCapacityTests(RepoCase):
         report = saved["context_capacity"]
         self.assertEqual(report["status"], "required_overflow")
         self.assertEqual(saved["status"], "blocked")
-        self.assertEqual(saved["tasks"], plan["tasks"])
+        self.assertEqual(saved["tasks"], [])
         self.assertEqual(saved["original_tasks"], plan["tasks"])
-        self.assertEqual(len(saved["plan_history"]), 1)
+        self.assertEqual(saved["plan_history"], [])
+        self.assertFalse((engine.directory / "plans" / "revision-0.json").exists())
+        self.assertNotIn("empty_plan", saved["stop"]["data"])
         self.assertEqual(sum(saved["attempts"].values()), 0)
         self.assertEqual(backend.calls, [])
-        self.config.data["runtime"]["context_chars"] = report["projected_chars"] + 20000
         self.assertEqual((saved["stop"]["data"]["scope"], saved["stop"]["source"]), ("final_review", {}))
-        # Row context-final: the listed plain resume after raising context_chars.
-        result = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
-                           expect_status="completed")
+        # The listed value clears the overall preflight. The worker packet needs more.
+        after = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
+                          expect_status="blocked", expect_code=3)
+        self.assertEqual(after["stop"]["data"]["scope"], "dispatch")
+        self.assertGreater(after["stop"]["data"]["required_chars"], report["required_chars"])
+        self.assertEqual(backend.calls, [])
+        result = self.engine(backend).resume(saved["id"], **self.raise_resume_limits(
+            {"context_chars": report["projected_chars"] + 20000}))
         self.assertEqual(len(result["plan_history"]), 1)
         self.assertEqual(sum(result["attempts"].values()), 1)
         self.assertFalse(any(call["role"] == "commander" for call in backend.calls))
@@ -216,19 +226,19 @@ class FinalContextCapacityTests(RepoCase):
 
     def test_initial_candidate_defaults_to_its_own_original_obligations(self):
         engine = self.engine()
-        engine.start("Implement greeting", self.plan(), pause_after_plan=True)
+        published_and_paused(engine, "Implement greeting", self.plan())
         tasks = copy.deepcopy(engine.run["tasks"])
         engine.run.update(tasks=[], original_tasks=[])
         report = engine.services.packets.final_context_capacity(tasks)
         explicit = engine.services.packets.final_context_capacity(tasks, tasks)
         self.assertEqual(report, explicit)
-        self.config.data["runtime"]["context_chars"] = report["required_chars"] - 1
+        tasks[0]["description"] = "Detailed acceptance context " * 1500
         self.assertEqual(engine.services.packets.final_context_capacity(tasks)["status"], "required_overflow")
         self.assertEqual(engine.run["dispatches"], [])
 
     def test_projection_includes_verification_commands_and_bounded_output(self):
         engine = self.engine()
-        engine.start("Implement greeting", self.plan(), pause_after_plan=True)
+        published_and_paused(engine, "Implement greeting", self.plan())
         first = engine.services.packets.final_context_capacity()
         self.config.data["verification"]["commands"].append({"cwd": ".", "argv": ["python3", "check.py", "x" * 1000]})
         second = engine.services.packets.final_context_capacity()

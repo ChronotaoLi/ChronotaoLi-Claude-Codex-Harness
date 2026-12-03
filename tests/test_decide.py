@@ -14,7 +14,7 @@ from unittest import mock
 from harness import stops
 from harness.planning import Planner
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, crash_after_save, walk_exit
+from test_harness import assert_stop, RepoCase, crash_after_save, walk_exit, approve_first_plan
 from test_runtime_changes import READ_ONLY, ScriptedBackend, set_review, update
 
 KEY = "commander:decide:run"
@@ -226,9 +226,12 @@ class ImplementTests(DecideCase):
         script = Script(decide, work)
         engine = self.engine(script)
         plan = {"tasks": [task("a"), task("b"), task("c", ["a"]), task("d"), task("e")]}
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("gated", plan)
         run = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "handoff"},
+                    source={"request_id": run["decision_requests"][-1]["id"], "task_id": "c"})
         entries = self.commander_entries(run)
         self.assertEqual([d["status"] for d in entries], ["completed", "invalid", "completed", "invalid", "completed"])
         self.assertEqual(entries[2]["retry_of"], entries[1]["id"])
@@ -372,12 +375,18 @@ class RejectionReasonTests(DecideCase):
                 change(saved["pending_directive"]["source"])
                 write_json(engine.directory / "state.json", saved)
                 calls = len(script.calls)
+                event_log = engine.directory / "events.jsonl"
+                before = [line for line in event_log.read_text().splitlines()
+                          if json.loads(line)["event"].startswith("dispatch_")]
                 with self.assertRaises(HarnessError):
                     self.engine(script).resume(saved["id"])
                 run = self.state(engine)
                 self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("workspace_mismatch", "directive_mismatch"))
                 self.assertEqual(len(script.calls), calls)
                 self.assertEqual(run["attempts"], saved["attempts"])
+                self.assertEqual(run["dispatches"], saved["dispatches"])
+                self.assertEqual([line for line in event_log.read_text().splitlines()
+                                  if json.loads(line)["event"].startswith("dispatch_")], before)
                 self.assertEqual(run["pending_directive"], saved["pending_directive"])
 
 
@@ -433,9 +442,12 @@ class AskTests(DecideCase):
             return revise(selected="a", instruction="continue a", updates=[refine("a")])
         script = Script(decide, block_first("a"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, r"等待操作者决定：task_id=a request_id="):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("ask", {"tasks": [task("a"), task("b", ["a"])]})
         run = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": run["decision_requests"][-1]["id"], "task_id": "a"})
         request = run["decision_requests"][-1]
         self.assertEqual((request["kind"], request["source_task_id"], request["task_id"]), ("commander", "run", "a"))
         # The listed exit (row operator-answer): resume RUN --operator-decision FILE.
@@ -451,33 +463,47 @@ class AskTests(DecideCase):
     def test_unanswered_question_blocks_every_dispatch_even_after_budget_increases(self):
         script = Script(self.ask_on_blocker, block_first("a"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("ask", {"tasks": [task("a"), task("b")]})
         run = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": run["decision_requests"][-1]["id"], "task_id": "a"})
         count = len(script.calls)
         for raise_budgets in (False, True):
-            if raise_budgets:
-                self.config.data["runtime"]["max_agent_dispatches"] += 10
-                self.config.data["runtime"]["max_attempts"] += 2
-            with self.subTest(raise_budgets=raise_budgets), self.assertRaisesRegex(HarnessError, "等待操作者决定"):
-                self.engine(script).resume(run["id"])
+            limits = {
+                "max_agent_dispatches": run["config_snapshot"]["runtime"]["max_agent_dispatches"] + 10,
+                "task_attempts.a": run["config_snapshot"]["runtime"]["max_attempts"] + 2,
+            } if raise_budgets else {}
+            with self.subTest(raise_budgets=raise_budgets):
+                with self.assertRaises(HarnessError) as caught:
+                    self.engine(script).resume(run["id"], **self.raise_resume_limits(limits))
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"},
+                            source={"request_id": run["decision_requests"][-1]["id"], "task_id": "a"})
             self.assertEqual(len(script.calls), count)
             self.assertEqual(self.state(engine)["agent_dispatches"], run["agent_dispatches"])
 
     def test_stop_answer_blocks_until_it_is_revised_to_continue(self):
         script = Script(self.ask_on_blocker, block_first("a"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("ask", {"tasks": [task("a"), task("b", ["a"])]})
         run = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": run["decision_requests"][-1]["id"], "task_id": "a"})
         request = run["decision_requests"][-1]
         # The answer exit with a stop answer saves it and stops (exit 3) without a model call.
         count = len(script.calls)
         stopped = walk_exit(self, engine.directory, ("operator_decision", "answer_required"), backend=script,
                             fill={"FILE": self.answer(run, "stop", "Not now.")}, expect_code=3, expect_status="blocked")
         self.assertEqual((stopped["stop"]["reason"], len(script.calls)), ("operator_stopped", count))
-        with self.assertRaisesRegex(HarnessError, "操作者已决定停止"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(script).resume(run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "operator_stopped",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": "a"})
         self.assertEqual(len(script.calls), count)
         run = self.state(engine)
         # The listed exit (row operator-stopped): a new continue answer for the same request.
@@ -512,9 +538,12 @@ class AskTests(DecideCase):
                         if kwargs["role"] == "commander" and result.get("action") == "ask":
                             result.pop("updates", None)
                     script.change = drop
-                with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("ask", {"tasks": [task("a"), task("b", ["a"])]})
                 run = self.state(engine)
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"},
+                            source={"request_id": run["decision_requests"][-1]["id"], "task_id": "a"})
                 entry = self.commander_entries(run)[-1]
                 self.assertEqual(entry["status"], "invalid_asked")
                 self.assertTrue(entry["error"])
@@ -535,22 +564,25 @@ class AskTests(DecideCase):
             return None
         script = Script(decide)
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, r"等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("plan it", pause_after_plan=True)
         run = self.state(engine)
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": run["decision_requests"][-1]["id"], "task_id": "final"})
         self.assertEqual((run["tasks"], run["original_tasks"], run["plan_history"]), ([], [], []))
         # Approving a plan does not answer the question that precedes it: no plan is published yet,
         # so the approval is refused before any write and without a model call.
         raw, calls = (engine.directory / "state.json").read_bytes(), len(script.of("commander", "decide"))
-        with self.assertRaisesRegex(HarnessError, "首版计划尚未发布") as caught:
-            self.engine(script).resume(run["id"], approve_plan=True)
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("invalid_input", "plan_unpublished"))
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(script).resume(run["id"], approve_plan="proposal_" + "0" * 64)
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("invalid_input", "plan_not_awaiting"))
         self.assertEqual(((engine.directory / "state.json").read_bytes(), len(script.of("commander", "decide"))), (raw, calls))
         paused = self.engine(script).resume(run["id"], operator_decision=[self.answer(run)])
         self.assertEqual(paused["status"], "awaiting_approval")
         self.assertNotIn("pending_directive", paused)
         self.assertIsNone(paused.get("current_task"))
-        result = self.engine(script).resume(run["id"], approve_plan=True)
+        result = approve_first_plan(self.engine(script), run["id"])
         self.assertEqual(result["status"], "completed")
         decides = script.of("commander", "decide")
         self.assertEqual(decides[1]["packet"]["trigger"]["kind"], "plan")
@@ -629,8 +661,10 @@ class PlanCapacityTests(DecideCase):
     def test_oversized_supplied_plan_stops_without_a_model_call(self):
         script = Script()
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "计划的整体审阅必要上下文 .*请增加 context_chars"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("supplied", {"tasks": [task("a", description=self.HUGE)]})
+        assert_stop(self, caught.exception, "budget", "context_capacity",
+                    data={"limit_key": "context_chars", "scope": "final_review"})
         self.assertEqual(script.calls, [])
 
     def assert_unreadable_original_leaves_the_estimate_first(self, value):
@@ -749,8 +783,11 @@ class FoldedIdTests(DecideCase):
                                       new_tasks=[task(name, paths=["b.txt"]) for name in names])
                     return None
                 engine = self.engine(Script(decide, block_first("b")))
-                with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("folded", {"tasks": [task("a"), task("b", deps=["a"])]})
+                assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                            data={"role": "commander"},
+                            source={"task_id": "run", "dispatch_id": self.commander_entries(self.state(engine))[-1]["id"]})
                 run = self.state(engine)
                 entries = self.commander_entries(run)
                 self.assertTrue(all(repr(clash) in d["error"] for d in entries))
@@ -783,20 +820,20 @@ class BudgetConfigTests(DecideCase):
         self.config.data["runtime"]["max_attempts"] = 1
         script = Script(work=block_first("a"))
         engine = self.engine(script)
-        with self.assertRaises(HarnessError):
+        data = {"limit_key": "task_attempts.a", "limit": 1, "limit_value": 2, "used": 1}
+        source = {"task_id": "a"}
+        with self.assertRaises(HarnessError) as caught:
             engine.start("limit", {"tasks": [task("a")]})
         self.assertEqual(script.of("commander"), [])
-        def facts(stop):
-            return stop["kind"], stop["reason"], stop["data"]["config_key"], stop["data"]["limit"], stop["data"]["used"], stop["source"]
-        expected = ("budget", "task_attempts", "runtime.max_attempts", 1, 1, {"task_id": "a"})
-        self.assertEqual(facts(self.state(engine)["stop"]), expected)
+        assert_stop(self, caught.exception, "budget", "task_attempts", data=data, source=source)
+        self.assertEqual(self.state(engine)["stop"], stops.of(caught.exception))
         # The selected worker's attempt is checked again where it starts.
         resumed = self.engine(Script())
         resumed.load_run(engine.run["id"])
         with self.assertRaises(HarnessError) as raised:
             resumed.services.tasks.task_attempt(resumed.run["tasks"][0], {"selected_task": "a", "action": "implement",
                                                                           "instruction": None})
-        self.assertEqual(facts(stops.of(raised.exception)), expected)
+        assert_stop(self, raised.exception, "budget", "task_attempts", data=data, source=source)
 
 
 class LedgerLinkTests(DecideCase):
@@ -899,8 +936,10 @@ class LedgerLinkTests(DecideCase):
             return None
         script = Script(decide, block_first("a"))
         engine = self.engine(script)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("scope", {"tasks": [task("a")]})
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"z": ["z.txt"]}})
         saved = self.state(engine)
         held = self.commander_entries(saved)[-1]
         self.assertEqual((held["status"], saved["stop"]["data"]["gaps"]), ("completed", {"z": ["z.txt"]}))
@@ -957,12 +996,15 @@ class FieldReplayTests(DecideCase):
             return implement(tid)
         script = Script(decide, block_first("b", "c"), reject_first("a", "d"))
         engine = self.engine(script)
-        stops = 0
+        stopped_tasks = []
         try:
             engine.start("replay")
         except HarnessError as error:
-            self.assertIn("等待操作者决定", str(error))
-            stops += 1
+            request = self.state(engine)["decision_requests"][-1]
+            assert_stop(self, error, "operator_decision", "answer_required",
+                        data={"request_kind": "commander"},
+                        source={"request_id": request["id"], "task_id": "a"})
+            stopped_tasks.append(request["task_id"])
         for _ in range(6):
             run = self.state(engine)
             if run["status"] == "completed":
@@ -970,11 +1012,14 @@ class FieldReplayTests(DecideCase):
             try:
                 self.engine(script).resume(run["id"], operator_decision=[self.answer(run)])
             except HarnessError as error:
-                self.assertIn("等待操作者决定", str(error))
-                stops += 1
+                request = self.state(engine)["decision_requests"][-1]
+                assert_stop(self, error, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"},
+                            source={"request_id": request["id"], "task_id": request["task_id"]})
+                stopped_tasks.append(request["task_id"])
         run = self.state(engine)
         self.assertEqual(run["status"], "completed")
-        self.assertEqual(stops, 3)
+        self.assertEqual(stopped_tasks, ["a", "c", "d"])
         self.assertEqual(len(script.of("commander", "decide")), 8)
         self.assertEqual(len(script.calls), 23)
         self.assertEqual(len(run["plan_history"]), 5)

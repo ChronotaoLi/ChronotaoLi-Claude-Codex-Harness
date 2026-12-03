@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 
 from .git import protected_name
 from .git_query import covers
@@ -10,6 +11,15 @@ from .util import HarnessError, fold_name
 
 
 CWD_MAX_CHARS = 4096
+
+
+def command_environment(run_base):
+    """Give configured commands their run's starting commit, if bound to a run."""
+    env = os.environ.copy()
+    env.pop("HARNESS_RUN_BASE", None)
+    if run_base:
+        env["HARNESS_RUN_BASE"] = run_base
+    return env
 
 
 def _validate_cwd(cwd, field):

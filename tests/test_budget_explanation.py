@@ -20,22 +20,19 @@ class BudgetExplanationTests(unittest.TestCase):
                'agent_dispatches': 8,
                'config_snapshot': {'runtime': {'max_attempts': 5, 'max_agent_dispatches': 20}}}
         original = copy.deepcopy(run)
-        report = budget_explanation(run, {'x': 5})
+        report = budget_explanation(run)
         dimensions = report['dimensions']
         self.assertEqual(dimensions['actual_worker_invocations'], 5)
         self.assertEqual(dimensions['reviewed_worker_candidates'], 3)
         self.assertEqual(dimensions['worker_failure_verdicts']['invocation_failed'], 2)
         self.assertEqual(dimensions['invalid_outputs'], {'commander': 1, 'worker': 0, 'reviewer': 1})
-        self.assertEqual(report['limits']['task_work']['x']['remaining'], 0)
-        # There is no run-wide worker counter or limit to explain.
-        self.assertEqual(set(report['limits']), {'task_work', 'agent_dispatches'})
-        self.assertEqual(report['limits']['agent_dispatches'], {'used': 8, 'limit': 20, 'remaining': 12})
+        self.assertEqual(set(report), {'dimensions'})
         self.assertEqual(run, original)
 
     def test_unlinked_review_history_remains_unknown(self):
         run = {'dispatches': [{'id': 'old', 'role': 'worker', 'status': 'failed'}],
                'review_history': {'x': [{'artifact': 'r'}]}}
-        facts = budget_explanation(run, {})['dimensions']
+        facts = budget_explanation(run)['dimensions']
         self.assertEqual(facts['reviewed_worker_candidates'], 0)
         self.assertEqual(facts['unlinked_review_records'], 1)
 
@@ -44,7 +41,7 @@ class BudgetExplanationTests(unittest.TestCase):
                               'status': 'failed', 'worker_receipt_consumed': 'provider_failure',
                               'worker_return_evidence': {'state': 'retryable',
                                                          'provider': {'code': 'local_start', 'http_status': None}}}]}
-        dimensions = budget_explanation(run, {})['dimensions']
+        dimensions = budget_explanation(run)['dimensions']
         self.assertEqual(dimensions['charged_worker_invocations'], 1)
         self.assertEqual(dimensions['actual_worker_invocations'], 0)
         self.assertEqual(dimensions['worker_failure_verdicts']['local_start'], 1)

@@ -13,7 +13,7 @@ from harness.config import Config
 from harness.permission_smoke import permission_smoke
 from harness.tool_smoke import tool_smoke
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase, walk_exit
+from test_harness import ROOT, RepoCase, walk_exit, approve_first_plan, assert_stop
 from test_provider_usage import FIXTURE_PROCESS, FixtureCLIBackend
 
 
@@ -52,46 +52,15 @@ class RoleTurnLimitTests(unittest.TestCase):
             with self.subTest(limits=limits), self.assertRaisesRegex(HarnessError, "claude_max_turns_by_role"):
                 Config.validate(config.data)
 
-    def test_resume_compares_effective_limits_without_mutating_inputs(self):
-        cases = [
-            (50, {}, 50, {"worker": 200}, True),
-            (50, {"worker": 200}, 50, {"worker": 250}, True),
-            (50, {"worker": 200}, 200, {}, True),
-            (50, {"worker": 50}, 50, {}, True),
-            (50, {"worker": 200}, 50, {}, False),
-            (50, {"worker": 200}, 100, {}, False),
-            (50, {"worker": 200}, 250, {"worker": 199}, False),
-            (100, {}, 100, {"reviewer": 99}, False),
-            (100, {}, 100, {"commander": 99}, False),
-        ]
-        for old_default, old_roles, new_default, new_roles, allowed in cases:
-            config = self.config()
-            config.data["runtime"].update(claude_max_turns=old_default,
-                                          claude_max_turns_by_role=old_roles)
-            snapshot = copy.deepcopy(config.data)
-            config.data["runtime"].update(claude_max_turns=new_default,
-                                          claude_max_turns_by_role=new_roles)
-            before = copy.deepcopy((snapshot, config.data))
-            with self.subTest(case=(old_default, old_roles, new_default, new_roles)):
-                if allowed:
-                    changes = config.resume_changes(snapshot)
-                    if old_roles != new_roles:
-                        self.assertEqual(changes["claude_max_turns_by_role"],
-                                         {"old": old_roles, "new": new_roles})
-                else:
-                    with self.assertRaisesRegex(HarnessError, "只能保持或增大"):
-                        config.resume_changes(snapshot)
-                self.assertEqual((snapshot, config.data), before)
-
     def test_snapshot_without_role_table_is_rejected_without_default_inference(self):
         config = self.config()
         snapshot = copy.deepcopy(config.data)
         snapshot['runtime'].pop('claude_max_turns_by_role')
         with self.assertRaisesRegex(HarnessError, '快照字段缺失'):
-            config.resume_changes(snapshot)
+            config.resume_changes(snapshot, config.adopted())
         config.data["runtime"]["claude_max_turns_by_role"] = {"worker": 200}
         with self.assertRaisesRegex(HarnessError, '快照字段缺失'):
-            config.resume_changes(snapshot)
+            config.resume_changes(snapshot, config.adopted())
         self.assertNotIn("claude_max_turns_by_role", snapshot["runtime"])
 
     def test_smoke_explicit_limit_overrides_project_profile_without_calling_provider(self):
@@ -140,8 +109,11 @@ class RoleTurnLimitRecoveryTests(RepoCase):
             "worker": {"exit_code": 1, "envelope": {"subtype": "error_max_turns", "is_error": True,
                          "errors": ["Reached maximum number of turns (100)"], "num_turns": 101}}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "error_max_turns"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json"))
+        assert_stop(self, caught.exception, "budget", "agent_turns",
+                    data={"limit_key": "claude_max_turns_by_role.worker",
+                        "limit": 100, "limit_value": 200, "attempt_charged": True})
         first = engine.run["dispatches"][-1]
         artifact = engine.directory / "dispatches" / first["id"] / "process.stdout"
         original = artifact.read_bytes()
@@ -149,11 +121,10 @@ class RoleTurnLimitRecoveryTests(RepoCase):
         self.assertEqual(engine.run["attempts"], {"greet": 1})
         self.assertNotIn("attempt_exemption", first)
         self.assertEqual(len(backend.adapter_calls), 1)
-        self.config.data["runtime"]["claude_max_turns_by_role"] = {"worker": 200}
         backend.options = {"worker": {"envelope": {"num_turns": 256}}}
-        # Row agent-turns: the listed plain resume after raising the worker's turn limit.
+        # Row agent-turns: the listed --limit raises the worker turn limit.
         result = walk_exit(self, engine.directory, ("budget", "agent_turns"), backend=backend,
-                           expect_status="completed")
+                           expect_status="completed", choose=1)
         self.assertEqual(result["attempts"], {"greet": 2})
         self.assertEqual(sum(result["attempts"].values()), 2)
         self.assertEqual(result["agent_dispatches"], 5)
@@ -167,7 +138,7 @@ class RoleTurnLimitRecoveryTests(RepoCase):
         for call in workers:
             self.assertEqual(call["argv"][call["argv"].index("--model") + 1], self.config.role("worker")["model"])
 
-    def test_effective_decrease_rejects_resume_before_dispatch_and_preserves_ledger(self):
+    def test_explicit_turn_decrease_rejects_resume_before_dispatch_and_preserves_ledger(self):
         self.config.data["runtime"]["claude_max_turns_by_role"] = {"worker": 200}
         backend = BudgetFixtureBackend(self.config, self.repo / ".harness")
         engine = self.engine(backend)
@@ -175,7 +146,10 @@ class RoleTurnLimitRecoveryTests(RepoCase):
         state_path = engine.directory / "state.json"
         before = state_path.read_bytes()
         self.config.data["runtime"]["claude_max_turns_by_role"] = {}
-        with self.assertRaisesRegex(HarnessError, "只能保持或增大"):
-            self.engine(backend).resume(engine.run["id"], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(backend), engine.run["id"], limit=["claude_max_turns_by_role.worker=199"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"],
+                          caught.exception.stop["data"]["stage"]),
+                         ("invalid_input", "run_state", "limit_below_current"))
         self.assertEqual(state_path.read_bytes(), before)
         self.assertEqual(backend.adapter_calls, [])

@@ -5,12 +5,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from acceptance_support import accept_now
-from harness import git
+from harness import git, stops
 from harness.adapters import DemoBackend
 from harness.cleanup import cleanup_run
 from harness.memory import Memory, validate_proposals
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, after_save, walk_exit
+from test_harness import ROOT, RepoCase, after_save, assert_stop, walk_exit
 from test_runtime_changes import ScriptedBackend
 
 
@@ -52,8 +52,10 @@ class WorktreeBindingTests(unittest.TestCase):
             lambda: git.assert_removable_worktree(self.worktree, binding=self.binding),
         ]
         for operation in operations:
-            with self.subTest(operation=operation), self.assertRaisesRegex(HarnessError, "绑定"):
-                operation()
+            with self.subTest(operation=operation):
+                with self.assertRaises(HarnessError) as caught:
+                    operation()
+                assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assertFalse(archive.exists())
         self.assert_main_unchanged()
 
@@ -87,8 +89,9 @@ class WorktreeBindingTests(unittest.TestCase):
         metadata = self.worktree / ".git"
         metadata.unlink()
         metadata.mkdir()
-        with self.assertRaisesRegex(HarnessError, "绑定"):
+        with self.assertRaises(HarnessError) as caught:
             accept_now(self.worktree, [], "run", "task", ACCEPT_MESSAGE, binding=self.binding)
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assert_main_unchanged()
 
     def test_branch_redirect_at_unchanged_commit_is_rejected(self):
@@ -126,8 +129,9 @@ class WorktreeBindingTests(unittest.TestCase):
         self.assertNotEqual(binding["git_dir"], self.binding["git_dir"])
         self.assertNotEqual(Path(binding["git_dir"]).name, other.name)
         git.check_worktree_binding(other, binding)
-        with self.assertRaisesRegex(HarnessError, "分支绑定"):
+        with self.assertRaises(HarnessError) as caught:
             git.capture_worktree_binding(other, "harness/run")
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
 
     def test_ambient_git_overrides_cannot_redirect_index_or_worktree(self):
         (self.worktree / "a.txt").write_text("reviewed\n")
@@ -149,8 +153,9 @@ class WorktreeBindingTests(unittest.TestCase):
             return launch(argv, env, **kwargs)
 
         with patch.object(git, "_launch", side_effect=redirect_before_ref_write):
-            with self.assertRaisesRegex(HarnessError, "绑定"):
+            with self.assertRaises(HarnessError) as caught:
                 accept_now(self.worktree, ["a.txt"], "run", "task", ACCEPT_MESSAGE, binding=self.binding)
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assert_main_unchanged()
         self.assertNotEqual(git.git(self.repo, "rev-parse", "harness/run").strip(), self.base)
 
@@ -160,8 +165,9 @@ class WorktreeBindingTests(unittest.TestCase):
         binding = git.capture_worktree_binding(detached, None)
         self.assertEqual(git.head(detached, binding=binding), self.base)
         git.git(detached, "symbolic-ref", "HEAD", "refs/heads/main")
-        with self.assertRaisesRegex(HarnessError, "detached HEAD 绑定"):
+        with self.assertRaises(HarnessError) as caught:
             git.snapshot(detached, binding=binding)
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assert_main_unchanged()
 
     def test_memory_provenance_read_and_promotion_cannot_follow_redirected_gitfile(self):
@@ -172,10 +178,12 @@ class WorktreeBindingTests(unittest.TestCase):
         ident = memory.remember_proposals(validated, ["fixture"], self.base, "run", "task")[0]
         self.assertFalse(memory.read(ident)["possibly_stale"])
         (self.worktree / ".git").write_text(f"gitdir: {self.repo / '.git'}\n")
-        with self.assertRaisesRegex(HarnessError, "绑定"):
+        with self.assertRaises(HarnessError) as caught:
             memory.read(ident)
-        with self.assertRaisesRegex(HarnessError, "绑定"):
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
+        with self.assertRaises(HarnessError) as caught:
             memory.check_proposals(validated, ["fixture"], self.base)
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assert_main_unchanged()
 
 
@@ -192,10 +200,13 @@ class EngineWorktreeBindingTests(RepoCase):
         main_index = (self.repo / ".git" / "index").read_bytes()
         # The redirect makes the seal's snapshot fail: the returned result is never sealed, so the
         # immediate judgment stops at unsealed_return (spec-5 4.1); the cause stays on the dispatch.
-        with self.assertRaisesRegex(HarnessError, "before immutable seal"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
-        self.assertEqual((engine.run["stop"]["kind"], engine.run["stop"]["reason"]), ("evidence", "unsealed_return"))
-        self.assertIn("绑定", engine.run["dispatches"][-1]["error"])
+        dispatch = engine.run["dispatches"][-1]
+        assert_stop(self, caught.exception, "evidence", "unsealed_return",
+                    source={"task_id": "greet", "dispatch_id": dispatch["id"]})
+        self.assertEqual(engine.run["stop"], stops.of(caught.exception))
+        self.assertIn("绑定", dispatch["error"])
         self.assertFalse(engine.run["accepted"])
         self.assertEqual(len(backend.calls), 1)
         self.assertEqual(sum(engine.run["attempts"].values()), 1)
@@ -203,8 +214,9 @@ class EngineWorktreeBindingTests(RepoCase):
         self.assertEqual(git.git(self.repo, "rev-parse", engine.run["branch"]).strip(), base)
         self.assertEqual((self.repo / ".git" / "index").read_bytes(), main_index)
         self.assertFalse((self.repo / "hello.py").exists())
-        with self.assertRaisesRegex(HarnessError, "绑定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])  # the resume preflight reports the binding itself
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         walk_exit(self, engine.directory, ("evidence", "unsealed_return"), backend=backend,
                   expect_status="abandoned")
         removal = cleanup_run(self.repo, engine.run["id"], remove=True)["worktree"]
@@ -224,8 +236,9 @@ class EngineWorktreeBindingTests(RepoCase):
 
         change, state = after_save(engine, lambda run: "pending_acceptance" in run, redirect)
         with change:
-            with self.assertRaisesRegex(HarnessError, "绑定"):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start("Implement greet", read_json(ROOT / "examples" / "plan.json"))
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
         self.assertTrue(state["fired"])
         self.assertFalse(engine.run["accepted"])
         self.assertEqual(git.head(self.repo), base)

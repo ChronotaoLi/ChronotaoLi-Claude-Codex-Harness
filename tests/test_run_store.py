@@ -23,14 +23,9 @@ from harness.run_lifecycle import RunLifecycle
 from harness.run_store import RunStore
 from harness.state_files import LockedDirectory, StateReadError
 from harness.util import EvidenceError, HarnessError, dump, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase, approve_first_plan
 from test_provider_failures import FifoWatchdog
 from test_state_files import FakeOs, failing, held_lock
-
-
-def kind(error):
-    value = stops.of(error)
-    return value["kind"], value["reason"]
 
 
 def swap(directory, moved):
@@ -96,8 +91,9 @@ class RunStoreTests(unittest.TestCase):
         self.store.run["status"] = "accepted"
         self.store.commit()
         other.run["status"] = "blocked"
-        with self.assertRaisesRegex(HarnessError, "其他写入者"):
+        with self.assertRaises(HarnessError) as caught:
             other.commit()
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         self.assertEqual(self.load()["status"], "accepted")
 
     def test_competing_new_runs_cannot_replace_first_publication(self):
@@ -149,8 +145,9 @@ class RunStoreTests(unittest.TestCase):
         self.store.commit()
         path = self.root / "runs/run_one/state.json"
         path.write_text(path.read_text() + "\n")
-        with self.assertRaisesRegex(HarnessError, "其他写入者"):
+        with self.assertRaises(HarnessError) as caught:
             self.store.commit()
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
 
     def test_noncanonical_source_has_a_canonical_baseline_and_raw_compare_and_swap(self):
         self.store.attach(self.state())
@@ -224,8 +221,9 @@ class RunStoreTests(unittest.TestCase):
         path.write_bytes(external)
         self.store.resolve()
         self.assertIs(self.store._pending, pending)
-        with self.assertRaisesRegex(HarnessError, "其他写入者"):
+        with self.assertRaises(HarnessError) as caught:
             self.store.check_current()
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         self.assertEqual(path.read_bytes(), external)
         self.assertEqual(self.store.run["store_revision"], 1)
 
@@ -244,9 +242,9 @@ class RunStoreTests(unittest.TestCase):
         reader = RunStore(self.root)
         ledger = self.root / "runs" / stale["id"] / "state.json"
         original = ledger.read_bytes()
-        with self.assertRaisesRegex(HarnessError, "来源不一致") as caught:
+        with self.assertRaises(HarnessError) as caught:
             reader.attach(stale)
-        self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         self.assertEqual(ledger.read_bytes(), original)
         reader.attach(self.load())
         self.assertTrue(reader.matches_commit())
@@ -265,7 +263,7 @@ class RunStoreTests(unittest.TestCase):
         with patch.object(state_files.os, "replace", side_effect=OSError(errno.EIO, "I/O error")):
             with self.assertRaises(StateReadError) as caught:
                 self.store.commit()
-        self.assertEqual(kind(caught.exception), ("runtime_failure", "io"))
+        assert_stop(self, caught.exception, "runtime_failure", "io")
         self.assertNotIn("store_revision", self.store.run)
         self.assertFalse((self.root / "runs/run_one/state.json").exists())
         self.assertEqual(self.store.commit(), 1)
@@ -320,7 +318,7 @@ class DirectoryIdentityTests(unittest.TestCase):
     def assertReplaced(self, call):
         with self.assertRaises(HarnessError) as caught:
             call()
-        self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         return caught.exception
 
     def test_a_directory_replaced_before_a_commit_is_refused_before_anything_is_written(self):
@@ -362,7 +360,7 @@ class DirectoryIdentityTests(unittest.TestCase):
         for call in (self.store.commit, self.store.check_current):
             with self.assertRaises(HarnessError) as caught:
                 call()
-            self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+            assert_stop(self, caught.exception, "runtime_failure", "invariant")
             self.assertFalse(self.directory.exists())
 
     def test_a_run_lock_holder_binds_the_directory_the_store_locks(self):
@@ -435,7 +433,7 @@ class DirectoryIdentityTests(unittest.TestCase):
                     with laid_out(path, layout, make) as watchdog, self.assertRaises(EvidenceError) as caught:
                         call()
                     self.assertFalse(watchdog and watchdog.hung)
-                    self.assertEqual(kind(caught.exception), ("evidence", "runtime_integrity"))
+                    assert_stop(self, caught.exception, "evidence", "runtime_integrity")
                     self.assertEqual(stops.of(caught.exception)["source"], {"artifact": str(path)})
                     self.assertEqual((outside.read_bytes(), outside.with_name("missing").exists()), (b"keep", False))
                     self.assertEqual(self.ledger(), before)
@@ -463,8 +461,8 @@ class RunLockTests(RepoCase):
             return verify(lifecycle)
         with patch.object(RunLifecycle, "verify_assets_and_plan", replacing), \
                 self.assertRaises(HarnessError) as caught:
-            self.engine().resume(ident, approve_plan=True)
-        self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+            approve_first_plan(self.engine(), ident)
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
         self.assertEqual(((moved / "state.json").read_bytes(), (directory / "state.json").read_bytes()), (before, before))
 
     def moved(self):
@@ -486,7 +484,7 @@ class RunLockTests(RepoCase):
                     listing.append(sorted(os.listdir(directory)))
                 with patch.object(RunLifecycle, "load_run", replacing), self.assertRaises(HarnessError) as caught:
                     getattr(self.engine(), entry)(ident)
-                self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+                assert_stop(self, caught.exception, "runtime_failure", "invariant")
                 self.assertEqual(len(listing), 1)
                 self.assertNotIn("run.lock", listing[0])
                 self.assertEqual(sorted(os.listdir(directory)), listing[0])  # no run.lock, nothing else either
@@ -508,7 +506,7 @@ class RunLockTests(RepoCase):
                 with patch.object(run_lifecycle, "parse_current_ledger", moving), \
                         self.assertRaises(HarnessError) as caught:
                     getattr(self.engine(), entry)(ident)
-                self.assertEqual(kind(caught.exception), ("runtime_failure", "invariant"))
+                assert_stop(self, caught.exception, "runtime_failure", "invariant")
                 self.assertFalse(os.path.lexists(directory))  # never made again
                 self.assertEqual((sorted(os.listdir(moved)), (moved / "state.json").read_bytes()), (listing, before))
 
@@ -530,7 +528,7 @@ class RunLockTests(RepoCase):
                     with laid_out(lock, layout, make) as watchdog, self.assertRaises(EvidenceError) as caught:
                         getattr(engine, entry)(ident)
                     self.assertFalse(watchdog and watchdog.hung)
-                    self.assertEqual(kind(caught.exception), ("evidence", "runtime_integrity"))
+                    assert_stop(self, caught.exception, "evidence", "runtime_integrity")
                     self.assertEqual(stops.of(caught.exception)["source"], {"artifact": str(lock)})
                     self.assertEqual(sorted(os.listdir(outside)), ["target"])
                     self.assertEqual((outside / "target").read_bytes(), b"keep")
@@ -538,8 +536,9 @@ class RunLockTests(RepoCase):
         for entry in ("resume", "abandon"):
             with self.subTest(layout="held", entry=entry), held_lock(lock), self.assertRaises(HarnessError) as caught:
                 getattr(self.engine(), entry)(ident)
-            self.assertEqual((kind(caught.exception), stops.exit_code(caught.exception)), (("busy", "run_lock"), 3))
-        self.assertEqual(self.engine().resume(ident, approve_plan=True)["status"], "completed")
+            assert_stop(self, caught.exception, "busy", "run_lock")
+            self.assertEqual(stops.exit_code(caught.exception), 3)
+        self.assertEqual(approve_first_plan(self.engine(), ident)["status"], "completed")
 
     @staticmethod
     def umask():
@@ -567,8 +566,8 @@ class RunLockTests(RepoCase):
                     self.assertFalse(watchdog and watchdog.hung)
                     if layout == "eio":
                         self.assertEqual(stops.of(caught.exception)["data"]["error_type"], "OSError")
-                        self.assertEqual(kind(caught.exception), ("runtime_failure", "io"))
+                        assert_stop(self, caught.exception, "runtime_failure", "io")
                     else:
-                        self.assertEqual(kind(caught.exception), ("evidence", "load_integrity"))
+                        assert_stop(self, caught.exception, "evidence", "load_integrity")
                     self.assertEqual((outside / "copy.json").read_bytes(), kept)
-        self.assertEqual(self.engine().resume(ident, approve_plan=True)["status"], "completed")
+        self.assertEqual(approve_first_plan(self.engine(), ident)["status"], "completed")

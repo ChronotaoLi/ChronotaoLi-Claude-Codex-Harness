@@ -1,10 +1,13 @@
 """Resources and persistence barriers shared by named runtime services."""
 from __future__ import annotations
 import contextlib
+import json
+import stat
 import sys
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
-from . import git, interrupts
+from . import git, interrupts, limits
 from .adapters import CLIBackend
 from .budgets import work_attempts
 from .memory import Memory
@@ -13,6 +16,17 @@ from .run_store import RunStore, replaced
 from .state_files import LockUnavailable, StateFiles, holding
 from .util import (HarnessError, append_event, confirm_dispatches_exited, ensure_dispatches_exited, group_alive,
                    one_line, validate_command_directories, write_json)
+
+
+def ignored_file_order(entry):
+    size = entry["bytes"]
+    return (size is None, -size if size is not None else 0, entry["path"])
+
+
+def ignored_file_entry_bytes(entry):
+    return len(json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+               .encode("utf-8", errors="backslashreplace"))
+
 
 class RunContext:
     def __init__(self, config, repo, state=None, backend=None, commander="astra", operation=None):
@@ -26,7 +40,6 @@ class RunContext:
         self.operation = operation
         self.store = RunStore(self.state)
         self.saved_stop = None  # (outgoing error, exit code) for a confirmed stop in this call
-        self.reverify_requested = False
         self.no_dispatch_requested = False
         self._run_lock = None
         # Optional post-commit observer; failures propagate after durable state.
@@ -47,6 +60,9 @@ class RunContext:
     @property
     def worktree(self):
         return Path(self.run["worktree"])
+
+    def limits(self):
+        return limits.effective(self.run)
 
     def _check_snapshot_workspace(self):
         self.store.check_current()
@@ -70,6 +86,35 @@ class RunContext:
         except (HarnessError, OSError) as error:
             return {"coverage": "paths_only_not_contents", "entries": None, "entry_count": None,
                     "omitted_count": None, "error": str(error)[:500]}
+
+    def completion_ignored_files(self):
+        observation = {"worktree": self.run["worktree"], "observed_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            names = git.ignored_files(self.worktree, binding=self.run["worktree_binding"])
+        except (HarnessError, OSError) as error:
+            return {**observation, "status": "unavailable", "error": str(error)[:500] or type(error).__name__}
+
+        entries = []
+        for name in dict.fromkeys(names):
+            size = None
+            if not name.endswith("/"):
+                try:
+                    info = (self.worktree / name).lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        size = info.st_size
+                except OSError:
+                    pass
+            entries.append({"path": name, "bytes": size})
+
+        entries.sort(key=ignored_file_order)
+        retained, encoded_bytes = [], 2
+        for entry in entries[:git.IGNORED_LIMIT_ENTRIES]:
+            encoded_bytes += ignored_file_entry_bytes(entry) + bool(retained)
+            if encoded_bytes > git.IGNORED_LIMIT_BYTES:
+                break
+            retained.append(entry)
+        return {**observation, "status": "observed", "entries": retained,
+                "entry_count": len(entries), "omitted_count": len(entries) - len(retained)}
 
     @property
     def run_lock_descriptor(self) -> int | None:
@@ -146,10 +191,11 @@ class RunContext:
                 raise
         self.save(terminal=terminal)
 
-    def event(self, event, **fields):
+    def event(self, event, *, stderr_message=None, **fields):
         interrupts.require_outside_publication("event")
         append_event(self.directory / "events.jsonl", self.run["id"], event, **fields)
-        print(f"[harness] {event} {one_line(fields.get('task_id', ''))}", file=sys.stderr, flush=True)
+        text = stderr_message if stderr_message is not None else f"{event} {one_line(fields.get('task_id', ''))}"
+        print(f"[harness] {text}", file=sys.stderr, flush=True)
 
     def observe(self, event, **fields):
         """Append a best-effort observation that cannot change the lifecycle.

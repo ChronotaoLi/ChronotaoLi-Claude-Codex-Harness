@@ -36,7 +36,7 @@ from harness.task_lifecycle import TaskLifecycle
 from harness.util import HarnessError, ProcessTimeout, json_bytes, output_tail_text, read_json, write_json
 from harness.worker_receipts import WorkerReceipts
 from harness.worker_returns import inspect_return, validate_return_evidence
-from test_harness import ROOT, RepoCase, after_save, crash_after_save, crash_point, refused_by_cli, run_cli, walk_exit
+from test_harness import ROOT, RepoCase, after_save, crash_after_save, crash_point, refused_by_cli, run_cli, walk_exit, assert_stop
 from test_operations import OperationCase
 from test_runtime_changes import ScriptedBackend
 from test_worker_return_recovery import stub_provider_clis
@@ -231,15 +231,19 @@ class ClassifierTests(unittest.TestCase):
             validate_return_evidence(job, record)
             for change in ({"version": 1}, {"version": 2}, {"provider": None}, {"provider": {"code": "nope", "http_status": None}},
                            {"provider": {"code": "usage_limit", "http_status": "429"}}):
-                with self.subTest(change=change), self.assertRaisesRegex(HarnessError, "invalid worker return evidence"):
-                    validate_return_evidence(job, {**record, **change})
+                with self.subTest(change=change):
+                    with self.assertRaises(HarnessError) as caught:
+                        validate_return_evidence(job, {**record, **change})
+                    assert_stop(self, caught.exception, "evidence", "runtime_integrity")
             without = {key: value for key, value in record.items() if key != "provider"}
-            with self.assertRaisesRegex(HarnessError, "invalid worker return evidence"):
+            with self.assertRaises(HarnessError) as caught:
                 validate_return_evidence(job, without)
+            assert_stop(self, caught.exception, "evidence", "runtime_integrity")
             (job / "process.stdout").write_text('{"type":"result","subtype":"succ')
             invalid = inspect_return(job)
-            with self.assertRaisesRegex(HarnessError, "invalid worker return evidence"):
+            with self.assertRaises(HarnessError) as caught:
                 validate_return_evidence(job, {**invalid, "provider": {"code": "unknown", "http_status": None}})
+            assert_stop(self, caught.exception, "evidence", "runtime_integrity")
 
 
 REAL_FACTS = {"exit_confirmed": True, "api_error": "connection_failed", "terminal_reason": "api_error",
@@ -309,7 +313,9 @@ class StopFactsTests(unittest.TestCase):
 
             def data(code="transport", http_status=None, attempt_charged=None, **changes):
                 return dispatch.failure_stop(code, http_status, role="worker", provider="claude", dispatch_id="w1",
-                                             task_id="greet", timeout=600, artifacts={"job": job, **digests, **changes},
+                                             task_id="greet", call_limits={"agent_timeout_seconds": 600,
+                                                                                  "claude_max_turns": 20, "verify_timeout_seconds": 30},
+                                             artifacts={"job": job, **digests, **changes},
                                              attempt_charged=attempt_charged)["data"]
             base = {"role": "worker", "provider": "claude"}
             self.assertEqual(data(attempt_charged=False), {**base, **REAL_FACTS, "attempt_charged": False})
@@ -321,8 +327,9 @@ class StopFactsTests(unittest.TestCase):
                         self.assertEqual(data("rate_limit", 429, True, **{name: digest}),
                                          {**base, "http_status": 429, "attempt_charged": True})
             # A timeout or a start failure shows the record's exit confirmation, never labels or the HTTP state.
-            self.assertEqual(data("agent_timeout"), {"role": "worker", "config_key": "runtime.agent_timeout_seconds",
-                                                     "limit_seconds": 600, "exit_confirmed": True})
+            self.assertEqual(data("agent_timeout"), {"role": "worker", "limit_key": "agent_timeout_seconds",
+                                                     "limit": 600, "limit_value": 1200,
+                                                     "limit_basis": "suggested", "exit_confirmed": True})
             self.assertEqual(data("local_start"), {**base, "exit_confirmed": True})
             (job / "process.stdout").unlink()   # absent when typed and now: None never matches None
             self.assertEqual(data("unknown", **{"process.stdout": None}), base)
@@ -346,7 +353,7 @@ class BudgetExplanationTests(unittest.TestCase):
             {"id": "w3", "role": "worker", "task_id": "x", "invoked": True, "status": "completed",
              "worker_outcome": "environment_blocked", "attempt_exemption": blocker},
             {**judged("w4", "rate_limit"), "worker_return_evidence": "damaged"}]}
-        dimensions = budget_explanation(run, {"x": 2})["dimensions"]
+        dimensions = budget_explanation(run)["dimensions"]
         self.assertNotIn("failed_worker_invocations", dimensions)
         verdicts = dimensions["worker_failure_verdicts"]
         self.assertEqual((verdicts["usage_limit"], verdicts["agent_timeout"], verdicts["malformed"]), (1, 1, 1))
@@ -462,7 +469,7 @@ class ImmediateJudgmentTests(RepoCase):
 
             fresh = self.engine(backend)
             fresh.load_run(state["id"])
-            fresh.services.budgets.validate_provider_exemption(entry, entry["attempt_exemption"], {"greet"})
+            fresh.services.budgets.validate_provider_exemption(entry, entry["attempt_exemption"])
             refused_by_cli(self, backend, ["resume", state["id"]], ("budget", "agent_dispatches"), 3)
             result = saved(engine)
         self.assertEqual(backend.calls, ["worker", "commander", "worker"])
@@ -548,7 +555,7 @@ class ImmediateJudgmentTests(RepoCase):
         fresh = self.engine(backend)
         fresh.load_run(state["id"])
         exemption = entry["attempt_exemption"]
-        fresh.services.budgets.validate_provider_exemption(entry, exemption, {"greet"})
+        fresh.services.budgets.validate_provider_exemption(entry, exemption)
         copy_path = engine.directory / "dispatches" / entry["id"] / "provider-result.json"
         original = copy_path.read_bytes()
         self.assertEqual(original[-1:], b"\n")
@@ -558,8 +565,9 @@ class ImmediateJudgmentTests(RepoCase):
                     copy_path.write_bytes(original[:-1] + b" ")
                 else:
                     copy_path.unlink()
-                with self.assertRaisesRegex(HarnessError, "worker return evidence changed"):
-                    fresh.services.budgets.validate_provider_exemption(entry, exemption, {"greet"})
+                with self.assertRaises(HarnessError) as caught:
+                    fresh.services.budgets.validate_provider_exemption(entry, exemption)
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity")
                 refused_by_cli(self, backend, ["resume", state["id"]], ("evidence", "load_integrity"), 1)
                 self.assertEqual(backend.calls, ["worker"])
                 copy_path.write_bytes(original)
@@ -643,9 +651,11 @@ class ImmediateJudgmentTests(RepoCase):
                 state = saved(engine)
                 self.assertIn("worker:implement:greet", state["worker_receipts"])  # S_f only: not judged yet
                 fresh = self.engine(backend)
-                with patch.object(fresh.services.tasks, "task_attempt", side_effect=HarnessError("stop before work")):
-                    with self.assertRaisesRegex(HarnessError, "stop before work"):
+                sentinel = HarnessError("stop before work")
+                with patch.object(fresh.services.tasks, "task_attempt", side_effect=sentinel):
+                    with self.assertRaises(HarnessError) as caught:
                         fresh.resume(state["id"])
+                self.assertIs(caught.exception, sentinel)
                 self.assertEqual(verdict(saved(engine), engine.directory), expected)
 
     def test_judgment_exemption_and_consumption_share_one_commit(self):
@@ -731,9 +741,10 @@ class ImmediateJudgmentTests(RepoCase):
         original = stdout.read_bytes()
         stdout.write_bytes(original.replace(b"usage_limit_reached", b"overloaded_error"))
         for action in ("resume", "abandon"):
-            with self.subTest(action=action), self.assertRaisesRegex(HarnessError, "return evidence changed") as caught:
-                getattr(self.engine(backend), action)(engine.run["id"])
-            self.assertEqual(stops.of(caught.exception)["reason"], "load_integrity")
+            with self.subTest(action=action):
+                with self.assertRaises(HarnessError) as caught:
+                    getattr(self.engine(backend), action)(engine.run["id"])
+                assert_stop(self, caught.exception, "evidence", "load_integrity")
         stdout.write_bytes(original)
         state_path = engine.directory / "state.json"
         clean = read_json(state_path)
@@ -756,10 +767,11 @@ class ImmediateJudgmentTests(RepoCase):
         fresh = self.engine(backend)
         tamper, _ = after_save(fresh, lambda run: run.get("status") == "running",
                                lambda: stdout.write_bytes(original + b"\n"))
-        with tamper, self.assertRaisesRegex(HarnessError, "return evidence changed") as caught:
+        with tamper, self.assertRaises(HarnessError) as caught:
             fresh.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "load_integrity",
+                    data={"superseded": {"kind": "evidence", "reason": "runtime_integrity"}})
         self.assertEqual(len(backend.calls), calls)  # refused before the next model call
-        self.assertEqual(stops.of(caught.exception)["reason"], "load_integrity")
 
     def test_changed_transport_original_is_refused_at_load(self):
         engine, backend, _ = self.failed(REAL_CONNECTION_REFUSED)
@@ -770,9 +782,10 @@ class ImmediateJudgmentTests(RepoCase):
         stdout.write_bytes(changed)
         calls = len(backend.calls)
         for action in ("resume", "abandon"):
-            with self.subTest(action=action), self.assertRaisesRegex(HarnessError, "return evidence changed") as caught:
-                getattr(self.engine(backend), action)(engine.run["id"])
-            self.assertEqual(stops.of(caught.exception)["reason"], "load_integrity")
+            with self.subTest(action=action):
+                with self.assertRaises(HarnessError) as caught:
+                    getattr(self.engine(backend), action)(engine.run["id"])
+                assert_stop(self, caught.exception, "evidence", "load_integrity")
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(worker(saved(engine))["attempt_exemption"]["code"], "transport")
 
@@ -781,8 +794,10 @@ class ImmediateJudgmentTests(RepoCase):
         engine, backend, _ = self.failed()
         self.assertEqual(saved(engine)["agent_dispatches"], 1)
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "派发次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "limit": 1, "used": 1})
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(saved(engine)["agent_dispatches"], 1)
 
@@ -856,9 +871,11 @@ class ImmediateJudgmentTests(RepoCase):
                 self.assertNotEqual(state.get("worker_recovery", {}).get("greet", {}).get("dispatch_id"), entry["id"])
                 self.assertEqual(state["status"], "running" if death else "interrupted")
                 fresh = self.engine(backend)
-                with patch.object(fresh.services.tasks, "task_attempt", side_effect=HarnessError("stop before work")):
-                    with self.assertRaisesRegex(HarnessError, "stop before work"):
+                sentinel = HarnessError("stop before work")
+                with patch.object(fresh.services.tasks, "task_attempt", side_effect=sentinel):
+                    with self.assertRaises(HarnessError) as caught:
                         fresh.resume(state["id"])   # judged on resume without a stop of its own
+                self.assertIs(caught.exception, sentinel)
                 self.assertEqual(verdict(saved(engine), engine.directory), expected)
                 result = self.engine(backend).resume(state["id"])
                 self.assertEqual(result["status"], "completed")
@@ -879,9 +896,10 @@ class ImmediateJudgmentTests(RepoCase):
                         "blocker_kind": "none", "proposed_memories": [], "commit_message": {"subject": "x", "body": ""}}}
                 return super().invoke(**kwargs)
         engine = self.engine(ObjectThenExit(self.config, self.repo, None))
-        with self.assertRaisesRegex(HarnessError, "before immutable seal") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
-        self.assertEqual(stops.of(caught.exception)["reason"], "unsealed_return")
+        assert_stop(self, caught.exception, "evidence", "unsealed_return",
+                    source={"task_id": "greet", "dispatch_id": worker(engine.run)["id"]})
         entry = worker(saved(engine))
         self.assertEqual((entry["worker_return_evidence"]["state"], entry["worker_return_evidence"]["provider"]),
                          ("returned", None))
@@ -890,16 +908,18 @@ class ImmediateJudgmentTests(RepoCase):
         # A sealed return that later fails a local gate keeps its sealed receipt.
         engine = self.engine(DemoBackend())
         failing = {"once": True}
+        injected = HarnessError("post-seal local gate failed")
         real = WorkerReceipts._finish
 
         def finish(receipts, key, task):
             if failing["once"]:
                 failing["once"] = False
-                raise HarnessError("post-seal local gate failed")
+                raise injected
             return real(receipts, key, task)
         with patch.object(WorkerReceipts, "_finish", finish), \
-                self.assertRaisesRegex(HarnessError, "post-seal local gate failed"):
+                self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
+        self.assertIs(caught.exception, injected)
         state = saved(engine)
         entry = worker(state)
         self.assertEqual(state["worker_receipts"]["worker:implement:greet"]["phase"], "sealed")
@@ -1396,7 +1416,9 @@ class CommanderFailureTests(RepoCase):
                 watchdog = FifoWatchdog(job / "process.stdout")
                 try:
                     stop = dispatch.invocation_stop(HarnessError("synthetic failure"), job=job, role=role,
-                                                    provider="claude", dispatch_id="probe", task_id="greet", timeout=60)
+                                                    provider="claude", dispatch_id="probe", task_id="greet",
+                                                    call_limits={"agent_timeout_seconds": 60, "claude_max_turns": 20,
+                                                                 "verify_timeout_seconds": 30})
                 finally:
                     hung = watchdog.stop()
                 self.assertFalse(hung)

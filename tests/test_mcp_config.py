@@ -9,7 +9,7 @@ from harness.adapters import DemoBackend
 from harness.config import Config
 from harness.shared import mcp_configs, toml_value, validate_mcp
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, after_save, prepared_entry
+from test_harness import ROOT, RepoCase, after_role_input
 
 
 class MCPConfigTests(unittest.TestCase):
@@ -144,8 +144,8 @@ class MCPPreflightLifecycleTests(RepoCase):
         backend = DemoBackend()
         engine = self.engine(backend)
         # The MCP configuration is damaged while the worker call is being prepared.
-        corrupt_mcp, state = after_save(
-            engine, prepared_entry("worker"),
+        corrupt_mcp, state = after_role_input(
+            engine, "worker",
             lambda: write_json(path, {"servers": {"worker_service": {"transport": "http"}}}))
         with corrupt_mcp, patch.object(backend, "invoke", wraps=backend.invoke) as invoke:
             with self.assertRaises(HarnessError) as raised:
@@ -157,9 +157,7 @@ class MCPPreflightLifecycleTests(RepoCase):
         self.assertEqual(sum(saved["attempts"].values()), 0)
         self.assertEqual(saved["attempts"], {})
         self.assertEqual(saved["agent_dispatches"], 0)
-        self.assertEqual(len(saved["dispatches"]), 1)
-        self.assertEqual(saved["dispatches"][0]["status"], "failed")
-        self.assertTrue(saved["dispatches"][0]["exit_confirmed"])
+        self.assertEqual(saved["dispatches"], [])
         path.write_bytes(original)
         result = self.engine().resume(saved["id"])
         self.assertEqual(result["status"], "completed")

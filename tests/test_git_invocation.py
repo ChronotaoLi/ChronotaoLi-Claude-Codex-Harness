@@ -38,7 +38,7 @@ from harness import (cleanup, cli, command_server, dashboard, finalization, git,
 from harness.config import Config
 from harness.util import HarnessError, read_json
 from test_decide import Script, block_first, blocked_by_task, revise, task
-from test_harness import ROOT, RepoCase, cli_notice, write_project_config
+from test_harness import ROOT, RepoCase, assert_stop, cli_notice, write_project_config
 from test_runtime_changes import update
 
 IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false")
@@ -468,8 +468,9 @@ class ConstructionTests(unittest.TestCase):
         binding = git.add_worktree(self.repo, linked, "HEAD")
         markers.reset()
         before = (self.repo / ".git" / "index").read_bytes()
+        nested_failure = ValueError("nested scope")
         with git.read_only():
-            with self.assertRaisesRegex(ValueError, "nested scope"):
+            with self.assertRaises(ValueError) as caught:
                 with git.read_only():
                     self.assert_invariant(lambda: git.clean(self.repo))
                     self.assert_invariant(lambda: git.clean(linked, binding=binding))
@@ -478,16 +479,19 @@ class ConstructionTests(unittest.TestCase):
                         with self.subTest(effect=effect):
                             self.assert_invariant(lambda: git.invocation(
                                 self.repo, ("rev-parse", "HEAD"), effect=effect, deadline=time.monotonic() + 5))
-                    raise ValueError("nested scope")
+                    raise nested_failure
+            self.assertIs(caught.exception, nested_failure)
             self.assert_invariant(lambda: git.clean(self.repo))
             with self.launches() as started:
                 self.assertEqual(git.git(self.repo, "ls-files", effect=git.READ), "x\n")
             self.assertEqual(len(started), 1)
             self.assertEqual(markers.read(), [])
         self.assertEqual((self.repo / ".git" / "index").read_bytes(), before)
-        with self.assertRaisesRegex(ValueError, "outer scope"):
+        outer_failure = ValueError("outer scope")
+        with self.assertRaises(ValueError) as caught:
             with git.read_only():
-                raise ValueError("outer scope")
+                raise outer_failure
+        self.assertIs(caught.exception, outer_failure)
 
         with self.launches() as started:
             self.assertTrue(git.clean(self.repo))
@@ -1763,7 +1767,6 @@ class WorktreeCreationTests(IsolatedRepoCase):
         path, message = self.failed_run()
         self.assertIn("git reset -q --hard failed", message)
         self.assertIn("fixture.txt", message)
-        self.assertNotIn("未能完全撤回", message)
         self.assertFalse(os.path.lexists(path))
         self.assert_registration(path, present=False)
 
@@ -1816,8 +1819,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
                     mode = volume.stat().st_mode if inaccessible else None
                     try:
                         with patch.object(git, "_launch", side_effect=launch), \
-                                self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                                self.assertRaises(HarnessError) as error:
                             git.add_worktree(self.repo, path, "HEAD")
+                        assert_stop(self, error.exception, "runtime_failure", "io")
                     finally:
                         if mode is not None:
                             volume.chmod(mode)
@@ -1825,7 +1829,7 @@ class WorktreeCreationTests(IsolatedRepoCase):
                     self.assertEqual(list(registry.glob("*/gitdir")), [backlink])
                     self.assertEqual(backlink.read_bytes(), original)
                     self.assertEqual(plain_git(self.repo, "worktree", "list", "--porcelain", "-z").stdout, before)
-                    self.assertNotIn("未能完全撤回", str(error.exception))
+                    self.assertIsNone(error.exception.__cause__)
             finally:
                 if missing:
                     offline.rename(volume)
@@ -1875,21 +1879,24 @@ class WorktreeCreationTests(IsolatedRepoCase):
                     with self.subTest(launch=launch.__name__, name=name, retained=retained):
                         with patch.object(git, "_launch", side_effect=launch), \
                                 patch.object(git, "git", side_effect=remove), \
-                                self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                                self.assertRaises(HarnessError) as error:
                             git.add_worktree(repo, path, head, binding=origin)
+                        assert_stop(self, error.exception, "runtime_failure", "io")
                         self.assertEqual(path.is_dir(), retained)
                         self.assert_registration(path, present=retained)
                         if retained:
+                            assert_stop(self, error.exception.__cause__, "runtime_failure", "io")
                             self.assertIn("目录 present，登记 present", str(error.exception))
                             plain_git(self.repo, "worktree", "remove", "--force", str(path))
                         else:
-                            self.assertNotIn("未能完全撤回", str(error.exception))
+                            self.assertIsNone(error.exception.__cause__)
 
     def test_a_relative_backlink_is_ambiguous_without_nul_listing(self):
         path = self.scratch / "retained checkout"
         native_nul = plain_git(self.repo, "worktree", "list", "--porcelain", "-z", check=False).returncode == 0
         real_process, real_launch = git.git_process, git._launch
         reset_bindings = []
+        reset_failure = HarnessError("fixture reset failure")
 
         def fail_checkout(repo, *args, **kwargs):
             if args == ("reset", "-q", "--hard", "--no-recurse-submodules"):
@@ -1898,7 +1905,7 @@ class WorktreeCreationTests(IsolatedRepoCase):
                 admin = Path(binding["git_dir"])
                 relative = os.path.relpath(Path(binding["worktree"]) / ".git", admin)
                 (admin / "gitdir").write_bytes(os.fsencode(relative) + b"\n")
-                raise HarnessError("fixture reset failure")
+                raise reset_failure
             return real_process(repo, *args, **kwargs)
 
         def launch(argv, env, **kwargs):
@@ -1913,8 +1920,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
             return real_launch(argv, env, **kwargs)
 
         with patch.object(git, "git_process", side_effect=fail_checkout), patch.object(git, "_launch", side_effect=launch), \
-                self.assertRaisesRegex(HarnessError, "fixture reset failure") as error:
+                self.assertRaises(HarnessError) as error:
             git.add_worktree(self.repo, path, "HEAD")
+        self.assertIs(error.exception.__cause__, reset_failure)
         self.assertEqual(reset_bindings, [str(path.resolve())])
         self.assertTrue(path.is_dir())
         if not native_nul:
@@ -1947,7 +1955,7 @@ class WorktreeCreationTests(IsolatedRepoCase):
                         self.assertIn("fixture remove failure", str(error.exception))
                         plain_git(self.repo, "worktree", "remove", "--force", str(path))
                     else:
-                        self.assertNotIn("未能完全撤回", str(error.exception))
+                        self.assertIsNone(error.exception.__cause__)
 
     def test_rollback_uses_the_creation_binding_for_the_registration_query(self):
         canonical_parent = self.scratch.resolve()
@@ -1961,6 +1969,7 @@ class WorktreeCreationTests(IsolatedRepoCase):
         for supports_nul in (True, False):
             with self.subTest(supports_nul=supports_nul):
                 reset_failed = False
+                reset_failure = HarnessError("fixture reset failure")
 
                 def resolve(checkout, *args, **kwargs):
                     if reset_failed and checkout == path:
@@ -1977,7 +1986,7 @@ class WorktreeCreationTests(IsolatedRepoCase):
                     if args == ("reset", "-q", "--hard", "--no-recurse-submodules"):
                         self.assertEqual(kwargs["binding"]["worktree"], str(path))
                         reset_failed = True
-                        raise HarnessError("fixture reset failure")
+                        raise reset_failure
                     if args == ("worktree", "list", "--porcelain", "-z"):
                         if supports_nul:
                             return subprocess.CompletedProcess(
@@ -1988,8 +1997,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
 
                 with patch.object(Path, "resolve", resolve), patch.object(git, "git", side_effect=command), \
                         patch.object(git, "git_process", side_effect=process), \
-                        self.assertRaisesRegex(HarnessError, "fixture reset failure") as error:
+                        self.assertRaises(HarnessError) as error:
                     git.add_worktree(self.repo, path, "HEAD")
+                self.assertIs(error.exception.__cause__, reset_failure)
                 self.assertTrue(reset_failed)
                 self.assertIn(f"{path}：目录 present，登记 present", str(error.exception))
                 self.assert_registration(path, present=True)
@@ -2053,8 +2063,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
 
             with self.subTest(case=case):
                 with patch.object(git, "_launch", side_effect=launch), \
-                        self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                        self.assertRaises(HarnessError) as error:
                     git.add_worktree(self.repo, path, "HEAD")
+                assert_stop(self, error.exception, "runtime_failure", "io")
                 self.assertIn(f"{path}：目录 absent，登记 unknown", str(error.exception))
                 self.assertFalse(os.path.lexists(path))
                 self.assert_registration(path, present=False)
@@ -2086,8 +2097,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
             return result
 
         with patch.object(git, "_launch", side_effect=launch), \
-                self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                self.assertRaises(HarnessError) as error:
             git.add_worktree(self.repo, path, "HEAD")
+        assert_stop(self, error.exception, "runtime_failure", "io")
         self.assertFalse(os.path.lexists(path))
         self.assert_registration(path, present=False)
         self.assertIn(f"{path}：目录 absent，登记 unknown", str(error.exception))
@@ -2116,8 +2128,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
             return listing
 
         with patch.object(git, "_launch", side_effect=launch), \
-                self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                self.assertRaises(HarnessError) as error:
             git.add_worktree(self.repo, path, "HEAD")
+        assert_stop(self, error.exception, "runtime_failure", "io")
         self.assertTrue(path.is_dir())
         self.assert_registration(path, present=True)
         self.assertIn(locked, plain_git(self.repo, *listing_args).stdout)
@@ -2174,8 +2187,9 @@ class WorktreeCreationTests(IsolatedRepoCase):
             return real(repo, *args, **kwargs)
 
         with patch.object(git, "git", side_effect=fail_remove), \
-                self.assertRaisesRegex(HarnessError, "git reset -q --hard failed") as error:
+                self.assertRaises(HarnessError) as error:
             git.add_worktree(self.repo, path, "HEAD")
+        assert_stop(self, error.exception, "runtime_failure", "io")
         listing = plain_git(self.repo, *listing_args)
         self.assertEqual(listing.stderr, b"")
         self.assertIn(b"worktree " + original.removesuffix(b"/.git\n"), listing.stdout.split(b"\0"))
@@ -2368,6 +2382,11 @@ READ_SITES = {
     ("git", "reject_submodules"): (1, lambda c: git.reject_submodules(c.linked, binding=c.binding)),
     ("git", "assert_removable_worktree"): (5, lambda c: git.assert_removable_worktree(c.linked, binding=c.binding)),
     ("git", "ignored_paths"): (1, lambda c: git.ignored_paths(c.linked, binding=c.binding)),
+    ("git", "ignored_files"): (1, lambda c: git.ignored_files(c.linked, binding=c.binding)),
+    ("git", "_plan_evidence_index"): (1, lambda c: c.sparse_ignore_queries()),
+    ("git", "_materialize_ignore_rules.<locals>.copy_rules"): (1, lambda c: c.sparse_ignore_queries()),
+    ("git", "_sparse_ignore_rules"): (3, lambda c: c.sparse_ignore_queries()),
+    ("git", "ignored_untracked.<locals>.check"): (1, lambda c: c.sparse_ignore_queries()),
     ("git", "read_worktree"): (2, lambda c: git.read_worktree(c.linked, binding=c.binding)),
     ("finalization", "FinalAcceptance.final_review"): (2, lambda c: c.final_entry()),
     ("review_conflicts", "live"): (1, lambda c: c.whole_run_conflict()),
@@ -2395,6 +2414,7 @@ READ_SITES = {
     ("memory", "Memory._staleness"): (1, lambda c: c.memory.read(c.memory_id)),
     ("command_server", "Broker._delete_eligibility"): (1, lambda c: c.broker._delete_eligibility(
         c.broker.manifest, c.broker.manifest["delete_scope"], "test_hello.py")),
+    ("command_server", "Broker._delete_lines"): (1, lambda c: c.check_missing_delete_candidate()),
     ("workspace_inputs", "_destination"): (2, lambda c: workspace_inputs._destination(
         {"worktree": str(c.linked), "worktree_binding": c.binding}, "__pycache__/input.pyc")),
     ("operations", "harness_identity"): (1, lambda c: c.installation_identity()),
@@ -2404,7 +2424,8 @@ READ_SITES = {
 MIXED_READ_SITES = {("git", name) for name in ("check_starting_checkout", "changed", "diff_bytes",
                                               "archive_and_reset", "build_commit",
                                               "_check_candidate_tree", "prove_image")} | {("operations", "harness_identity"),
-                                                                       ("finalization", "FinalAcceptance.final_review")}
+                                                                       ("finalization", "FinalAcceptance.final_review"),
+                                                                       ("command_server", "Broker._delete_lines")}
 
 
 class ReadSiteTests(IsolatedRepoCase):
@@ -2424,7 +2445,7 @@ class ReadSiteTests(IsolatedRepoCase):
         self.linked = (self.scratch / "linked").resolve()
         self.detached = (self.scratch / "detached").resolve()
         self.binding = git.add_worktree(self.repo, self.linked, self.tip, branch="linked")
-        detached_binding = git.add_worktree(self.repo, self.detached, self.tip)
+        self.detached_binding = git.add_worktree(self.repo, self.detached, self.tip)
         listing = plain_git(self.repo, "worktree", "list", "--porcelain", "-z",
                             env=dict(os.environ, LC_ALL="C"), check=False)
         if listing.returncode:
@@ -2437,7 +2458,7 @@ class ReadSiteTests(IsolatedRepoCase):
         self.memory_id, = self.memory.remember_proposals(self.proposals, ["fixture"], self.tip, "fixture", "task")
         manifest = command_server.create_manifest(
             self.config, self.linked, self.scratch.resolve() / "broker",
-            delete_scope={"task_id": "fixture", "allowed_paths": [name]})
+            delete_scope={"task_id": "fixture", "allowed_paths": [name, "absent.txt"]})
         self.broker = command_server.Broker(manifest["artifact"], manifest["artifact_digest"])
 
         plain_git(self.repo, "replace", self.tip, self.base)
@@ -2453,13 +2474,19 @@ class ReadSiteTests(IsolatedRepoCase):
         if self.has_fsmonitor_daemon:
             self.addCleanup(plain_git, self.linked, "fsmonitor--daemon", "stop", check=False)
         admins = ((self.repo, self.repo / ".git"), (self.linked, Path(self.binding["git_dir"])),
-                  (self.detached, Path(detached_binding["git_dir"])))
+                  (self.detached, Path(self.detached_binding["git_dir"])))
         self.read_trees = tuple(tree for tree, _ in admins)
         tracked = plain_git(self.repo, "ls-files", "-z").stdout
         self.tracked_paths = tuple(os.fsdecode(path) for path in tracked.split(b"\0") if path)
         for tree, admin in admins:
             plain_git(tree, "-c", "core.fsmonitor=false", "update-index", "--split-index")
             self.assertTrue(list(admin.glob("sharedindex.*")), admin)
+        rule = self.detached / "sparse" / ".gitignore"
+        rule.parent.mkdir()
+        rule.write_text("*\n")
+        plain_git(self.detached, "-c", "core.fsmonitor=false", "add", "-f", "sparse/.gitignore")
+        plain_git(self.detached, "-c", "core.fsmonitor=false", "update-index", "--skip-worktree", "sparse/.gitignore")
+        rule.unlink()
         trace = self.scratch / "trace"
         trace.mkdir()
         with self.global_config.open("a") as config:
@@ -2476,6 +2503,21 @@ class ReadSiteTests(IsolatedRepoCase):
             self.repo, os.fsencode(self.linked), binding=None, isolated_config=False), "present")
         self.assertEqual(set(cleanup._registered(self.repo).values()),
                          {str(self.repo.resolve()), str(self.linked), str(self.detached)})
+
+    def sparse_ignore_queries(self):
+        # This literal wildcard also matches tracked entries as a pathspec, forcing
+        # the projected check-ignore path to read the missing .gitignore's index blob.
+        names = ["sparse/*", "__pycache__/input.pyc"]
+        self.assertEqual(git.ignored_untracked(self.detached, names, binding=self.detached_binding), {
+            "sparse/*": ("sparse/.gitignore", 1, "*"),
+            "__pycache__/input.pyc": (".gitignore", 1, "__pycache__/"),
+        })
+
+    def check_missing_delete_candidate(self):
+        result = self.broker.delete_lines({
+            "path": "absent.txt", "start_line": 1, "end_line": 1, "sha256": hashlib.sha256(b"").hexdigest(),
+        })
+        self.assertEqual((result["outcome"], result["refusal"]), ("refused", "not_candidate_file"))
 
     def lock_private_state(self):
         with private_state.private_state_lock(self.repo):
@@ -2664,10 +2706,11 @@ def read_head(repo):
             return invocation(*args, effect=effect, **kwargs)
 
         def launch_checked(argv, env, *, effect, **kwargs):
-            if sys._getframe(1).f_code is git._configured_hooks.__code__:
-                record(sys._getframe(1), effect)
-                if effect is git.READ:
-                    env = self.trace_read(env)
+            caller = sys._getframe(1)
+            if caller.f_code in (git._configured_hooks.__code__, git._sparse_ignore_rules.__code__):
+                record(caller, effect)
+            if caller.f_code is git._configured_hooks.__code__ and effect is git.READ:
+                env = self.trace_read(env)
             if effect is git.READ:
                 return unchanged(launch, argv, env, effect=effect, **kwargs)
             return launch(argv, env, effect=effect, **kwargs)
@@ -2718,7 +2761,9 @@ def read_head(repo):
         with patch.object(git, "_launch", remove_override):
             git.assert_removable_worktree(self.linked, binding=self.binding)
         self.assertEqual(len(mutated), 1)
-        with self.assertRaisesRegex(AssertionError, "READ spawned fsmonitor--daemon"):
+        self.assertTrue(any("trace: run_command: git fsmonitor--daemon " in line
+                            for line in self.read_trace.read_text().splitlines()))
+        with self.assertRaises(AssertionError):
             self.assert_no_fsmonitor_daemon_spawn(self.read_trace, "READ")
 
 
@@ -3499,6 +3544,9 @@ def call_shape_problems(sources, *, reads=None):
         def config_problems(function, scope, call, name):
             """Who passes harness.git's fixed settings to ``name``, and in which form."""
             found = ["passes keywords through **"] if any(keyword.arg is None for keyword in call.keywords) else []
+            if any(keyword.arg == "_ignore_excludes" for keyword in call.keywords) and (
+                    module, function, name) != ("git", "_sparse_ignore_rules", "invocation"):
+                found.append("passes _ignore_excludes outside the sparse ignore projection")
             value = next((keyword.value for keyword in call.keywords if keyword.arg == CONFIG), None)
             if value is None:
                 return found
@@ -3740,6 +3788,17 @@ class Other:
         self.assertEqual(reads[("git", "_configured_hooks")], 1)
         self.assertEqual(reads - registered, {("git", "head"): 1, ("git", "head.<locals>.nested"): 1,
                                              ("memory", "Other._staleness"): 1})
+
+    def test_only_sparse_ignore_projection_passes_the_excludes_file_override(self):
+        sources = {"git": '''
+def _sparse_ignore_rules(repo, path, deadline):
+    invocation(repo, ("check-ignore", "-v", "-z", "--stdin", "--no-index"),
+               effect=READ, deadline=deadline, _ignore_excludes=path)
+def head(repo, path, deadline):
+    invocation(repo, ("rev-parse", "HEAD"), effect=READ, deadline=deadline, _ignore_excludes=path)
+'''}
+        problems, _ = call_shape_problems(sources)
+        self.assertEqual(problems, [("harness/git.py:6", "passes _ignore_excludes outside the sparse ignore projection")])
 
     def test_only_two_step_checkout_and_isolated_init_are_allowed(self):
         sources = {

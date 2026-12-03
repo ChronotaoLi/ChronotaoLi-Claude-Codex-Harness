@@ -48,6 +48,7 @@ def permission_diagnostics(config, provider_result=None):
               "readonly_file_tools": ["harness.file_sha256", "harness.json_check", "harness.file_diff"],
               "readonly_git_tool": GIT_QUERY_TOOL,
               "command_broker": ("harness_commands.list_commands / harness_commands.run_command / "
-                                 "harness_commands.delete_path (worker with a task scope)"),
+                                 "harness_commands.delete_path / harness_commands.delete_lines "
+                                 "(deletion tools available to workers with a task scope)"),
               "provider_allowance_verified": False}
     return result

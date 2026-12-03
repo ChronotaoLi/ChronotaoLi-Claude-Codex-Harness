@@ -15,7 +15,7 @@ from git_isolation import fixture_git
 from harness import checkout_identity, cleanup, git, stops
 from harness.util import HarnessError, read_json, write_json
 from harness.verification import Verification, run_process
-from test_harness import RepoCase, ROOT, after_save, crash_after_save, crash_point, refused_by_cli
+from test_harness import RepoCase, ROOT, after_save, assert_stop, crash_after_save, crash_point, refused_by_cli
 from test_readonly_cleanup import tree_bytes
 from test_runtime_changes import ScriptedBackend
 from test_state_files import FakeOs
@@ -318,10 +318,6 @@ class CheckoutIdentityTests(RepoCase):
     def ledger(self):
         return read_json(self.runtime.directory / "state.json")
 
-    def assert_stop(self, kind, reason):
-        stop = self.ledger()["stop"]
-        self.assertEqual((stop["kind"], stop["reason"]), (kind, reason))
-
     def assert_retry_completes(self, expected_rounds):
         result = self.engine(self.backend).resume(self.runtime.run["id"])
         self.assertEqual(result["status"], "completed")
@@ -417,9 +413,10 @@ class CheckoutIdentityTests(RepoCase):
                 alter(path, binding)
             return binding
 
-        with patch.object(git, "add_worktree", side_effect=after_add), self.assertRaises(HarnessError):
+        with patch.object(git, "add_worktree", side_effect=after_add), self.assertRaises(HarnessError) as caught:
             self.start()
-        self.assert_stop("workspace_mismatch", "binding_changed")
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
+        self.assertEqual(self.ledger()["stop"], stops.of(caught.exception))
         self.assertEqual(self.runtime.run["verification_checkouts"], [])
         self.assertEqual(self.ledger()["verification_checkouts"], [])
         self.assertFalse(any(row.get("phase") == "setup" for row in self.ledger()["dispatches"]))
@@ -454,9 +451,10 @@ class CheckoutIdentityTests(RepoCase):
             entry["identity"]["git_dir"][1] = True
             return entry
 
-        with patch.object(checkout_identity, "build_entry", side_effect=candidate), self.assertRaises(HarnessError):
+        with patch.object(checkout_identity, "build_entry", side_effect=candidate), self.assertRaises(HarnessError) as caught:
             self.start()
-        self.assert_stop("workspace_mismatch", "binding_changed")
+        assert_stop(self, caught.exception, "workspace_mismatch", "binding_changed")
+        self.assertEqual(self.ledger()["stop"], stops.of(caught.exception))
         self.assertEqual(self.runtime.run["verification_checkouts"], [])
         self.assertEqual(self.ledger()["verification_checkouts"], [])
         self.assertFalse(any(row.get("phase") == "setup" for row in self.ledger()["dispatches"]))

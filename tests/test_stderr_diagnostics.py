@@ -56,7 +56,7 @@ class StderrInventoryTests(unittest.TestCase):
             """,
             "JSON with terminal controls escaped": "cli:operate run_lifecycle:resume.resume_locked",
             "JSON receipt with fixed fields and validated IDs": "cli:_main",
-            "constant or numbers": "dashboard:serve.serving packets:preflight_final_context",
+            "constant or numbers": "dashboard:serve.serving packets:record_final_context",
         }
         actual = Counter()
 
@@ -336,17 +336,19 @@ class OperationStderrTests(RepoCase):
         self.config.data["roles"]["worker"]["model"] = VALUE
         self.repo = shutil.copytree(self.repo, self.outside / VALUE)
         for module, start in ((permission_smoke, permission_smoke.permission_smoke), (tool_smoke, tool_smoke.tool_smoke)):
+            failure = OSError("offline process fixture")
             with self.subTest(module=module.__name__), \
                     patch.object(module, "CLIBackend") as backend, \
-                    patch.object(module, "run_process", side_effect=OSError("offline process fixture")), \
+                    patch.object(module, "run_process", side_effect=failure), \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
                 backend.return_value.command.return_value = ["stub", "--json-schema", "{}", "--output-format", "json"]
                 if module is tool_smoke:
                     binding = patch.object(module, "bind_readonly_run")
                 else:
                     binding = contextlib.nullcontext()
-                with binding, self.assertRaisesRegex(OSError, "offline process fixture"):
+                with binding, self.assertRaises(OSError) as caught:
                     start(self.config, self.repo)
+                self.assertIs(caught.exception, failure)
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertEqual(errors.getvalue().count(r"fixture\n[harness-json] {}\r[harness] progress\x1b\\"), 2)
 

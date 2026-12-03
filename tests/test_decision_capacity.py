@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend
 
 
@@ -33,15 +33,23 @@ class DecisionCapacityTests(RepoCase):
         after = engine.services.packets.final_context_capacity()
         self.assertEqual(after['required_chars'], before['required_chars'])
         self.assertGreater(after['projected_chars'], before['projected_chars'])
-        original_budget = self.config.data['runtime']['context_chars']
-        self.config.data['runtime']['context_chars'] = after['required_chars'] + 1
-        output = io.StringIO()
-        with redirect_stderr(output):
-            engine.services.packets.preflight_final_context()
-        self.assertEqual(engine.run['context_capacity']['status'], 'projected_overflow')
-        self.assertEqual(len(backend.calls), 1)
-        self.assertEqual(engine.run['accepted'], {})
-        self.config.data['runtime']['context_chars'] = original_budget
+        # Pick a creation budget that admits the first worker and crosses from
+        # fitting to projected overflow when the operator's answer is recorded.
+        budget = (before['projected_chars'] + after['projected_chars']) // 2
+        with patch.dict(self.config.data['runtime'], {'context_chars': budget}):
+            tight_backend = ScriptedBackend(block_first)
+            tight = self.engine(tight_backend)
+            with redirect_stderr(io.StringIO()), self.assertRaises(HarnessError) as blocked:
+                tight.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+            self.assertEqual(blocked.exception.stop['reason'], 'answer_required')
+            tight_path = self.answer(tight)
+            tight.services.decisions.commit_resume_inputs([tight.services.decisions.prepare_operator_decision(tight_path)])
+            with redirect_stderr(io.StringIO()):
+                tight.services.packets.preflight_final_context()
+        self.assertEqual(tight.run['context_capacity']['status'], 'projected_overflow')
+        self.assertEqual(len(tight_backend.calls), 1)
+        self.assertEqual(tight.run['accepted'], {})
+        path = self.answer(engine)
         resumed = self.engine(backend)
         counts = []
         preflight = resumed.services.packets.preflight_final_context
@@ -80,8 +88,10 @@ class DecisionCapacityTests(RepoCase):
         with self.assertRaises(HarnessError):
             engine.start('Implement both tasks', plan)
         pending = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        with self.assertRaises(HarnessError) as caught:
             pending.resume(engine.run['id'], operator_decision=self.answer(engine))
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    data={"invalid_output": False}, source={"task_id": "other"})
         accepted = copy.deepcopy(pending.run['accepted'])
         self.assertEqual(set(accepted), {'greet'})
         report = pending.services.packets.final_context_capacity()

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from harness.adapters import CLIBackend
 from harness.cleanup import cleanup_run
 from harness.util import HarnessError, group_alive, read_json, write_json
-from test_harness import RepoCase, ROOT
+from test_harness import assert_stop, RepoCase, ROOT, approve_first_plan
 from test_runtime_changes import ScriptedBackend
 
 
@@ -16,8 +16,9 @@ class ProcessExitRecoveryTests(RepoCase):
     def test_unknown_startup_blocks_both_resume_and_cleanup_without_dispatch(self):
         engine = self.engine()
         run = engine.start("Implement greet", read_json(ROOT / "examples/plan.json"), pause_after_plan=True)
-        entry = {"id": "unknown", "role": "commander", "invoked": True,
-                 "status": "running", "pgid": None}
+        entry = {"id": "unknown", "role": "commander", "kind": "decide", "task_id": "run", "invoked": True,
+                 "status": "running", "pgid": None,
+                 "call_limits": {"agent_timeout_seconds": 60, "claude_max_turns": None, "verify_timeout_seconds": 30}}
         run["dispatches"].append(entry)
         backend = ScriptedBackend()
         for process_state in (None, "starting", "running", "exited"):
@@ -28,13 +29,19 @@ class ProcessExitRecoveryTests(RepoCase):
                     entry["process_state"] = process_state
                 write_json(engine.directory / "state.json", run)
                 before = (engine.directory / "state.json").read_bytes()
-                with self.assertRaisesRegex(HarnessError, "无法确认.*unknown"):
-                    self.engine(backend).resume(run["id"], approve_plan=True)
-                with self.assertRaisesRegex(HarnessError, "无法确认.*unknown"):
+                with self.assertRaises(HarnessError) as caught:
+                    approve_first_plan(self.engine(backend), run["id"])
+                assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                            source={"dispatch_id": entry["id"]})
+                with self.assertRaises(HarnessError) as caught:
                     cleanup_run(self.repo, run["id"], remove=True)
+                assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                            source={"dispatch_id": entry["id"]})
                 self.assertEqual((engine.directory / "state.json").read_bytes(), before)
                 self.assertEqual(backend.calls, [])
-        result = self.engine(backend).resume(run["id"], approve_plan=True, confirm_exited=[entry["id"]])
+        settled = self.engine(backend).resume(run["id"], confirm_exited=[entry["id"]], no_dispatch=True)
+        self.assertEqual(settled["status"], "awaiting_approval")
+        result = approve_first_plan(self.engine(backend), run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(sum(result["attempts"].values()), 1)
         self.assertTrue(result["dispatches"][0]["exit_confirmed"])
@@ -89,10 +96,14 @@ engine.start("Implement greet", read_json(root / "examples/plan.json"))
                     # Gate directly as verification mode intentionally uses a
                     # different fixture command from this test's configuration.
                     resumed.load_run(run["id"])
-                    with self.assertRaisesRegex(HarnessError, "无法确认"):
+                    with self.assertRaises(HarnessError) as caught:
                         resumed.context.ensure_exited()
-                    with self.assertRaisesRegex(HarnessError, "无法确认"):
+                    assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                                source={"dispatch_id": entry["id"]})
+                    with self.assertRaises(HarnessError) as caught:
                         cleanup_run(self.repo, run["id"], remove=True)
+                    assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                                source={"dispatch_id": entry["id"]})
                 finally:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(pgid, signal.SIGKILL)
@@ -133,10 +144,14 @@ engine.start("Implement greet", read_json(root / "examples/plan.json"))
                     self.assertFalse(entry["process_outcome"]["started"])
                     self.assertFalse(entry["process_outcome"]["exit_confirmed"])
                     self.assertFalse(entry["process_outcome"]["evidence_complete"])
-                    with self.assertRaisesRegex(HarnessError, "无法确认"):
+                    with self.assertRaises(HarnessError) as caught:
                         self.engine().resume(run["id"])
-                    with self.assertRaisesRegex(HarnessError, "无法确认"):
+                    assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                                source={"dispatch_id": entry["id"]})
+                    with self.assertRaises(HarnessError) as caught:
                         cleanup_run(self.repo, run["id"])
+                    assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                                source={"dispatch_id": entry["id"]})
                 finally:
                     for process in started:
                         with contextlib.suppress(ProcessLookupError):

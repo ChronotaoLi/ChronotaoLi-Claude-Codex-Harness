@@ -15,6 +15,11 @@ from harness.util import run_process
 from harness.worker_receipts import WorkerReceipts
 
 
+ACCEPTANCE_BOUNDARIES = (
+    "before_intent", "after_intent", "after_ref", "after_index", "before_acceptance",
+)
+
+
 def wait_for_release(release):
     deadline = time.monotonic() + 30
     while not release.exists():
@@ -67,7 +72,12 @@ def harness_process():
 
     def pause(label):
         if boundary == label:
-            marker.touch()
+            if label in ACCEPTANCE_BOUNDARIES:
+                temporary = marker.with_suffix(".tmp")
+                temporary.write_text(json.dumps([os.getpid(), label]))
+                temporary.replace(marker)
+            else:
+                marker.touch()
             wait_for_release(release)
 
     def commit_at_boundary(store, **kwargs):

@@ -7,10 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from harness.adapters import CLIBackend
-from harness.config import Config, RESUME_INCREASES
-from harness.contracts import REVIEW, WORK, envelope, validate
+from harness.config import Config
+from harness.contracts import REVIEW, WORK, envelope, review_schema, validate
 from harness.shared import toml_value
 from harness.util import HarnessError, read_json, write_json
+from test_harness import assert_stop
 from test_runtime_changes import review_output
 
 
@@ -51,9 +52,9 @@ class ConfigChangesTests(unittest.TestCase):
         self.assertEqual(config.data["memory"], {"task_ttl_days": 180, "knowledge_ttl_days": 180})
         before = copy.deepcopy(self.data)
         with self.assertRaisesRegex(HarnessError, '配置快照字段缺失'):
-            config.resume_changes(self.data)
+            config.resume_changes(self.data, config.adopted())
         self.assertEqual(self.data, before)
-        self.assertEqual(config.resume_changes(config.data), {})
+        self.assertEqual(config.resume_changes(config.data, config.adopted()), {})
 
     # Keys earlier versions accepted, and a value each used to take; plus one never known.
     UNKNOWN = {
@@ -79,7 +80,7 @@ class ConfigChangesTests(unittest.TestCase):
                 snapshot = copy.deepcopy(config.data)
                 snapshot["runtime"][key] = value
                 with self.assertRaisesRegex(HarnessError, f"未知配置键：runtime.{key}"):
-                    config.resume_changes(snapshot)
+                    config.resume_changes(snapshot, config.adopted())
         # The generic error alone: no per-key migration hint, never silently ignored.
         self.assertEqual(len(messages), 1, messages)
 
@@ -111,9 +112,11 @@ class ConfigChangesTests(unittest.TestCase):
                 self.assertFalse((repo / ".harness").exists())
 
     def test_rejects_unsupported_codex_worker_before_dispatch(self):
+        self.assertEqual(self.load().data["roles"]["worker"]["cli"], "claude")
         self.data["roles"]["worker"]["cli"] = "codex"
-        with self.assertRaisesRegex(HarnessError, "不能配置为 worker"):
+        with self.assertRaises(HarnessError) as caught:
             self.load()
+        assert_stop(self, caught.exception, "invalid_input", "config_file")
 
     def test_runtime_budgets_reject_boolean_zero_and_negative_values(self):
         for key in self.data["runtime"]:
@@ -160,26 +163,19 @@ class ConfigChangesTests(unittest.TestCase):
         self.data["permissions"]["worker_commands"] = commands
         self.assertEqual(self.load().data["permissions"]["worker_commands"], commands)
 
-    def test_resume_returns_only_increases_and_preserves_saved_configuration(self):
+    def test_resume_ignores_valid_file_changes_to_creation_limits(self):
         config = self.load()
         snapshot = copy.deepcopy(config.data)
-        original = copy.deepcopy(snapshot)
-        for key in RESUME_INCREASES:
-            config.data["runtime"][key] += 1
-        self.assertEqual(config.resume_changes(snapshot), {
-            key: {"old": original["runtime"][key], "new": original["runtime"][key] + 1}
-            for key in RESUME_INCREASES
-        })
-        self.assertEqual(snapshot, original)
-        self.assertEqual(config.data["runtime"]["max_attempts"], original["runtime"]["max_attempts"] + 1)
-
-    def test_resume_rejects_lowering_any_allowlisted_budget(self):
-        for key in RESUME_INCREASES:
-            config = self.load()
-            snapshot = copy.deepcopy(config.data)
-            config.data["runtime"][key] -= 1
-            with self.subTest(key=key), self.assertRaisesRegex(HarnessError, "只能保持或增大"):
-                config.resume_changes(snapshot)
+        adopted = config.adopted()
+        original = copy.deepcopy((snapshot, adopted))
+        for key, value in snapshot["runtime"].items():
+            if key in ("quota_wait_max_seconds", "claude_max_turns_by_role"):
+                continue
+            for new in (value - 1, value + 1):
+                with self.subTest(key=key, new=new):
+                    config.data["runtime"][key] = new
+                    self.assertEqual(config.resume_changes(snapshot, adopted), {})
+        self.assertEqual((snapshot, adopted), original)
 
     def test_resume_rejects_model_acceptance_and_other_fixed_config_changes(self):
         mutations = [
@@ -197,16 +193,17 @@ class ConfigChangesTests(unittest.TestCase):
                 target = target[key]
             target[keys[-1]] = value
             with self.subTest(keys=keys), self.assertRaisesRegex(HarnessError, "配置已改变"):
-                config.resume_changes(snapshot)
+                config.resume_changes(snapshot, config.adopted())
 
     def resumed(self, section, key, saved, current):
         """resume_changes of a snapshot holding ``saved`` at section.key against ``current``; the snapshot is left unchanged."""
         self.data[section][key] = copy.deepcopy(saved)
         config = self.load()
         snapshot = copy.deepcopy(config.data)
+        adopted = config.adopted()
         config.data[section][key] = copy.deepcopy(current)
         try:
-            return config.resume_changes(snapshot)
+            return config.resume_changes(snapshot, adopted)
         finally:
             self.assertEqual(snapshot[section][key], saved)
 
@@ -357,13 +354,17 @@ class ConfigChangesTests(unittest.TestCase):
 
     def test_provider_projection_preserves_identity_and_structure_with_local_bounds(self):
         config = self.load()
-        schema = envelope(REVIEW, "task-exact", "dispatch-exact")
+        schema = envelope(review_schema([{"key": "f1"}]), "task-exact", "dispatch-exact")
         original = copy.deepcopy(schema)
         core = {"type", "properties", "required", "additionalProperties", "items", "enum"}
+        bounds = {
+            "codex": {"maxLength", "pattern", "minItems", "maxItems", "minimum", "maximum"},
+            "claude": {"maxLength", "maxItems", "uniqueItems", "minimum", "maximum"},
+        }
 
-        def check_core(local, wire):
-            self.assertLessEqual(set(wire), core)
-            for key in ("type", "additionalProperties", "enum"):
+        def check_projection(local, wire, cli):
+            self.assertEqual(set(wire), (core | bounds[cli]) & set(local))
+            for key in {"type", "additionalProperties", "enum"} | bounds[cli]:
                 if key in local:
                     self.assertEqual(wire[key], local[key])
             if "properties" in local:
@@ -372,9 +373,9 @@ class ConfigChangesTests(unittest.TestCase):
                 self.assertEqual(wire.get("required", []), expected_required)
                 self.assertEqual(set(wire["properties"]), set(local["properties"]))
                 for key in local["properties"]:
-                    check_core(local["properties"][key], wire["properties"][key])
+                    check_projection(local["properties"][key], wire["properties"][key], cli)
             if "items" in local:
-                check_core(local["items"], wire["items"])
+                check_projection(local["items"], wire["items"], cli)
 
         for cli in ("claude", "codex"):
             job = self.root / cli
@@ -387,13 +388,13 @@ class ConfigChangesTests(unittest.TestCase):
             else:
                 wire = read_json(Path(argv[argv.index("--output-schema") + 1]))
             with self.subTest(cli=cli):
-                check_core(schema, wire)
+                check_projection(schema, wire, cli)
                 self.assertEqual(read_json(job / "provider-schema.json"), wire)
                 self.assertEqual(schema, original)
         duplicate_keys = {"task_id": "task-exact", "dispatch_id": "dispatch-exact",
                           **review_output(summary="Checked sources", approved_memory_keys=["same", "same"])}
         with self.assertRaisesRegex(HarnessError, "duplicate entries"):
-            validate(duplicate_keys, schema)
+            validate(duplicate_keys, envelope(REVIEW, "task-exact", "dispatch-exact"))
         proposal = {"key": "storage", "abstract": "Storage", "content": "SQLite", "source_paths": ["store.py"]}
         oversized = {"status": "completed", "summary": "Implemented", "evidence": [], "blockers": [],
                      "blocker_kind": "none", "proposed_memories": [proposal] * 9}
@@ -416,7 +417,9 @@ class ConfigChangesTests(unittest.TestCase):
         with patch("harness.adapters.run_process", side_effect=simulated_process):
             value = CLIBackend(config, state_root).invoke(
                 role="reviewer", model=config.role("reviewer"), cwd=self.root, job=job,
-                schema=schema, prompt="Offline test", run_path=None, on_start=lambda _: None)
+                schema=schema, prompt="Offline test", run_path=None,
+                call_limits={"agent_timeout_seconds": 60, "verify_timeout_seconds": 30, "claude_max_turns": None},
+                on_start=lambda _: None)
         self.assertEqual(value, response)
         self.assertEqual(read_json(job / "schema.json"), schema)
         self.assertTrue(read_json(job / "schema.json")["properties"]["approved_memory_keys"]["uniqueItems"])

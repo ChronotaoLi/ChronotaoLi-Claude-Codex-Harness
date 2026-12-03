@@ -9,7 +9,7 @@ from harness import git
 from harness.run_store import LEDGER, RunStore
 from harness.state_files import LockedDirectory
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT, stopped
+from test_harness import RepoCase, ROOT, assert_stop, result_identity, stopped
 from test_runtime_changes import ScriptedBackend
 
 
@@ -37,15 +37,18 @@ class ResultIdentityTests(RepoCase):
                     "snapshot_digest": attempt["snapshot_digest"],
                     "attempts": [1],
                     "verification_mode": "fresh_checkout" if fresh_checkout else "run_worktree",
+                    "finding_waivers": [],
                 }
                 self.assertEqual(attempt["head"], head)
                 self.assertEqual(attempt["tree"], expected["tree"])
                 terminal, = [(status, result, options) for status, result, options in writes
                              if status == "completed" or result is not None]
-                self.assertEqual(terminal[:2], ("completed", expected))
-                self.assertIs(terminal[2]["terminal"], True)
+                status, result, options = terminal
+                self.assertEqual((status, result_identity(result)), ("completed", expected))
+                self.assertIs(options["terminal"], True)
                 ledger = engine.directory / "state.json"
-                self.assertEqual(read_json(ledger)["result"], expected)
+                saved_result = read_json(ledger)["result"]
+                self.assertEqual(saved_result, result)
                 if fresh_checkout:
                     checkout, = engine.directory.glob("verification/final/*/verification-*/checkout.json")
                     self.assertEqual(read_json(checkout)["head"], head)
@@ -53,7 +56,7 @@ class ResultIdentityTests(RepoCase):
                     self.assertEqual(completed["verification_checkouts"], [])
                 original = ledger.read_bytes()
                 with patch.object(git, "_run_git", side_effect=AssertionError("completed load ran Git")):
-                    self.assertEqual(self.engine(backend).resume(completed["id"])["result"], expected)
+                    self.assertEqual(self.engine(backend).resume(completed["id"])["result"], saved_result)
                 self.assertEqual(ledger.read_bytes(), original)
 
     def test_load_checks_final_record_then_result_then_checkout_registration(self):
@@ -90,10 +93,9 @@ class ResultIdentityTests(RepoCase):
         ledger = engine.directory / LEDGER
         before = ledger.read_bytes()
 
-        with self.assertRaisesRegex(HarnessError, "result 只适用于 completed") as error:
+        with self.assertRaises(HarnessError) as caught:
             self.engine().resume(run["id"])
-        stop = error.exception.stop
-        self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "load_integrity"))
+        assert_stop(self, caught.exception, "evidence", "load_integrity")
         self.assertEqual(ledger.read_bytes(), before)
 
     def test_interrupt_before_terminal_replace_publishes_reloadable_stop(self):
@@ -122,7 +124,13 @@ class ResultIdentityTests(RepoCase):
         calls = list(backend.calls)
         resumed = self.engine(backend)
         resumed.load_run(saved["id"])
+        late = resumed.worktree / "__pycache__" / "after-interruption"
+        late.parent.mkdir(exist_ok=True)
+        late.write_bytes(b"new")
         completed = resumed.resume(saved["id"])
         self.assertEqual(completed["status"], "completed")
-        self.assertEqual(completed["result"], candidate["result"])
+        self.assertEqual(result_identity(completed["result"]), result_identity(candidate["result"]))
+        entry = {"path": "__pycache__/after-interruption", "bytes": 3}
+        self.assertNotIn(entry, candidate["result"]["ignored_files"]["entries"])
+        self.assertIn(entry, completed["result"]["ignored_files"]["entries"])
         self.assertEqual(backend.calls, calls)

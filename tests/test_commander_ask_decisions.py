@@ -3,7 +3,7 @@ import copy
 from unittest.mock import patch
 
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, revised, set_review, trigger_kind, update
 
 
@@ -46,9 +46,12 @@ class CommanderAskDecisionTests(RepoCase):
     def asked(self, target='greet', **kwargs):
         backend = self.asking_backend(target, **kwargs)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, f'等待操作者决定：task_id={target}'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
         request = self.saved(engine)['decision_requests'][-1]
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": target})
         self.assertEqual((request['kind'], request['task_id']), ('commander', target))
         return engine, backend
 
@@ -60,8 +63,11 @@ class CommanderAskDecisionTests(RepoCase):
                 before = self.saved(engine)
                 calls = len(backend.calls)
                 for unused in range(2):
-                    with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+                    with self.assertRaises(HarnessError) as caught:
                         self.engine(backend).resume(engine.run['id'])
+                    assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                                data={"request_kind": "commander"},
+                                source={"request_id": before['decision_requests'][-1]["id"], "task_id": target})
                     self.assertEqual(len(backend.calls), calls)
                     self.assertEqual(self.budgets(self.saved(engine)), self.budgets(before))
                 request = before['decision_requests'][-1]
@@ -78,11 +84,17 @@ class CommanderAskDecisionTests(RepoCase):
         engine, backend = self.asked()
         request = self.saved(engine)['decision_requests'][0]
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, '操作者决定停止'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], operator_decision=self.answer(request, 'stop'))
+        assert_stop(self, caught.exception, "operator_decision", "operator_stopped",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": 'greet'})
         before = self.saved(engine)
-        with self.assertRaisesRegex(HarnessError, f"操作者已决定停止：request_id={request['id']}"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, "operator_decision", "operator_stopped",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": 'greet'})
         self.assertEqual(self.budgets(self.saved(engine)), self.budgets(before))
         self.assertEqual(len(backend.calls), calls)
         result = self.engine(backend).resume(engine.run['id'], operator_decision=self.answer(request))
@@ -128,15 +140,21 @@ class CommanderAskDecisionTests(RepoCase):
     def test_old_continue_does_not_answer_identical_new_question(self):
         engine, backend = self.asked(repeat_ask=True)
         old_request = self.saved(engine)['decision_requests'][0]
-        with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'], operator_decision=self.answer(old_request))
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": self.saved(engine)['decision_requests'][-1]["id"], "task_id": 'greet'})
         state = self.saved(engine)
         current = state['decision_requests'][-1]
         self.assertNotEqual(current['id'], old_request['id'])
         self.assertEqual(current['question'], old_request['question'])
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": current["id"], "task_id": 'greet'})
         # The old answer is stale once a later decide was invoked.
         with self.assertRaises(HarnessError):
             self.engine(backend).resume(engine.run['id'], operator_decision=self.answer(old_request))

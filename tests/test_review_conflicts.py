@@ -339,7 +339,7 @@ class TaskConflictTests(ConflictCase):
     def test_a_rejected_approval_returns_to_the_commander_with_the_reason(self):
         """Case 22: rejecting voids the approval in one save: the pending acceptance ends, its record is invalidated
         and keeps the link the commander receives, and the next decide carries the operator's reason, after which an
-        implement needs its own reason. The next worker and review read the voided record from prior_reviews without
+        implement needs its own reason. The next worker and review read the voided record from latest_prior_review without
         it: the reason is the commander's."""
         backend = scripted(task=[blank_evidence], worker=batches.touch)
         engine, saved = self.stopped(backend)
@@ -359,9 +359,9 @@ class TaskConflictTests(ConflictCase):
         (worker,), (review,) = batches.calls(backend, role="worker")[1:], batches.calls(backend, kind="review")[2:]
         for call in (worker, review):
             with self.subTest(role=call["role"]):
-                kept = [item for item in call["packet"]["prior_reviews"] if item["review_source"]["dispatch_id"] == approval]
-                self.assertEqual([item["status"] for item in kept], ["invalidated"])
-                self.assertEqual([item for item in call["packet"]["prior_reviews"] if "review_conflict" in item], [])
+                kept = call["packet"]["latest_prior_review"]
+                self.assertEqual((kept["review_source"]["dispatch_id"], kept["status"]), (approval, "invalidated"))
+                self.assertNotIn("review_conflict", kept)
         # The link the rework record follows: the record's source dispatch holds the saved choice.
         choice = review_conflicts.recorded_choice(self.loaded(run).context, record["review_source"]["dispatch_id"])
         self.assertEqual((choice["choice"], choice["reason"], choice["conflict_id"]), ("reject", reason, ident))
@@ -387,6 +387,8 @@ class TaskConflictTests(ConflictCase):
         engine, saved = self.stopped(backend)
         ident, approval = saved["stop"]["source"]["request_id"], saved["stop"]["source"]["dispatch_id"]
         path = reject_file(self, ident)
+        max_calls = saved["config_snapshot"]["runtime"]["max_agent_dispatches"]
+        options = self.raise_resume_limits({"max_agent_dispatches": max_calls + 1})
         original = review_conflicts._publish_file
 
         def dying(context, parts, target, value, label):
@@ -394,13 +396,14 @@ class TaskConflictTests(ConflictCase):
             if parts[1] == "choices":
                 raise KeyboardInterrupt
         with patch.object(review_conflicts, "_publish_file", side_effect=dying), self.assertRaises(KeyboardInterrupt):
-            self.engine(backend).resume(saved["id"], reject_request=path)
+            self.engine(backend).resume(saved["id"], reject_request=path, **options)
         written = choices(engine)
         self.assertEqual(len(written), 1)
         middle = batches.state(engine)
         self.assertEqual(middle["pending_acceptance"], saved["pending_acceptance"])
         self.assertNotIn("review_conflict", next(d for d in middle["dispatches"] if d["id"] == approval))
         self.assertEqual(middle["review_history"], saved["review_history"])
+        self.assertEqual(middle["limit_raises"], [])
         again, _ = self.resumed_stop(backend, engine)
         self.assertEqual(((again["kind"], again["reason"]), again["source"]["request_id"]), (ROW, ident))
         resumed = self.engine(backend)
@@ -408,16 +411,20 @@ class TaskConflictTests(ConflictCase):
             d for d in run["dispatches"] if d["id"] == approval))
         calls = len(backend.calls)
         with window, self.assertRaises(KeyboardInterrupt):
-            resumed.resume(saved["id"], reject_request=path)
+            resumed.resume(saved["id"], reject_request=path, **options)
         self.assertEqual((state["fired"], choices(engine), len(backend.calls)), (True, written, calls))
         after = batches.state(engine)
         self.assertNotIn("pending_acceptance", after)
+        self.assertEqual(after["config_snapshot"], saved["config_snapshot"])
+        self.assertEqual(after["limit_raises"], [{"sequence": 1, "dispatch_count": len(saved["dispatches"]),
+                            "changes": [{"key": "max_agent_dispatches", "old": max_calls, "new": max_calls + 1}]}])
         self.assertEqual(after["feedback"]["review_conflict"]["conflict_id"], ident)
         record = next(r for r in after["review_history"]["greet"] if r["review_source"]["dispatch_id"] == approval)
         self.assertEqual((record["status"], record["review_conflict"]), ("invalidated", after["feedback"]["review_conflict"]))
         self.loaded(after)
         run = self.engine(backend).resume(saved["id"])
         self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["limit_raises"], after["limit_raises"])
         self.assertEqual(backend.calls[calls]["role"], "commander")
         self.assertNotEqual(run["accepted"]["greet"]["review_source"]["dispatch_id"], approval)
 
@@ -553,33 +560,38 @@ class CandidateChangeTests(ConflictCase):
             hello.write_bytes(content + b"# changed after the preflight\n")
             return prepared
 
-        def refused(**options):
+        def refused(relaxed, **options):
             ledger = ledger_file.read_bytes()
-            self.config.data["runtime"]["max_attempts"] += 1   # a relaxation this resume would adopt
+            limits = self.raise_resume_limits({"task_attempts.greet": relaxed})
             with patch.object(review_conflicts, "prepare_choice", side_effect=then_changed):
-                stop, after = self.resumed_stop(backend, engine, **options)
+                stop, after = self.resumed_stop(backend, engine, **options, **limits)
             hello.write_bytes(content)
             self.assertEqual(((stop["kind"], stop["reason"]), stop["source"]["request_id"]), (("invalid_input", "stale_request"), ident))
             self.assertEqual((ledger_file.read_bytes(), after["pending_acceptance"]), (ledger, saved["pending_acceptance"]))
             return after
 
         calls = len(backend.calls)
+        relaxed = saved["config_snapshot"]["runtime"]["max_attempts"] + 1
         for options in ({"reject_request": reject_file(self, ident)}, {"accept_review": ident}):
             with self.subTest(option=next(iter(options))):
-                refused(**options)
+                refused(relaxed, **options)
                 self.assertEqual(choices(engine), [])
         # Unchanged, the first save that holds the relaxation holds the choice too: they are one save.
-        resumed, relaxed = self.engine(backend), self.config.data["runtime"]["max_attempts"]
-        window, state = crash_after_save(resumed, lambda run: run["config_snapshot"]["runtime"]["max_attempts"] == relaxed)
+        limits = self.raise_resume_limits({"task_attempts.greet": relaxed})
+        resumed = self.engine(backend)
+        window, state = crash_after_save(resumed, lambda run: bool(run["limit_raises"]))
         with window, self.assertRaises(KeyboardInterrupt):
-            resumed.resume(saved["id"], accept_review=ident)
+            resumed.resume(saved["id"], accept_review=ident, **limits)
         self.assertTrue(state["fired"])
         self.assertIn("review_conflict", next(d for d in batches.state(engine)["dispatches"] if d["id"] == approval))
-        refused(accept_review=ident)
+        relaxed += 1
+        refused(relaxed, accept_review=ident)
         self.assertEqual(len(backend.calls), calls)
-        run = self.engine(backend).resume(saved["id"], accept_review=ident)
+        limits = self.raise_resume_limits({"task_attempts.greet": relaxed})
+        run = self.engine(backend).resume(saved["id"], accept_review=ident, **limits)
         self.assertEqual((run["status"], run["accepted"]["greet"]["review_source"]["dispatch_id"]), ("completed", approval))
-        self.assertEqual(run["config_snapshot"]["runtime"]["max_attempts"], self.config.data["runtime"]["max_attempts"])
+        self.assertEqual(run["config_snapshot"], saved["config_snapshot"])
+        self.assertEqual([row["changes"][0]["new"] for row in run["limit_raises"]], [relaxed - 1, relaxed])
 
     def test_a_saved_acceptance_is_adopted_after_scheduling_cleared_its_stop(self):
         """Only a first choice needs the saved stop to be its conflict: the acceptance is saved with the stop kept,
@@ -714,11 +726,13 @@ class FinalConflictTests(ConflictCase):
         self.assertEqual(decide["packet"]["trigger"]["final_review"]["review_conflict"]["reason"], reason)
         self.assertEqual(review_conflicts.recorded_choice(self.loaded(after), record["review_source"]["dispatch_id"])["choice"],
                          "reject")
-        # A later whole-run review reads the rejected record from prior_reviews without the owner's reason.
+        # A later whole-run review reads the rejected record from latest_prior_review without the owner's reason.
         resumed = self.engine()
         resumed.load_run(after["id"])
         shown = resumed.services.packets.final_review_packet(checks=[], diff_artifact="", changed_paths=[], ignored_paths=[])
-        self.assertEqual([(item["status"], "review_conflict" in item) for item in shown["prior_reviews"]], [("rejected", False)])
+        shown = resumed.services.packets.runtime_packet(shown, role="reviewer", kind="final_review", task_id="final")
+        self.assertEqual(shown["latest_prior_review"]["status"], "rejected")
+        self.assertNotIn("review_conflict", shown["latest_prior_review"])
 
     def loaded(self, run):
         engine = self.engine()
@@ -901,7 +915,7 @@ class LeftConflictTests(ConflictCase):
         return engine, saved
 
     def assert_stale(self, backend, engine, saved, *, then_b=False):
-        """Both old choices are stale requests: no ledger byte (this resume's configuration relaxation included), choice
+        """Both old choices are stale requests: no ledger byte (this resume's limit increase included), choice
         file or model call changes. ``then_b``: the candidate turns to B right after the choice's preflight, as in the
         review's probe."""
         ident = saved["stop"]["source"]["request_id"]
@@ -916,13 +930,14 @@ class LeftConflictTests(ConflictCase):
             prepared = preflight(*args, **kwargs)
             os.chmod(hello, B_MODE)
             return prepared
-        self.config.data["runtime"]["max_attempts"] += 1   # a relaxation this resume would adopt
+        relaxed = saved["config_snapshot"]["runtime"]["max_agent_dispatches"] + 1
         ledger, written, calls = ledger_file.read_bytes(), choices(engine), len(backend.calls)
         for options in ({"accept_review": ident}, {"reject_request": reject_file(self, ident)}):
             with self.subTest(option=next(iter(options)), then_b=then_b):
                 window = patch.object(review_conflicts, "prepare_choice", side_effect=then_changed) if then_b else contextlib.nullcontext()
                 with window:
-                    stop, _ = self.resumed_stop(backend, engine, **options)
+                    limits = self.raise_resume_limits({"max_agent_dispatches": relaxed})
+                    stop, _ = self.resumed_stop(backend, engine, **options, **limits)
                 os.chmod(hello, a_mode)
                 self.assertEqual(((stop["kind"], stop["reason"]), stop["source"].get("request_id")),
                                  (("invalid_input", "stale_request"), ident))

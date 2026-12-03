@@ -15,7 +15,7 @@ from . import git, stops
 from .context import prompt_json
 from .recovery import bound_bytes, snapshot_digest
 from .state_files import StateFiles, StateReadError
-from .util import EvidenceError, HarnessError
+from .util import EvidenceError, HarnessError, same_json
 
 
 def recent_costs(context, *, limit=64):
@@ -154,7 +154,7 @@ def candidate_preflight(task, worker_result, *, worktree, candidate_snapshot, cu
                     saved = json.loads(raw)
             # Adapter artifacts contain the validated response, sometimes wrapped.
             response = saved.get("response", saved) if isinstance(saved, dict) else saved
-            if response != worker_result:
+            if not same_json(response, worker_result):
                 raise ValueError("worker declarations differ from source")
             if worker_dispatch_id is not None and worker_result.get("dispatch_id") != worker_dispatch_id:
                 raise ValueError("worker dispatch mismatch")

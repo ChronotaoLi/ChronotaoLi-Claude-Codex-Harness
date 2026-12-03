@@ -13,8 +13,7 @@ A publication is counted where a reader can see it, and only when this call made
   candidate it wrote (the live ledger at the next ``store_revision``) holds one; a commit refused or failed
   before that write counts nothing, a failure after it (reading the bytes back) still counts;
 - escape: an exception left ``cli._main`` that is not ``SystemExit`` and whose stop is one;
-- entry: an exception whose stop is one left ``Runtime.start``/``resume``/``abandon``,
-  ``workspace_inputs.prepare_run`` or ``cleanup_run`` (tests that bypass the CLI).
+- entry: an exception whose stop is one left a function in ``ENTRIES`` (including tests that bypass the CLI).
 
 A write is observed on the call that made it: the calls in progress (``Workflow.stop``, ``commit``, ``finish``) are kept
 per thread, and the writes stay wrapped for the whole process, so a commit of another thread never marks this
@@ -103,7 +102,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import harness
-from harness import cleanup, cli, interrupts, operations, stops, workspace_inputs
+from harness import cleanup, cli, interrupts, operations, stops, supervisor, watch_cli, workspace_inputs
 from harness.operations import OperationRecord
 from harness.run_context import RunContext
 from harness.run_store import RunStore
@@ -119,6 +118,31 @@ TEXT_LIMIT = 160
 TESTS_DIR = Path(__file__).resolve().parent
 PACKAGE = Path(harness.__file__).resolve().parent
 MARK = "__stop_tripwire__"
+ENTRIES = {
+    "run": ((Runtime, "start", "runtime"),),
+    "resume": ((Runtime, "resume", "runtime"),),
+    "abandon": ((Runtime, "abandon", "runtime"),),
+    "constrain": ((Runtime, "constrain", "runtime"),),
+    "waive": ((Runtime, "waive", "runtime"), (Runtime, "withdraw_waiver", "runtime")),
+    "prepare-run": ((workspace_inputs, "prepare_run", None),),
+    "cleanup-run": ((cleanup, "cleanup_run", None),),
+    "supervise": ((supervisor, "supervise", None),),
+    "watch": ((watch_cli, "watch_run", None),),
+    "memory": ((cli, "manage_memory", None),),
+    "doctor": ((cli, "doctor", None),),
+    "demo": ((cli, "demo", None),),
+    "smoke": ((cli, "demo", None),),
+    "status": ((cli, "show_status", None),),
+}
+CLI_ONLY = {
+    "dashboard": "The CLI classifies errors from dashboard.serve.",
+    "permission-diagnostics": "Implemented directly in cli._main.",
+    "sync": "Implemented directly in cli._main.",
+}
+INTERNAL = {
+    "load_run": "Called from within lifecycle entry points.",
+    "execute": "Called from within lifecycle entry points.",
+}
 # Raised by the faulting instruction itself (or abort()): never held back. SIGKILL and SIGSTOP cannot be.
 SYNCHRONOUS = frozenset({signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGTRAP, signal.SIGSYS,
                          signal.SIGABRT} | ({signal.SIGEMT} if hasattr(signal, "SIGEMT") else set()))
@@ -995,12 +1019,12 @@ def install():
     _wrap(RunStore, "_publish_candidate", _publishing(_ledger_written))
     _wrap(cli, "_main", _leaving("escape", scope="cli"))
     _wrap(cli, "operate", _leaving(None, scope="cli"))
-    for name in ("start", "resume", "abandon"):
-        _wrap(Runtime, name, _leaving("entry", scope="runtime"))
-    _wrap(workspace_inputs, "prepare_run", _leaving("entry"))
-    wrapped = _wrap(cleanup, "cleanup_run", _leaving("entry"))
-    if not getattr(cli.cleanup_run, MARK, False):
-        cli.cleanup_run = wrapped   # cli imported it by name
+    for entries in ENTRIES.values():
+        for owner, name, scope in entries:
+            original = getattr(owner, name)
+            wrapped = _wrap(owner, name, _leaving("entry", scope=scope))
+            if inspect.ismodule(owner) and getattr(cli, name, None) is original:
+                setattr(cli, name, wrapped)
     _wrap(unittest.TestCase, "run", _test_run)
 
 

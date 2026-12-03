@@ -24,7 +24,7 @@ from harness.config import Config
 from harness.continuation import continuation_gate
 from harness.util import (HarnessError, ProcessTimeout, ensure_dispatches_exited, read_json,
                           validate_command_directories, write_json)
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 ECHO = {'cwd': '.', 'argv': [sys.executable, '-c', 'print("checked")']}
@@ -195,8 +195,8 @@ class DeletePathBrokerTests(BrokerFixture):
         self.assertEqual(command_processes(self.job, state=self.run_dir), [])
         scoped = self.broker()
         listed = handle({'method': 'tools/list'}, scoped)['tools']
-        self.assertEqual([tool['name'] for tool in listed], ['list_commands', 'run_command', 'delete_path'])
-        self.assertEqual(listed[-1]['inputSchema']['required'], ['path'])
+        self.assertEqual([tool['name'] for tool in listed], ['list_commands', 'run_command', 'delete_path', 'delete_lines'])
+        self.assertEqual(listed[-2]['inputSchema']['required'], ['path'])
         self.assertTrue((self.repo / 'legacy' / 'old.txt').is_file())
 
     def test_tool_protocol_marks_refusal_as_error_and_rejects_extra_fields_unrecorded(self):
@@ -238,9 +238,12 @@ class DeletePathBrokerTests(BrokerFixture):
         folder.mkdir()
         write_json(folder / 'process.json', {'id': self.job.name + ':command:' + folder.name,
                    'command_id': command_id(ECHO), 'pgid': None, 'process_state': 'starting', 'exit_confirmed': False})
-        with self.assertRaisesRegex(HarnessError, 'Cannot confirm command process exited'):
+        with self.assertRaises(HarnessError) as caught:
             broker.delete_path({'path': 'legacy/old.txt'})
+        assert_stop(self, caught.exception, 'unclassified', 'untyped_harness_error',
+                    data={'error_type': 'IncompleteStop', 'dropped_fields': ['dispatch_id']})
         self.assertEqual(len(command_processes(self.job, state=self.run_dir)), 1)
+        self.assertEqual(list((self.job / 'commands').iterdir()), [folder])
         self.assertTrue((self.repo / 'legacy' / 'old.txt').is_file())
 
     def test_admission_lock_held_elsewhere_refuses_without_a_record(self):

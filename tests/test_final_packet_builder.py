@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from harness.context import capacity_report
 from harness.util import read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, published_and_paused
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
 
@@ -76,34 +76,38 @@ class FinalPacketBuilderTests(RepoCase):
             rows = read_json(Path(packet["checkpoint_index"]["artifact"]))["checkpoints"]
             self.assertEqual(len(rows), packet["checkpoint_index"]["count"])
         first, second = observed[0][0]["packet"], observed[1][0]["packet"]
-        self.assertEqual(first["prior_reviews"], [])
-        self.assertEqual(second["prior_reviews"][0]["status"], "rejected")
-        self.assertEqual(second["prior_reviews"][0]["artifact"], result["final_history"][0]["artifact"])
+        self.assertNotIn("latest_prior_review", first)
+        self.assertEqual(second["latest_prior_review"]["status"], "rejected")
+        self.assertEqual(second["latest_prior_review"]["artifact"], result["final_history"][0]["artifact"])
         self.assertEqual(second["tasks_delta"]["new_tasks"][0]["id"], "correct")
         self.assertEqual(second["checkpoint_index"]["count"], 2)
 
     def test_builder_reads_replaced_run_and_does_not_reuse_plan_or_history(self):
         engine = self.engine()
-        engine.start("Initial goal", read_json(ROOT / "examples" / "plan.json"), pause_after_plan=True)
+        published_and_paused(engine, "Initial goal", read_json(ROOT / "examples" / "plan.json"))
         builder = engine.services.packets
         first = builder.final_review_packet(checks=[], diff_artifact="first.diff", changed_paths=[], ignored_paths=None)
         replacement = copy.deepcopy(engine.run)
         replacement["goal"] = "Replacement goal"
         replacement["tasks"][0]["allowed_paths"].append("greeting_notes.md")
         replacement["final_history"] = [
-            {"status": "verification_failed", "artifact": "old-final.json", "verification_failures": [],
+            {"attempt": 1, "status": "verification_failed", "artifact": "old-final.json", "verification_failures": [],
              "approved_batches": []},
-            {"status": "running", "artifact": "active-final.json", "approved_batches": []},
+            {"attempt": 2, "status": "running", "artifact": "active-final.json", "approved_batches": []},
         ]
         engine.run.update(replacement)
         engine.context.save()
         engine.run = copy.deepcopy(engine.run)
         second = builder.final_review_packet(checks=[], diff_artifact="second.diff", changed_paths=["AGENTS.md"],
                                              ignored_paths=None)
+        self.assertNotIn("latest_prior_review", second)
+        role_input = {"role": "reviewer", "kind": "final_review", "task_id": "final"}
+        second = builder.runtime_packet(second, **role_input)
         self.assertEqual(first["goal"], "Initial goal")
-        self.assertEqual(first["prior_reviews"], [])
+        self.assertNotIn("latest_prior_review", first)
         self.assertEqual(second["goal"], "Replacement goal")
         self.assertEqual(second["tasks_delta"]["updates"][0]["add_allowed_paths"], ["greeting_notes.md"])
-        self.assertEqual([row["artifact"] for row in second["prior_reviews"]], ["old-final.json"])
+        self.assertNotIn("latest_prior_review", second)
+        self.assertNotIn("prior_reviews_index", second)
         self.assertEqual(second["instruction_file_changes"]["paths"], ["AGENTS.md"])
         self.assertEqual(first["instruction_file_changes"]["paths"], [])

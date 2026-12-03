@@ -10,7 +10,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from test_harness import ExitReportingBackend, RepoCase, ROOT, after_save, cli_notice, run_cli, walk_exit
+from test_harness import assert_stop, ExitReportingBackend, RepoCase, ROOT, after_save, cli_notice, run_cli, walk_exit
 from harness import git, interrupts, stops
 from harness.adapters import DemoBackend
 from harness.state_files import StateFiles, StateReadError
@@ -463,8 +463,9 @@ class WorkerReceiptTests(RepoCase):
 
     def test_unsealed_return_never_rebinds_or_retries(self):
         engine = self.interrupted('before_seal')
-        with self.assertRaisesRegex(HarnessError, 'before immutable seal'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         self.assertEqual(engine.run['attempts']['greet'], 1)
         # Row unsealed-return: confirming the exit does not unblock it ...
         state = read_json(engine.directory / 'state.json')
@@ -501,10 +502,10 @@ class WorkerReceiptTests(RepoCase):
                 return result
         backend = Committing()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, 'before immutable seal') as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greeting', self.plan())
+        assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         calls, run_id = backend.calls, engine.run['id']
-        self.assertEqual(stops.of(caught.exception)['reason'], 'unsealed_return')
         saved = self.assert_unsealed(engine)
         self.assertNotEqual(git.head(engine.worktree), saved['expected_head'])
         # The resume preflight reports the moved HEAD first, without touching the saved stop.
@@ -515,9 +516,9 @@ class WorkerReceiptTests(RepoCase):
         self.assert_unsealed(engine)
         # Restoring the checkpoint HEAD reaches the same typed stop: the return is never sealed later.
         git.git(engine.worktree, 'reset', '--soft', saved['expected_head'])
-        with self.assertRaisesRegex(HarnessError, 'before immutable seal') as restored:
+        with self.assertRaises(HarnessError) as restored:
             self.engine(backend).resume(run_id)
-        self.assertEqual(stops.of(restored.exception)['reason'], 'unsealed_return')
+        assert_stop(self, restored.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         self.assert_unsealed(engine)
         self.assertEqual(backend.calls, calls)
         run = walk_exit(self, engine.directory, ('evidence', 'unsealed_return'), backend=backend,
@@ -543,9 +544,9 @@ class WorkerReceiptTests(RepoCase):
             with patch.object(engine.context, 'snapshot', committing_snapshot):
                 return seal(entry, result)
         with patch.object(service, 'seal', sealing), \
-                self.assertRaisesRegex(HarnessError, 'before immutable seal') as caught:
+                self.assertRaises(HarnessError) as caught:
             engine.start('Implement greeting', self.plan())
-        self.assertEqual(stops.of(caught.exception)['reason'], 'unsealed_return')
+        assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         saved = self.assert_unsealed(engine)
         self.assertEqual(entered, [saved['expected_head']])
         self.assertEqual(moved, [git.head(engine.worktree)])
@@ -555,8 +556,9 @@ class WorkerReceiptTests(RepoCase):
     def test_changed_candidate_and_tampered_seal_stop(self):
         engine = self.interrupted('after_seal')
         (engine.worktree / 'hello.py').write_text('tampered = True\n')
-        with self.assertRaisesRegex(HarnessError, 'candidate changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
         self.assertEqual(engine.run['attempts']['greet'], 1)
 
     def test_content_address_prevents_unlinked_seal_tampering(self):
@@ -565,15 +567,20 @@ class WorkerReceiptTests(RepoCase):
         record = read_json(seal)
         record['result']['summary'] = 'tampered'
         seal.write_text(json.dumps(record))
-        with self.assertRaisesRegex(HarnessError, 'seal.*changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
 
     def test_missing_active_receipt_cannot_reroll(self):
         engine = self.interrupted('after_seal')
         engine.run['worker_receipts'].clear()
         engine.context.save()
-        with self.assertRaisesRegex(HarnessError, 'missing active worker receipt'):
+        path = engine.directory / 'state.json'
+        before = path.read_bytes()
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "load_integrity")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_handoff_compares_against_the_sealed_candidate(self):
         engine = self.engine()
@@ -585,8 +592,9 @@ class WorkerReceiptTests(RepoCase):
             with (engine.worktree / 'hello.py').open('a') as stream:
                 stream.write('\n# edited after the sealed candidate was checked\n')
         change, state = after_save(engine, bound, edit)
-        with change, self.assertRaisesRegex(HarnessError, 'worker candidate changed before handoff publication'):
+        with change, self.assertRaises(HarnessError) as caught:
             engine.start('Implement greeting', self.plan())
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed", source={"task_id": "greet"})
         self.assertTrue(state['fired'])
         saved = read_json(engine.directory / 'state.json')
         self.assertNotIn('pending_task', saved)
@@ -598,8 +606,9 @@ class WorkerReceiptTests(RepoCase):
         with (engine.worktree / 'hello.py').open('a') as stream:
             stream.write('\n# changed while the controller was down\n')
         resumed = self.engine()
-        with self.assertRaisesRegex(HarnessError, 'candidate changed since sealed return'):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
         self.assertEqual(resumed.run['attempts']['greet'], 1)
         self.assertEqual(next(iter(resumed.run['worker_receipts'].values()))['phase'], 'sealed')
 
@@ -609,13 +618,13 @@ class WorkerReceiptTests(RepoCase):
         from pathlib import Path
         artifact = Path(receipt['artifact'])
         artifact.write_text(artifact.read_text() + '\n')
-        with self.assertRaisesRegex(HarnessError, 'returned result changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"artifact": str(artifact)})
 
     def test_replay_does_not_charge_exhausted_task_or_dispatch_budget(self):
+        self.config.data['runtime'].update(max_attempts=1, max_agent_dispatches=1)
         engine = self.interrupted('publish')
-        self.config.data['runtime']['max_attempts'] = engine.run['attempts']['greet']
-        self.config.data['runtime']['max_agent_dispatches'] = engine.run['agent_dispatches']
         # Stop after pending publication: reviewers still require their own budget.
         with patch.object(engine.services.tasks, 'continue_task', return_value=False):
             self.assertFalse(engine.services.tasks.replay_worker())
@@ -634,8 +643,9 @@ class WorkerReceiptTests(RepoCase):
         engine = self.engine(ReturnedThenFailed())
         with self.assertRaises(HarnessError):
             engine.start('Implement greeting', self.plan())
-        with self.assertRaisesRegex(HarnessError, 'before immutable seal'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "unsealed_return", source={"task_id": "greet"})
         self.assertEqual(engine.run['attempts']['greet'], 1)
 
     def test_provider_failure_without_result_allows_fresh_counted_retry(self):
@@ -737,8 +747,9 @@ class WorkerReceiptTests(RepoCase):
         worker = next(e for e in engine.run['dispatches'] if e['role'] == 'worker')
         source = engine.directory / 'dispatches' / worker['id'] / 'response.json'
         source.write_text(source.read_text() + '\n')
-        with self.assertRaisesRegex(HarnessError, 'source evidence changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity", source={"artifact": str(source)})
         self.assertEqual(engine.run['attempts']['greet'], 1)
 
     def test_changed_candidate_during_handoff_cannot_be_late_bound(self):
@@ -750,12 +761,15 @@ class WorkerReceiptTests(RepoCase):
                 stream.write('\n# concurrent edit after worker return\n')
             return result
         with patch.object(engine.services.progress, 'record_checkpoints', record):
-            with self.assertRaisesRegex(HarnessError, 'candidate changed during handoff'):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start('Implement greeting', self.plan())
+            assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed",
+                        source={"task_id": "greet"})
         self.assertNotIn('pending_task', engine.run)
         self.assertTrue(engine.run['worker_receipts'])
-        with self.assertRaisesRegex(HarnessError, 'candidate changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
         self.assertEqual(engine.run['attempts']['greet'], 1)
 
     def test_exact_delivered_contract_rejects_each_fresh_attempt_without_acceptance(self):
@@ -774,8 +788,9 @@ class WorkerReceiptTests(RepoCase):
         engine = self.engine(backend)
         limit = self.config.data['runtime']['max_attempts']
         # Each invalid result spends one attempt and scheduling continues to the limit.
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greeting', self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         self.assertNotIn('unexpected_field', backend.asserted_contract['properties'])
         workers = [d for d in engine.run['dispatches'] if d['role'] == 'worker']
         receipt = workers[-1]['worker_receipt']
@@ -789,8 +804,9 @@ class WorkerReceiptTests(RepoCase):
         self.assertFalse(engine.run['worker_receipts'])
         self.assertNotIn('pending_task', engine.run)
         self.assertFalse(engine.run['accepted'])
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.resume(engine.run['id'])
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         self.assertEqual(backend.workers, limit)
         self.assertFalse(engine.run['accepted'])
 
@@ -850,9 +866,11 @@ class WorkerReceiptTests(RepoCase):
         state = engine.directory / 'state.json'
         saved = state.read_bytes()
 
-        with patch.object(receipts, 'entry', side_effect=[entry, HarnessError('dispatch lookup failed')]):
-            with self.assertRaisesRegex(HarnessError, 'dispatch lookup failed'):
+        failure = HarnessError('dispatch lookup failed')
+        with patch.object(receipts, 'entry', side_effect=[entry, failure]):
+            with self.assertRaises(HarnessError) as caught:
                 receipts.reject(key, HarnessError('invalid output'), 'result_rejected', status='invalid')
+        self.assertIs(caught.exception, failure)
         self.assertEqual(engine.run['worker_receipts'], before['worker_receipts'])
         self.assertEqual(engine.run['dispatches'], before['dispatches'])
         self.assertEqual(engine.run.get('worker_recovery'), before.get('worker_recovery'))
@@ -937,8 +955,9 @@ class WorkerReceiptTests(RepoCase):
                     write_json(kwargs['job'] / 'response.json', result)
                 return result
         engine = self.engine(Handoff())
-        with self.assertRaisesRegex(HarnessError, '尝试次数上限'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greeting', self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         workers = [e for e in engine.run['dispatches'] if e['role'] == 'worker']
         self.assertEqual(len(workers), self.config.data['runtime']['max_attempts'])
         for worker in workers:
@@ -962,9 +981,11 @@ class WorkerReceiptTests(RepoCase):
         with self.assertRaises(HarnessError):
             engine.start('Implement greeting', self.plan())
         original_recovery = dict(engine.run['worker_recovery']['greet'])
-        with patch.object(engine.services.verification, 'verify', side_effect=HarnessError('verification unavailable')):
-            with self.assertRaisesRegex(HarnessError, 'verification unavailable'):
+        failure = HarnessError('verification unavailable')
+        with patch.object(engine.services.verification, 'verify', side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 engine.resume(engine.run['id'])
+        self.assertIs(caught.exception, failure)
         self.assertEqual(engine.run['worker_recovery']['greet'], original_recovery)
         self.assertIn('pending_task', engine.run)
         self.assertEqual(engine.run['attempts']['greet'], 2)

@@ -4,10 +4,11 @@ import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
+from harness import stops
 from harness.decisions import decision_question
 from harness.util import HarnessError, read_json, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend, decided, trigger_kind
 
 
@@ -221,15 +222,23 @@ class DecisionTextRecoveryTests(RepoCase):
                 decided(result, 'ask', reason='Need operator choice\0')
         backend = ScriptedBackend(stop)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '等待操作者决定'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', self.plan())
         request = self.saved(engine)['decision_requests'][-1]
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": 'greet'})
         self.assertEqual(request['kind'], 'commander')
         self.assertNotIn('\0', request['question'])
         self.assertIn('Read the bound original result', request['question'])
         entry = next(d for d in self.saved(engine)['dispatches'] if d['role'] == 'commander')
         self.assertEqual(entry['status'], 'invalid_asked')
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, '--operator-decision'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"},
+                    source={"request_id": request["id"], "task_id": "greet"})
+        exits = stops.project(stops.of(caught.exception), engine.run["id"])["exits"]
+        self.assertIn(f'resume {engine.run["id"]} --operator-decision FILE', exits)
         self.assertEqual(len(backend.calls), calls)

@@ -2,13 +2,12 @@
 
 from copy import deepcopy
 import hashlib
-import json
 from pathlib import Path
 
 from . import stops
 from .contracts import review_approved
 from .state_files import StateFiles
-from .util import EvidenceError, HarnessError, strict_json_loads
+from .util import EvidenceError, HarnessError, canonical_json, strict_json_loads
 
 
 # Shared pending lifecycle gates; each recovery entry keeps its own extra checks.
@@ -20,8 +19,7 @@ RECOVERY_BUSY_KEYS = (
 
 
 def snapshot_digest(snapshot):
-    encoded = json.dumps(snapshot, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json(snapshot).encode("utf-8")).hexdigest()
 
 
 def acceptance_review_records(run, feedback=None, *, attempt=None, candidate_digest=None):

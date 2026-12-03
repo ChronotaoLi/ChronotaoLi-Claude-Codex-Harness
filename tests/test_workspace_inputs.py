@@ -9,7 +9,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import git_isolation
 from harness import git, stops, workspace_input_names
 from harness.cleanup import cleanup_run
 from harness.private_state import ensure_private_state
@@ -17,6 +16,7 @@ from harness.run_store import RunStore
 from harness.util import HarnessError, write_json
 from harness.workspace_inputs import prepare_run, validate_inputs, cleanup_inputs
 from harness.versions import RUN_SCHEMA_VERSION
+from test_harness import assert_stop
 from test_readonly_cleanup import nonregular, tree_bytes
 from test_run_store import swap
 
@@ -217,20 +217,24 @@ class WorkspaceInputsTests(unittest.TestCase):
         self.manifest['files'][0]['destination'] = f'vendor/{name}'
         before = (self.directory / 'state.json').read_bytes()
         real_open = os.open
+        rejected = []
 
         def reject_probe(path, flags, mode=0o777, *, dir_fd=None):
             if path == name and flags & os.O_EXCL:
+                rejected.append(path)
                 raise OSError(errno.EILSEQ, 'injected filename rejection')
             return real_open(path, flags, mode, dir_fd=dir_fd)
 
         with patch.object(workspace_input_names, '_name_rules', return_value='apfs_insensitive'), \
                 patch.object(os, 'open', side_effect=reject_probe):
-            with self.assertRaisesRegex(HarnessError, 'invalid destination on this volume'):
+            with self.assertRaises(HarnessError) as caught:
                 self.prepare()
+            assert_stop(self, caught.exception, "invalid_input", "input_schema", data={"option": "manifest"})
         self.assertEqual((self.directory / 'state.json').read_bytes(), before)
         self.assertFalse((self.directory / 'workspace-inputs.json').exists())
         self.assertFalse((self.checkout / 'vendor').exists())
 
+        self.assertIn(name, rejected)
         self.manifest['files'][0]['destination'] = 'vendor/corrected'
         self.prepare()
 
@@ -492,9 +496,11 @@ class WorkspaceInputsTests(unittest.TestCase):
 
     def test_recovery_observes_identity_after_both_links_are_replaced(self):
         import harness.workspace_inputs as inputs
-        with patch.object(inputs, '_unlink', side_effect=RuntimeError('after link')):
-            with self.assertRaisesRegex(RuntimeError, '^after link$'):
+        failure = RuntimeError('after link')
+        with patch.object(inputs, '_unlink', side_effect=failure):
+            with self.assertRaises(RuntimeError) as caught:
                 self.prepare()
+        self.assertIs(caught.exception, failure)
         receipt = json.loads((self.directory / 'workspace-inputs.json').read_text())['files'][0]
         temp = Path(receipt['temp'])
         target = self.checkout / 'vendor/input.txt'

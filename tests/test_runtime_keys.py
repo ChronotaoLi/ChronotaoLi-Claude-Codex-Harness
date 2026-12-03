@@ -14,7 +14,7 @@ from harness.contracts import (DECIDE, PLAN, REVIEW, WORK, envelope, output_cons
                                review_schema, validate_structure, with_keys)
 from harness.review_progress import claims_for_review, delivered_worker_findings
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, ROOT
+from test_harness import assert_stop, RepoCase, ROOT
 from test_runtime_changes import UNHELD_BASIS, ScriptedBackend, finding, finding_key, review_output, revised, set_review, trigger_kind
 
 
@@ -51,8 +51,8 @@ class KeyedContractTests(unittest.TestCase):
             self.assertIs(keyed["additionalProperties"], False)
             # A review must dispose every required finding; repair claims stay optional.
             self.assertEqual(field in schema["required"], field == "finding_dispositions")
-            for strict in (False, True):
-                wire = provider_schema(envelope(schema, "t", "d"), strict)["properties"][field]
+            for cli in ("claude", "codex"):
+                wire = provider_schema(envelope(schema, "t", "d"), cli)["properties"][field]
                 self.assertEqual((wire["required"], wire["additionalProperties"]), (["f1", "f2", "f3"], False))
         self.assertNotIn("finding_dispositions", REVIEW["properties"])
         self.assertFalse({"repair_claims", "evidence_files"} & set(WORK["properties"]))
@@ -124,8 +124,10 @@ class KeyedLifecycleTests(RepoCase):
                 result["finding_dispositions"]["f9"] = {"status": "resolved", "evidence": ["advisory"]}
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效：response.finding_dispositions"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    source={"task_id": "greet"}, data={"role": "reviewer"})
         self.assertNotIn("reviewer:review:greet", engine.run["review_receipts"])
         reviews = [d for d in engine.run["dispatches"] if d.get("kind") == "review"]
         self.assertEqual([d["status"] for d in reviews], ["completed", "invalid", "invalid"])
@@ -146,8 +148,9 @@ class KeyedLifecycleTests(RepoCase):
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         # Every rework result with the extra key is invalid: each spends one attempt.
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts", source={"task_id": "greet"})
         workers = [d for d in engine.run["dispatches"] if d["role"] == "worker"]
         self.assertEqual([(d["status"], d["worker_receipt_consumed"]) for d in workers[1:]],
                          [("invalid", "result_rejected")] * (len(workers) - 1))
@@ -227,16 +230,20 @@ class KeyedLifecycleTests(RepoCase):
                 set_review(result, [{**finding(), "id": f"R{len(backend.calls)}"}])
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    source={"task_id": "greet"}, data={"used": 2, "limit": 2, "limit_value": 3})
         state_path = engine.directory / "state.json"
         state = read_json(state_path)
-        state["review_history"]["greet"][-1]["required_findings"][0]["label"] = "rebound"
+        tampered = state["review_history"]["greet"][-1]
+        tampered["required_findings"][0]["label"] = "rebound"
         write_json(state_path, state)
-        self.config.data["runtime"]["max_attempts"] = 3
         workers, reviews = len(self.calls(backend, role="worker")), len(self.calls(backend, role="reviewer"))
-        with self.assertRaisesRegex(HarnessError, "对照不符"):
-            self.engine(backend).resume(engine.run["id"])
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(engine.run["id"], **self.raise_resume_limits({"task_attempts.greet": 3}))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"dispatch_id": tampered["review_source"]["dispatch_id"]})
         self.assertEqual(len(self.calls(backend, role="worker")), workers)
         self.assertEqual(len(self.calls(backend, role="reviewer")), reviews)
 
@@ -269,8 +276,10 @@ class KeyedLifecycleTests(RepoCase):
             result.update(status="blocked", blocker_kind="environment", blockers=["Dependency unavailable"])
         backend = self.rework_round(environment)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    source={"task_id": "greet"}, data={"invalid_output": False})
         blocked = [d for d in engine.run["dispatches"] if d["role"] == "worker"][-1]
         self.assertEqual(blocked["attempt_exemption"]["blocker_kind"], "environment")
         update = self.repo / "operator-update.json"
@@ -301,8 +310,10 @@ class KeyedLifecycleTests(RepoCase):
                                                 "minimum_timeout_seconds": 0, "reason": "Finish the candidate"})
         backend = self.rework_round(continuation)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待续作条件"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "continuation", "commands_required",
+                    source={"task_id": "greet"}, data={"missing_commands": [command]})
         self.assertEqual(len(engine.run["continuation_history"]), 1)
         self.config.data["permissions"]["worker_commands"].append(command)
         result = self.engine(backend).resume(engine.run["id"])
@@ -338,8 +349,11 @@ class FinalKeyedLifecycleTests(RepoCase):
         self.assertEqual(second["required_findings"][0]["review_dispatch_id"], first["review_source"]["dispatch_id"])
         self.assertTrue(engine.services.finalization.final_review())
         second["required_findings"][0]["label"] = "rebound"
-        with self.assertRaisesRegex(HarnessError, "整体批准"):
+        calls = len(backend.calls)
+        with self.assertRaises(HarnessError) as caught:
             engine.services.finalization.final_review()
+        assert_stop(self, caught.exception, "runtime_failure", "invariant")
+        self.assertEqual(len(backend.calls), calls)
 
     def test_interrupted_final_review_reuses_the_saved_mapping_without_redispatch(self):
         for point in ("before_dispatch", "after_return"):

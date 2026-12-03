@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from harness import git, process_runtime, util
+from harness import git, limits, process_runtime, util
 from harness.command_server import Broker, command_id, create_manifest
 from harness.process_runtime import ProcessOutcome
 from harness.util import (DIRECTORY_FLAGS, CommandDirectoryError, HarnessError, ProcessTimeout, read_json,
@@ -712,10 +712,10 @@ class BoundRootTests(InterruptSweep, unittest.TestCase):
     def verify(self, path, binding, name, started):
         """Run one formal check on ``path``; the stand-in for its process records the root it was given."""
         directory = self.base / "runs" / "run_checks"
-        context = SimpleNamespace(state=self.base, directory=directory, run={"id": "run_checks", "dispatches": []},
+        context = SimpleNamespace(state=self.base, directory=directory, run={"id": "run_checks", "base_commit": "fixture-base", "dispatches": []},
                                   ensure_exited=lambda: None, save=lambda: None,
                                   save_fact=lambda *keys: True,
-                                  config=SimpleNamespace(data={"runtime": {"verify_timeout_seconds": 5}}))
+                                  limits=lambda: limits.Limits({"verify_timeout_seconds": 5}, {}))
 
         def process(argv, cwd, log, **kwargs):
             started.append(kwargs["root_fd"])

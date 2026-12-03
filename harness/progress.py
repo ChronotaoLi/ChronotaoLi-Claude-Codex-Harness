@@ -16,7 +16,7 @@ from .contracts import validate_work_core
 from .recovery import evidence_path, returned_result_files, run_files
 from .runtime_evidence import optional_bytes, read_or_write
 from .worker_receipts import delivered_work_contract
-from .util import EvidenceError, HarnessError, dump, fold_name, write_json
+from .util import EvidenceError, HarnessError, dump, fold_name, same_json, write_json
 
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
@@ -174,8 +174,9 @@ class ProgressRecovery(RuntimeService):
         # Check authoritative state before interpreting optional new declarations.
         self.validate_checkpoint_links()
         original = self._checkpoint_source(task_id, dispatch_id, source, validate_declarations=False)
-        if {k: v for k, v in original.items() if k not in ("task_id", "dispatch_id")} != result:
-            raise HarnessError("checkpoint result differs from bound original")
+        if not same_json({k: v for k, v in original.items() if k not in ("task_id", "dispatch_id")}, result):
+            raise EvidenceError("checkpoint result differs from bound original",
+                                stop=stops.make("evidence", "runtime_integrity", source=source))
         items = result.get("checkpoints", [])
         if not isinstance(items, list) or len(items) > 16:
             raise CheckpointDeclarationError("checkpoints must be an array of at most 16 entries")
@@ -232,9 +233,10 @@ class ProgressRecovery(RuntimeService):
                     record = json.loads(manifest_raw)
                 except (ValueError, UnicodeError) as error:
                     raise HarnessError("checkpoint recovery artifact corrupt") from error
-                if (record.get("checkpoint") != item or record.get("source") != source
+                if (not same_json(record.get("checkpoint"), item) or record.get("source") != source
                         or record.get("task_id") != task_id or record.get("dispatch_id") != dispatch_id):
-                    raise HarnessError("checkpoint recovery artifact conflict")
+                    raise EvidenceError("checkpoint recovery artifact conflict",
+                                        stop=stops.make("evidence", "runtime_integrity", source=reference))
                 total += self._validate_checkpoint_record(record, folder)
                 if total > 16 * 1024 * 1024:
                     raise HarnessError("checkpoint batch exceeds 16 MiB")
@@ -371,8 +373,11 @@ class ProgressRecovery(RuntimeService):
                     or row["artifact"] != str(folder / (row["checkpoint_id"] + ".json"))):
                 raise HarnessError("checkpoint batch row conflict")
             record = self._checkpoint_manifest(row, validation)
-            if not isinstance(record, dict) or record.get("checkpoint") != item or record.get("source") != value["source"]:
-                raise HarnessError("checkpoint batch manifest conflict")
+            if (not isinstance(record, dict) or not same_json(record.get("checkpoint"), item)
+                    or record.get("source") != value["source"]):
+                raise EvidenceError("checkpoint batch manifest conflict",
+                                    stop=stops.make("evidence", "runtime_integrity",
+                                                    source={"artifact": row["artifact"]}))
             total += self._validate_checkpoint_record(record, folder, _validation=validation)
             if total > 16 * 1024 * 1024:
                 raise HarnessError("checkpoint batch exceeds 16 MiB")

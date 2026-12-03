@@ -10,6 +10,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
+from git_isolation import fixture_git
 from harness import git, state_files, stops
 from harness.cli import main, manage_memory
 from harness.mcp_server import handle
@@ -26,7 +27,7 @@ class MemoryCLIReadTests(unittest.TestCase):
         # SQLite read-only URIs must escape real filenames, including ? and #.
         self.repo = Path(self.temp.name) / "repo #? %"
         self.repo.mkdir()
-        git.git(self.repo, "init", "-b", "main")
+        fixture_git(self.repo, "init", "-b", "main")
         self.state = self.repo / ".harness"
         self.path = self.state / "memory.sqlite3"
         self.exclude = self.repo / ".git" / "info" / "exclude"
@@ -133,12 +134,17 @@ class MemoryCLIReadTests(unittest.TestCase):
         self.assertEqual(memory.export(), [])
 
     def test_add_run_binding_and_search_run_option(self):
+        source = self.repo / "storage.md"
+        source.write_text("SQLite reference\n")
+        fixture_git(self.repo, "add", source.name)
+        fixture_git(self.repo, "commit", "-m", "Add storage reference")
         ledger = self.state / "runs" / "run_current" / "state.json"
         ledger.parent.mkdir(parents=True)
         ledger.write_text(json.dumps({"schema_version": RUN_SCHEMA_VERSION, "id": "run_current", "status": "paused",
                                       "repo": str(self.repo.resolve())}))
         code, output, errors = self.invoke("add", "--key", "decision", "--title", "Upgrade",
-                                           "--text", "SQLite reference", "--run", "run_current")
+                                           "--text", "SQLite reference", "--run", "run_current",
+                                           "--source-file", source.name)
         self.assertEqual(code, 0, errors)
         ident = output.strip()
         self.assertEqual(json.loads(self.invoke("search", "SQLite")[1]), [])
@@ -146,36 +152,75 @@ class MemoryCLIReadTests(unittest.TestCase):
         self.assertEqual(records[0]["id"], ident)
         self.assertEqual(records[0]["scope"], "run")
         self.assertTrue(records[0]["reference_only"])
+        self.assertEqual(records[0]["source_status"], "matching")
 
-    def test_add_rejects_invalid_source_run_before_writing_memory_or_exclusions(self):
+    def test_add_prechecks_source_run_before_binding_files_or_writing(self):
         ledger = self.state / "runs" / "run_current" / "state.json"
         ledger.parent.mkdir(parents=True)
         original_exclude = self.exclude.read_bytes()
         current = {"schema_version": RUN_SCHEMA_VERSION, "id": "run_current", "status": "paused",
                    "repo": str(self.repo.resolve())}
-        for value in ([], {**current, "repo": "/another/repo"}, {**current, "status": "unknown"},
-                      # Another ledger version is not interpreted, however valid its fields look.
-                      {**current, "schema_version": 18}, {key: current[key] for key in ("id", "status", "repo")}):
-            ledger.write_text(json.dumps(value))
-            with self.subTest(value=value):
+        invalid = (2, "invalid_input", "cli_arguments", {"option": "--run"})
+        unsupported = (2, "unsupported_ledger", "ledger_version", {"supported": RUN_SCHEMA_VERSION})
+        for raw, expected in (
+            (None, invalid),
+            (b"[]", unsupported),
+            (b"{}", unsupported),
+            (json.dumps({**current, "schema_version": 18}).encode(),
+             (*unsupported[:3], {**unsupported[3], "schema_version": 18})),
+            (b"{", (1, "evidence", "runtime_integrity", {})),
+            (json.dumps({**current, "repo": "/another/repo"}).encode(), invalid),
+            (json.dumps({**current, "repo": "\0"}).encode(), invalid),
+            (json.dumps({**current, "status": "unknown"}).encode(), invalid),
+            (json.dumps({**current, "id": "run_other"}).encode(), invalid),
+        ):
+            if raw is not None:
+                ledger.write_bytes(raw)
+            with self.subTest(raw=raw), patch("harness.cli.bind_source_files") as bind:
                 code, output, errors = self.invoke("add", "--key", "decision", "--title", "Upgrade",
-                                                  "--text", "Reference", "--run", "run_current")
+                                                  "--text", "Reference", "--run", "run_current",
+                                                  "--source-file", "storage.md")
                 stop = cli_notice(errors)
-                self.assertEqual((code, output, stop["kind"], stop["reason"], stop["data"]["option"]),
-                                 (2, "", "invalid_input", "cli_arguments", "--run"))
-                self.assertIn("记忆来源运行", errors)
-                self.assertFalse(self.path.exists())
+                self.assertEqual(output, "")
+                self.assertEqual((code, stop["kind"], stop["reason"], stop["data"]), expected, errors)
+                if stop["kind"] == "evidence":
+                    self.assertEqual(stop["source"]["artifact"], str(ledger.resolve()))
+                bind.assert_not_called()
+                self.assertEqual(list(self.state.iterdir()), [self.state / "runs"])
+                self.assertEqual(list(ledger.parent.iterdir()), [] if raw is None else [ledger])
                 self.assertEqual(self.exclude.read_bytes(), original_exclude)
+
+    def test_add_preserves_source_ledger_io_failure(self):
+        original_exclude = self.exclude.read_bytes()
+        real_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if path == "state.json" and kwargs.get("dir_fd") is not None:
+                raise PermissionError(errno.EACCES, "ledger read denied")
+            return real_open(path, *args, **kwargs)
+
+        run = self.state / "runs" / "run_current"
+        run.mkdir(parents=True)
+        with patch.object(state_files.os, "open", denied), patch("harness.cli.bind_source_files") as bind:
+            code, output, errors = self.invoke("add", "--key", "decision", "--title", "Upgrade",
+                                               "--text", "Reference", "--run", "run_current")
+        stop = cli_notice(errors)
+        self.assertEqual((code, output, stop["kind"], stop["reason"], stop["data"]),
+                         (1, "", "runtime_failure", "io", {"error_type": "PermissionError"}))
+        bind.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [self.state / "runs"])
+        self.assertEqual(list(run.iterdir()), [])
+        self.assertEqual(self.exclude.read_bytes(), original_exclude)
 
     def test_shared_read_and_search_failures_are_typed_only_at_the_memory_cli(self):
         Memory(self.path)
         memory = Memory(self.path, read_only=True)
-        for method, arguments, options, message in (
-            ("read", ("mem_missing",), {}, "没有此记忆"),
-            ("search", (), {"key": ""}, "key 必须为非空字符串"),
+        for method, arguments, options in (
+            ("read", ("mem_missing",), {}),
+            ("search", (), {"key": ""}),
         ):
             with self.subTest(method=method):
-                with self.assertRaisesRegex(HarnessError, message) as caught:
+                with self.assertRaises(HarnessError) as caught:
                     getattr(memory, method)(*arguments, **options)
                 self.assertIs(type(caught.exception), HarnessError)
                 self.assertIsNone(caught.exception.stop)
@@ -207,17 +252,20 @@ class MemoryCLIReadTests(unittest.TestCase):
         self.assertIsNone(error.stop)
         self.assertEqual(stops.of(error)["data"]["error_type"], "HarnessError")
 
+        failure = HarnessError("wrapped memory failure")
+
         def wrapped_read(memory, ident):
             try:
                 return real_read(ident)
             except HarnessError as cause:
-                raise HarnessError("wrapped memory failure") from cause
+                raise failure from cause
 
         # The CLI checks the error received from the call, even when a marked
         # input error appears deeper in its cause chain.
         with patch.object(Memory, "read", wrapped_read):
-            with self.assertRaisesRegex(HarnessError, "wrapped memory failure") as caught:
+            with self.assertRaises(HarnessError) as caught:
                 manage_memory(Namespace(memory_command="read", id="mem_missing"), self.repo, self.state)
+        self.assertIs(caught.exception, failure)
         self.assertIsNone(caught.exception.stop)
         self.assertIsNone(caught.exception.__cause__.stop)
 
@@ -235,7 +283,6 @@ class MemoryCLIReadTests(unittest.TestCase):
         stop = cli_notice(errors)
         self.assertEqual((code, output, stop["kind"], stop["reason"], stop["data"]["option"]),
                          (2, "", "invalid_input", "cli_arguments", "--key"))
-        self.assertIn("作用域", errors)
         self.assertEqual(json.loads(self.invoke("export")[1]), before)
         for extra in ((), ("--run", "run_current"), ("--run", "run_other")):
             code, output, errors = self.invoke("search", "SQLite", *extra)

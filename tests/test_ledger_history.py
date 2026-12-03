@@ -37,7 +37,7 @@ from harness.workspace_inputs import prepare_run
 from harness.worker_returns import SOURCES
 from test_state_files import held_lock
 from test_dashboard import DashboardCase, tree_snapshot
-from test_harness import ROOT, RepoCase, cli_notice, write_project_config
+from test_harness import ROOT, RepoCase, assert_stop, cli_notice, write_project_config, published_and_paused
 from test_runtime_changes import ScriptedBackend
 
 INPUTS = {'packet': 'packet.json', 'schema': 'schema.json'}
@@ -119,10 +119,11 @@ class CurrentLedgerTests(RepoCase):
         change(state, self.workers(state)[-1])
         write_json(self.path, state)
 
-    def assert_cleanup_refuses(self, pattern):
+    def assert_cleanup_refuses(self):
         for remove in (False, True):
-            with self.assertRaisesRegex(HarnessError, pattern):
+            with self.assertRaises(HarnessError) as caught:
                 cleanup_run(self.repo, self.run['id'], remove=remove)
+            assert_stop(self, caught.exception, 'evidence', 'runtime_integrity')
         self.assertTrue(self.engine_.worktree.exists())
         self.assertTrue(self.checkout().exists())
 
@@ -157,8 +158,11 @@ class CurrentLedgerTests(RepoCase):
     def test_confirm_exited_records_audit_without_rewriting_the_ledger(self):
         _, child = journal(self.worker['command_directory'], self.worker['id'], 'b' * 64, exited=False)
         before = self.path.read_bytes()
-        with self.assertRaisesRegex(HarnessError, 'Cannot confirm command process exited'):
+        with self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, self.run['id'])
+        assert_stop(self, caught.exception, 'process_unconfirmed', 'command_exit',
+                    data={'command_id': child['id'], 'returned_unsealed': False},
+                    source={'dispatch_id': self.worker['id']})
         self.assertEqual(self.path.read_bytes(), before)
         result = cleanup_run(self.repo, self.run['id'], confirm_exited=[self.worker['id']])
         self.assertEqual(self.statuses(result), (['eligible'], 'eligible'))
@@ -178,7 +182,7 @@ class CurrentLedgerTests(RepoCase):
             evidence = self.workers(state)[0]['worker_return_evidence']
             evidence['reason'] = 'provider returned a complete explicit error'
         self.damaged(evidence_reason)
-        self.assert_cleanup_refuses('classification does not match bound evidence')
+        self.assert_cleanup_refuses()
         self.path.write_bytes(self.before)
         packet = self.directory / 'dispatches' / self.worker['id'] / 'packet.json'
 
@@ -198,11 +202,10 @@ class CurrentLedgerTests(RepoCase):
                     intent[field] = read_json(job / name)
                 intent['packet_digest'] = snapshot_digest(intent['packet'])
             self.damaged(change)
-        for change, pattern in ((changed_packet, 'worker packet artifact changed'),
-                                (embedded_intent, 'worker packet reference invalid')):
-            with self.subTest(pattern=pattern):
+        for change in (changed_packet, embedded_intent):
+            with self.subTest(damage=change.__name__):
                 undo = change()
-                self.assert_cleanup_refuses(pattern)
+                self.assert_cleanup_refuses()
                 self.path.write_bytes(self.before)
                 if undo is not None:
                     undo()
@@ -211,7 +214,7 @@ class CurrentLedgerTests(RepoCase):
     def test_status_dashboard_and_observation_read_the_ledger(self):
         summary = status_summary(self.run)
         self.assertEqual(summary['status'], 'completed')
-        self.assertEqual(summary['budgets']['attempts_total'], sum(self.run['attempts'].values()))
+        self.assertEqual(summary['budgets']['worker_invocations'], sum(self.run['attempts'].values()))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(['--repo', str(self.repo), 'status', self.run['id']]), 0)
@@ -228,12 +231,11 @@ class CurrentLedgerTests(RepoCase):
         self.assertIsNone(detail['ledger_error'])
         self.assertIsNone(detail['summary_error'])
         self.assertEqual(detail['schema_version'], RUN_SCHEMA_VERSION)
-        self.assertEqual(detail['budgets']['attempts_total'], sum(self.run['attempts'].values()))
+        self.assertEqual(detail['summary']['budgets'], summary['budgets'])
         self.assertEqual(len(detail['dispatches']), len(self.run['dispatches']))
         self.assertFalse(REMOVED_KEYS & set(summary['budgets']))
-        self.assertFalse(REMOVED_KEYS & set(detail['budgets']))
-        self.assertEqual(set(detail['budgets']['limits']), {'max_attempts', 'max_agent_dispatches', 'agent_timeout_seconds'})
-        self.assertEqual(set(summary['budget_explanation']['limits']), {'task_work', 'agent_dispatches'})
+        self.assertNotIn('budgets', detail)
+        self.assertEqual(set(summary['budget_explanation']), {'dimensions'})
         with observe.Observer(state) as observer:
             files = {item['path'] for item in observer.file_index(self.run['id'])['files']}
             self.assertIn('handoff.json', files)
@@ -241,7 +243,7 @@ class CurrentLedgerTests(RepoCase):
         self.assertEqual(self.path.read_bytes(), self.before)
 
     def test_new_ledger_has_no_removed_fields_and_status_sums_attempts(self):
-        self.assertEqual(self.run['schema_version'], RUN_SCHEMA_VERSION)
+        self.assertEqual(read_json(self.path)['schema_version'], 22)
         self.assertFalse(REMOVED_KEYS & set(self.run))
         self.assertFalse({'max_total_attempts', 'claude_output_mode'} & set(self.run['config_snapshot']['runtime']))
         self.assertFalse(any('capture' in entry['worker_receipt'] for entry in self.workers(self.run)))
@@ -254,7 +256,7 @@ class CurrentLedgerTests(RepoCase):
         self.assertNotIn('total_attempts', handoff)
         self.assertEqual(handoff['attempts'], {'greet': 3})
         budgets = status_summary(self.run)['budgets']
-        self.assertEqual(budgets['attempts_total'], 3)
+        self.assertEqual(budgets['worker_invocations'], 3)
         self.assertFalse(REMOVED_KEYS & set(budgets))
         # A completed run's resume returns the saved result without dispatching.
         calls = len(self.backend.calls)
@@ -296,8 +298,8 @@ def ledger_bytes(current, version, **fields):
 
 
 class UnsupportedLedgerTests(DashboardCase):
-    # Object ledgers of other versions (the previous release's first, a string and a boolean included), then non-objects.
-    VERSIONS = (RUN_SCHEMA_VERSION - 1, 18, RUN_SCHEMA_VERSION + 1, 1, str(RUN_SCHEMA_VERSION), True, MISSING, ARRAY, NULL)
+    # Include the previous release explicitly, other versions, and malformed versions and ledgers.
+    VERSIONS = (21, 18, RUN_SCHEMA_VERSION + 1, 1, str(RUN_SCHEMA_VERSION), True, MISSING, ARRAY, NULL)
 
     def setUp(self):
         super().setUp()
@@ -312,8 +314,9 @@ class UnsupportedLedgerTests(DashboardCase):
         source.chmod(0o644)
         self.backend = ScriptedBackend()
         self.runtime = self.engine(self.backend)
-        run = self.runtime.start('Implement greet', read_json(ROOT / 'examples/plan.json'), pause_after_plan=True)
+        run = published_and_paused(self.runtime, 'Implement greet', read_json(ROOT / 'examples/plan.json'))
         self.ident, self.path = run['id'], self.runtime.directory / 'state.json'
+        self.approval_id = run['plan_approvals'][-1]
         self.current = self.path.read_bytes()
         self.runs = self.repo / '.harness' / 'runs'
         write_project_config(self.repo)  # resume and permission-diagnostics load it before reading the ledger
@@ -351,12 +354,13 @@ class UnsupportedLedgerTests(DashboardCase):
     def entries(self):
         state = self.repo / '.harness'
         return ((lambda: self.engine(self.backend).resume(self.ident)),
-                (lambda: self.engine(self.backend).resume(self.ident, approve_plan=True)),
+                (lambda: self.engine(self.backend).resume(self.ident, approve_plan=self.approval_id)),
                 (lambda: self.engine(self.backend).resume(self.ident, reverify=True)),
                 (lambda: self.engine(self.backend).resume(self.ident, no_dispatch=True)),
                 (lambda: self.engine(self.backend).resume(self.ident, accept_review=CONFLICT)),
                 (lambda: self.engine(self.backend).abandon(self.ident)),
                 (lambda: self.engine(self.backend).constrain(self.ident, read_json(self.constraint))),
+                (lambda: self.engine(self.backend).withdraw_waiver(self.ident, 'waiver-1')),
                 (lambda: prepare_run(self.repo, self.ident, self.manifest)),
                 (lambda: cleanup_run(self.repo, self.ident)),
                 (lambda: cleanup_run(self.repo, self.ident, remove=True)),
@@ -371,15 +375,18 @@ class UnsupportedLedgerTests(DashboardCase):
                     self.save(version, status=status)
                     before = self.tree()
                     pattern = re.escape(refusal(version))
-                    for index, call in enumerate(self.entries()):
+                    for call in self.entries():
                         with self.assertRaises(HarnessError) as caught:
                             call()
-                        self.assert_refusal(caught.exception.stop, version, index)
+                        assert_stop(self, caught.exception, 'unsupported_ledger', 'ledger_version',
+                                    data=refusal_data(version))
                     with self.assertRaisesRegex(observe.Unsupported, pattern):
                         observe.run_detail(state, self.ident)
                     for argv in (('resume', self.ident), ('resume', self.ident, '--no-dispatch'),
+                                 ('resume', self.ident, '--approve-plan', self.approval_id),
                                  ('resume', self.ident, '--accept-review', CONFLICT), ('abandon', self.ident),
-                                 ('constrain', self.ident, str(self.constraint)), ('status', self.ident),
+                                 ('constrain', self.ident, str(self.constraint)),
+                                 ('waive', self.ident, '--withdraw', 'waiver-1'), ('status', self.ident),
                                  ('status', self.ident, '--full'), ('watch', self.ident),
                                  ('permission-diagnostics', self.ident, 'dispatch-1'),
                                  ('cleanup-run', self.ident), ('cleanup-run', self.ident, '--remove'),
@@ -405,8 +412,10 @@ class UnsupportedLedgerTests(DashboardCase):
                 self.save(18, id=identity)
                 before = self.tree()
                 for call in self.entries():
-                    with self.assertRaisesRegex(HarnessError, re.escape(refusal(18))):
+                    with self.assertRaises(HarnessError) as caught:
                         call()
+                    assert_stop(self, caught.exception, 'unsupported_ledger', 'ledger_version',
+                                data=refusal_data(18))
                 self.assertFalse((self.runs / 'run_unexpected').exists())
                 self.assertEqual(self.tree(), before)
         # A current-version ledger naming another run is refused before the store
@@ -415,11 +424,46 @@ class UnsupportedLedgerTests(DashboardCase):
         before = self.tree()
         for call in (lambda: self.engine(self.backend).resume(self.ident),
                      lambda: self.engine(self.backend).abandon(self.ident)):
-            with self.assertRaisesRegex(HarnessError, '运行台账字段缺失或类型无效'):
+            with self.assertRaises(HarnessError) as caught:
                 call()
+            assert_stop(self, caught.exception, 'evidence', 'load_integrity',
+                        source={'artifact': str(self.path)})
         self.assertFalse((self.runs / 'run_unexpected').exists())
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.backend.calls, [])
+
+    def test_cli_process_refuses_version_21_before_changing_run_or_memory(self):
+        self.save(21, id=['invalid identity'])
+        (self.path.parent / 'run.lock').unlink(missing_ok=True)
+        state = self.runs.parent
+        exclude = self.repo / '.git' / 'info' / 'exclude'
+        before = self.tree()
+        exclude_before = exclude.read_bytes()
+        private_entries = {path.name for path in state.iterdir()}
+        bin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(bin_dir.cleanup)
+        # Keep real Git available without letting resume's operation record probe provider CLIs.
+        (Path(bin_dir.name) / 'git').symlink_to(Path(shutil.which('git')).resolve())
+        env = {**os.environ, 'PATH': bin_dir.name}
+        command = [sys.executable, '-m', 'harness', '--config', str(ROOT / 'harness.toml'),
+                   '--repo', str(self.repo)]
+        for expected, argv in (
+            (2, ('resume', self.ident, '--no-dispatch')),
+            (2, ('abandon', self.ident)),
+            (1, ('cleanup-run', self.ident, '--remove')),
+            (2, ('memory', 'add', '--key', 'decision', '--title', 'Example', '--text', 'Reference',
+                 '--run', self.ident)),
+        ):
+            with self.subTest(argv=argv):
+                result = subprocess.run([*command, *argv], cwd=ROOT, env=env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (expected, ''), result.stderr)
+                self.assertIn('台账版本 21 不支持（当前版本 22）', result.stderr)
+                self.assert_refusal(cli_notice(result.stderr), 21, argv)
+                self.assertEqual(self.tree(), before)
+                self.assertEqual(exclude.read_bytes(), exclude_before)
+                self.assertLessEqual({path.name for path in state.iterdir()} - private_entries,
+                                     {'operations'})
 
     def lock_entries(self):
         """Every entry that creates or takes run.lock on an existing run, called directly and from the CLI."""
@@ -438,10 +482,11 @@ class UnsupportedLedgerTests(DashboardCase):
 
     def assert_version_refusals(self, version):
         calls, argvs = self.lock_entries()
-        for index, call in enumerate(calls):
-            with self.assertRaisesRegex(HarnessError, re.escape(refusal(version))) as caught:
+        for call in calls:
+            with self.assertRaises(HarnessError) as caught:
                 call()
-            self.assert_refusal(caught.exception.stop, version, index)
+            assert_stop(self, caught.exception, 'unsupported_ledger', 'ledger_version',
+                        data=refusal_data(version))
         for argv in argvs:
             code, output, errors = self.cli(*argv)
             self.assertEqual((code, output), (1 if argv[0] == 'cleanup-run' else 2, ''), argv)
@@ -474,8 +519,9 @@ class UnsupportedLedgerTests(DashboardCase):
             self.path.write_bytes(self.current)
             calls, _ = self.lock_entries()
             for call in calls:
-                with self.assertRaisesRegex(HarnessError, '已有进程持有运行锁|运行正被写入，暂不能预览'):
+                with self.assertRaises(HarnessError) as caught:
                     call()
+                assert_stop(self, caught.exception, 'busy', 'run_lock')
         self.assertEqual(self.backend.calls, [])
 
     def test_run_list_names_other_versions_by_path_and_version_only(self):
@@ -537,7 +583,7 @@ class UnsupportedLedgerBrokerTests(RepoCase):
                 return
             path, job, target = engine.directory / 'state.json', kwargs['job'], kwargs['cwd'] / 'obsolete.txt'
             current = path.read_bytes()
-            old = ledger_bytes(current, 18)
+            old = ledger_bytes(current, 21)
             try:
                 # 1. No manifest, command directory or record is created for another version.
                 fresh = job.parent / (job.name + '-fresh')
@@ -569,7 +615,7 @@ class UnsupportedLedgerBrokerTests(RepoCase):
         run = engine.start('Implement greet', plan)
         self.assertEqual(run['status'], 'completed')
         for key in ('manifest', 'source_delete', 'source_command', 'scope_delete'):
-            self.assertEqual(seen[key], refusal(18), key)
+            self.assertEqual(seen[key], refusal(21), key)
         self.assertFalse(seen['manifest_created'])
         self.assertTrue(seen['file_kept'])
         self.assertEqual(seen['records'], [])  # No call was published, so none was recorded.
@@ -601,7 +647,7 @@ class UnsupportedLedgerMcpTests(unittest.TestCase):
                  'file_diff': {'left': 'file.txt', 'right': 'file.txt'},
                  'git_query': {'argv': ['git', 'ls-files', '--', 'file.txt']},
                  'memory_search': {'query': 'fact'}, 'memory_read': {'id': self.memory.export()[0]['id']}}
-        for version in (18, MISSING, ARRAY):
+        for version in (21, 18, MISSING, ARRAY):
             write_json(self.run, json.loads(ledger_bytes(json.dumps(
                 {'schema_version': RUN_SCHEMA_VERSION, 'id': 'run_old', 'goal': {'interpreted': True},
                  'worktree': str(self.root), 'worktree_binding': {}}).encode(), version)))
@@ -609,8 +655,7 @@ class UnsupportedLedgerMcpTests(unittest.TestCase):
                 with self.subTest(version=version, tool=name):
                     request = {'method': 'tools/call', 'params': {'name': name, 'arguments': arguments}}
                     result = handle(request, self.memory, None, self.run)
-                    self.assertEqual((result['isError'], result['content'][0]['text']), (True, refusal(
-                        18 if version == 18 else None)))
+                    self.assertEqual((result['isError'], result['content'][0]['text']), (True, refusal(version)))
         # The same tools answer for the current version.
         write_json(self.run, {'schema_version': RUN_SCHEMA_VERSION, 'id': 'run_old', 'goal': 'g',
                               'worktree': str(self.root)})
@@ -650,14 +695,14 @@ class UnsupportedLedgerMcpTests(unittest.TestCase):
         self.assertEqual(self.run.read_bytes(), original)
 
     def test_server_does_not_start_on_another_version(self):
-        write_json(self.run, {'schema_version': 18, 'id': 'run_old', 'worktree': str(self.root)})
+        write_json(self.run, {'schema_version': 21, 'id': 'run_old', 'worktree': str(self.root)})
         request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                               'params': {'name': 'run_status', 'arguments': {}}}) + '\n'
         result = subprocess.run([sys.executable, str(ROOT / 'harness' / 'mcp_entry.py'), '--state', str(self.state),
                                  '--skills', str(ROOT / 'shared' / 'skills'), '--run', str(self.run)],
                                 input=request, capture_output=True, text=True, timeout=60)
         self.assertEqual((result.returncode, result.stdout), (1, ''))
-        self.assertIn(refusal(18), result.stderr)
+        self.assertIn(refusal(21), result.stderr)
 
 if __name__ == '__main__':
     unittest.main()

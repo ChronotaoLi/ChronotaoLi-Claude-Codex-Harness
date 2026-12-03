@@ -21,7 +21,7 @@ from harness.state_files import LockedDirectory, StateReadError
 from harness.util import HarnessError, read_json, write_json, run_process
 from harness.versions import RUN_SCHEMA_VERSION
 from harness.worker_returns import inspect_return
-from test_harness import RepoCase, ROOT, add_worker_dispatch, cli_notice, run_cli, write_project_config
+from test_harness import RepoCase, ROOT, add_worker_dispatch, cli_notice, run_cli, write_project_config, assert_stop
 from test_readonly_cleanup import nonregular, tree_bytes
 from test_run_store import swap
 from test_state_files import FakeOs, held_lock
@@ -264,7 +264,9 @@ class VerificationCleanupTests(RepoCase):
         self.assert_corrupt_ledger_rejected(self.engine_instance, self.checkout,
                                            options=(("--remove", "--confirm-exited", "needs-confirmation"),))
 
-    def assert_corrupt_ledger_rejected(self, engine, checkout, *, options=((), ("--remove",))):
+    def assert_corrupt_ledger_rejected(self, engine, checkout, *, source_artifact=None, options=((), ("--remove",))):
+        if source_artifact is None:
+            source_artifact = engine.directory / "state.json"
         before = tree_bytes(engine.context.state)
         checkout_before = tree_bytes(checkout)
         registered = git.git(self.repo, "worktree", "list", "--porcelain")
@@ -275,7 +277,7 @@ class VerificationCleanupTests(RepoCase):
                 stop = cli_notice(error)
                 self.assertIsNotNone(stop, error)
                 self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
-                self.assertIn("整体", error)
+                self.assertEqual(stop["source"]["artifact"], str(source_artifact))
                 self.assertEqual(tree_bytes(engine.context.state), before)
                 self.assertTrue(checkout.is_dir() and engine.worktree.is_dir())
                 self.assertEqual(tree_bytes(checkout), checkout_before)
@@ -289,7 +291,7 @@ class VerificationCleanupTests(RepoCase):
         self.assertEqual((code, output), (1, ""), error)
         stop = cli_notice(error)
         self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
-        self.assertIn("verification_checkouts", error)
+        self.assertEqual(stop["source"]["artifact"], str(self.directory / "state.json"))
         self.assertEqual(tree_bytes(self.engine_instance.context.state), before)
         self.assertTrue(self.checkout.is_dir() and self.engine_instance.worktree.is_dir())
 
@@ -309,28 +311,29 @@ class VerificationCleanupTests(RepoCase):
         code, output, error = self.cleanup_cli(run_id=original["id"])
         self.assertEqual(code, 0, error)
         self.assertEqual(self.statuses(json.loads(output)), (["eligible"], "retained"))
-        for label, checks in {
-            "exit_code_type": [{**check, "exit_code": []}],
-            "empty_object": [{}],
-            "null": [None],
-            "process_outcome_type": [{**check, "process_outcome": None}],
-            "empty_list": [],
-            "empty_termination_reason": [{**check, "termination_reason": ""}],
-            "only_passing": [passing],
-            "only_failed": [check],
-            "reordered": [passing, check],
-            "failed_zero_exit": [{**check, "exit_code": 0}],
-            "inconsistent_timeout": [{**check, "timed_out": True}],
+        results_artifact = artifact.with_name("results.json")
+        for label, (checks, source_artifact) in {
+            "exit_code_type": ([{**check, "exit_code": []}], results_artifact),
+            "empty_object": ([{}], results_artifact),
+            "null": ([None], state),
+            "process_outcome_type": ([{**check, "process_outcome": None}], state),
+            "empty_list": ([], results_artifact),
+            "empty_termination_reason": ([{**check, "termination_reason": ""}], results_artifact),
+            "only_passing": ([passing], results_artifact),
+            "only_failed": ([check], results_artifact),
+            "reordered": ([passing, check], results_artifact),
+            "failed_zero_exit": ([{**check, "exit_code": 0}], results_artifact),
+            "inconsistent_timeout": ([{**check, "timed_out": True}], results_artifact),
         }.items():
             with self.subTest(label=label):
                 damaged = deepcopy(original)
                 damaged["final_history"][0]["verification_failures"] = checks
                 write_json(state, damaged)
-                self.assert_corrupt_ledger_rejected(engine, checkout)
+                self.assert_corrupt_ledger_rejected(engine, checkout, source_artifact=source_artifact)
         damaged = deepcopy(original)
         damaged["final_history"][0]["failure_kind"] = "timeout"
         write_json(state, damaged)
-        self.assert_corrupt_ledger_rejected(engine, checkout)
+        self.assert_corrupt_ledger_rejected(engine, checkout, source_artifact=results_artifact)
         write_json(state, original)
         # Editing today's project file does not change the historical command set.
         write_project_config(self.repo, commands=[])
@@ -354,7 +357,7 @@ class VerificationCleanupTests(RepoCase):
         return engine, checkout, state, original
 
     def test_timeout_exit_and_result_dispatch_must_agree(self):
-        self.config.data["runtime"]["verify_timeout_seconds"] = 0.5
+        self.config.data["runtime"]["verify_timeout_seconds"] = 1
         self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": [sys.executable, "-c",
             "from pathlib import Path; import time; time.sleep(5) if Path.cwd().name == 'checkout' else None"]}]
         engine, checkout, state, original = self.run_failed_check("timeout")
@@ -362,20 +365,20 @@ class VerificationCleanupTests(RepoCase):
         check, = final["verification_failures"]
         self.assertIs(type(check["exit_code"]), int)
         self.assertTrue(check["exit_confirmed"] and check["evidence_complete"])
+        artifact = Path(final["verification"])
         damaged = deepcopy(original)
         damaged["final_history"][0]["verification_failures"][0]["exit_code"] = None
         write_json(state, damaged)
-        self.assert_corrupt_ledger_rejected(engine, checkout)
+        self.assert_corrupt_ledger_rejected(engine, checkout, source_artifact=artifact)
         write_json(state, original)
 
-        artifact = Path(final["verification"])
         results = read_json(artifact)
         damaged = deepcopy(results)
         damaged[0]["timing_source"]["dispatch_id"] = "not-this-check"
         write_json(artifact, damaged)
-        self.assert_corrupt_ledger_rejected(engine, checkout)
+        self.assert_corrupt_ledger_rejected(engine, checkout, source_artifact=artifact)
         write_json(artifact, [])
-        self.assert_corrupt_ledger_rejected(engine, checkout)
+        self.assert_corrupt_ledger_rejected(engine, checkout, source_artifact=artifact)
         write_json(artifact, results)
         code, output, error = self.cleanup_cli("--remove", run_id=original["id"])
         self.assertEqual(code, 0, error)
@@ -475,9 +478,9 @@ class VerificationCleanupTests(RepoCase):
                     with patch.object(LockedDirectory, "__enter__", replace_after_lock):
                         code, output, error = self.cleanup_cli(*options)
                     self.assertEqual((code, output), (1, ""), error)
-                    self.assertIn("final_history[0].head", error)
                     stop = cli_notice(error)
                     self.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
+                    self.assertEqual(stop["source"]["artifact"], str(state))
                     self.assertEqual(len(snapshots), 1)
                     self.assertEqual(tree_bytes(self.directory), snapshots[0])
                     self.assertEqual(tree_bytes(moved), before)
@@ -645,18 +648,24 @@ class VerificationCleanupTests(RepoCase):
                     git.git(self.checkout, "update-index", "--no-" + variant, "hello.py")
 
     def test_run_lock_and_live_or_unknown_process_refuse_all_removal(self):
-        with held_lock(self.directory / "run.lock"), self.assertRaisesRegex(HarnessError, "运行锁"):
+        with held_lock(self.directory / "run.lock"), self.assertRaises(HarnessError) as caught:
             self.cleanup(remove=True)
+        assert_stop(self, caught.exception, "busy", "run_lock")
         self.run["dispatches"].append({"id": "old", "role": "verification", "pgid": 12345,
                                        "process_record": "verification/fixture/old/check-0.outcome.json",
                                        "status": "running", "exit_confirmed": False})
         write_json(self.directory / "state.json", self.run)
-        with patch("harness.cleanup.group_alive", return_value=True), self.assertRaisesRegex(HarnessError, "进程组仍存在"):
+        with patch("harness.cleanup.group_alive", return_value=True) as observe, \
+                self.assertRaises(HarnessError) as caught:
             self.cleanup(remove=True)
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": "old"})
+        observe.assert_called_once_with(12345)
         self.run["dispatches"][-1]["pgid"] = None
         write_json(self.directory / "state.json", self.run)
-        with self.assertRaisesRegex(HarnessError, "无法确认"):
+        with patch("harness.cleanup.group_alive") as observe, self.assertRaises(HarnessError) as caught:
             self.cleanup(remove=True)
+        observe.assert_not_called()
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": "old"})
         self.assertTrue(self.checkout.exists())
         self.assertFalse(self.artifact.with_name("cleanup.json").exists())
 
@@ -677,8 +686,10 @@ class VerificationCleanupTests(RepoCase):
         self.assertTrue(self.engine_instance.worktree.exists() and self.checkout.exists())
         write_json(self.directory / "state.json", {**self.run, "verification_checkouts": [
             {**self.entry, "worktree": str(self.engine_instance.worktree)}]})
-        with self.assertRaisesRegex(HarnessError, "verification_checkouts"):
+        with self.assertRaises(HarnessError) as caught:
             self.cleanup(remove=True)
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": str(self.directory / "state.json")})
         write_json(self.directory / "state.json", self.run)
         git.git(self.checkout, "checkout", "--detach", self.run["base_commit"])
         self.assertEqual(self.cleanup(remove=True)["checkouts"][0]["status"], "blocked")
@@ -833,8 +844,9 @@ class VerificationCleanupTests(RepoCase):
                 self.run.update(status=status)
                 ident = f"unknown-{status}"
                 self.add_unknown_dispatch(ident)
-                with self.assertRaisesRegex(HarnessError, "无法确认"):
+                with self.assertRaises(HarnessError) as caught:
                     self.cleanup()
+                assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": ident})
                 result = cleanup_run(self.repo, self.run["id"], confirm_exited=[ident, ident])
                 self.assertEqual(result["checkouts"][0]["status"], "eligible")
                 self.run = read_json(self.directory / "state.json")
@@ -850,10 +862,12 @@ class VerificationCleanupTests(RepoCase):
         entry = self.add_unknown_dispatch()
         state = (self.directory / "state.json").read_bytes()
         events = (self.directory / "events.jsonl").read_bytes()
-        with held_lock(self.directory / "run.lock"), self.assertRaisesRegex(HarnessError, "运行锁"):
+        with held_lock(self.directory / "run.lock"), self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, self.run["id"], confirm_exited=[entry["id"]])
-        with patch("harness.cleanup.group_alive") as observe, self.assertRaisesRegex(HarnessError, "unknown-id"):
+        assert_stop(self, caught.exception, "busy", "run_lock")
+        with patch("harness.cleanup.group_alive") as observe, self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, self.run["id"], confirm_exited=[entry["id"], "unknown-id"])
+        assert_stop(self, caught.exception, "invalid_input", "cli_arguments", data={"option": "--confirm-exited"})
         observe.assert_not_called()
         self.assertEqual((self.directory / "state.json").read_bytes(), state)
         self.assertEqual((self.directory / "events.jsonl").read_bytes(), events)
@@ -864,8 +878,9 @@ class VerificationCleanupTests(RepoCase):
         other = self.add_unknown_dispatch("other")
         with patch("harness.cleanup.group_alive", return_value=True), \
                 patch("harness.util.os.killpg", side_effect=AssertionError("must not signal")), \
-                self.assertRaisesRegex(HarnessError, "other"):
+                self.assertRaises(HarnessError) as caught:
             cleanup_run(self.repo, self.run["id"], remove=True, confirm_exited=[selected["id"]])
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit", source={"dispatch_id": other["id"]})
         saved = read_json(self.directory / "state.json")
         self.assertTrue(saved["dispatches"][-2]["exit_confirmed"])
         self.assertEqual(saved["dispatches"][-1], other)
@@ -876,9 +891,10 @@ class VerificationCleanupTests(RepoCase):
     def test_confirmation_audit_is_persisted_before_state_and_failure_cannot_grant_exit(self):
         selected = self.add_unknown_dispatch()
         before = (self.directory / "state.json").read_bytes()
-        with patch("harness.cleanup.append_event", side_effect=OSError("audit unavailable")), \
-                self.assertRaisesRegex(OSError, "audit unavailable"):
+        failure = OSError("audit unavailable")
+        with patch("harness.cleanup.append_event", side_effect=failure), self.assertRaises(OSError) as caught:
             cleanup_run(self.repo, self.run["id"], confirm_exited=[selected["id"]])
+        self.assertIs(caught.exception, failure)
         self.assertEqual((self.directory / "state.json").read_bytes(), before)
         self.assertEqual(self.confirmation_events(), [])
         def ledger_rename_fails(real, source, target, **kwargs):  # only the ledger's rename in its locked directory

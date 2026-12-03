@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -27,8 +27,9 @@ class CheckpointLifecycleTests(RepoCase):
                                   'freshness': freshness, 'max_age_seconds': max_age_seconds}])
         backend = ScriptedBackend(block_first)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
         self.assertEqual(engine.run['accepted'], {})
         self.assertFalse(any(d['role'] in ('verification', 'reviewer') for d in engine.run['dispatches']))
         self.assertEqual(len(engine.run['task_checkpoints']), 1)
@@ -83,8 +84,9 @@ class CheckpointLifecycleTests(RepoCase):
         Path(manifest['evidence'][0]['artifact']).write_bytes(b'tampered output')
         calls = len(backend.calls)
         saved = (engine.directory / 'state.json').read_bytes()
-        with self.assertRaisesRegex(HarnessError, 'cached evidence changed'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, 'evidence', 'load_integrity')
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual((engine.directory / 'state.json').read_bytes(), saved)
 

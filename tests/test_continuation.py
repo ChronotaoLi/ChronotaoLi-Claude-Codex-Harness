@@ -6,9 +6,12 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from harness.continuation import apply_continuation, continuation_gate, packet, prepare_continuation, resolve_continuation
+from harness import limits
+from harness.config import DEFAULTS
+from harness.continuation import (apply_continuation, continuation_gate, continuation_stop, packet,
+                                  prepare_continuation, resolve_continuation)
 from harness.util import HarnessError, write_json
-from test_harness import add_worker_dispatch
+from test_harness import add_worker_dispatch, assert_stop
 
 
 class ContinuationTests(unittest.TestCase):
@@ -20,10 +23,13 @@ class ContinuationTests(unittest.TestCase):
         self.saved = []
         self.context = SimpleNamespace(directory=self.root / '.harness' / 'runs' / 'run', state=self.root / '.harness',
             run={'id': 'run', 'tasks': [{'id': 'task'}], 'accepted': {}, 'dispatches': [],
-                 'current_task': 'task', 'status': 'blocked', 'attempts': {'task': 1}, 'rounds': 3},
+                 'current_task': 'task', 'status': 'blocked', 'attempts': {'task': 1}, 'rounds': 3,
+                 'config_snapshot': {'runtime': {**deepcopy(DEFAULTS['runtime']), 'agent_timeout_seconds': 30}},
+                 'limit_raises': []},
             config={'runtime': {'agent_timeout_seconds': 30}, 'permissions': {'worker_commands': []},
                     'verification': {'commands': [{'cwd': '.', 'argv': ['python3', '-m', 'unittest']}]}},
             snapshot=lambda: deepcopy(self.candidate), save=lambda: self.saved.append(True))
+        self.context.limits = lambda: limits.effective(self.context.run)
         self.result = dict(task_id='task', dispatch_id='worker1', status='blocked', blocker_kind='continuation',
             summary='remaining edits', evidence=[], blockers=['need exact test'], proposed_memories=[],
             continuation_request={'kind': 'commands', 'commands': [{'cwd': '.', 'argv': ['python3', 'focused.py']}],
@@ -82,11 +88,29 @@ class ContinuationTests(unittest.TestCase):
 
     def test_budget_request_does_not_implicitly_extend_or_reset(self):
         self.result['continuation_request'] = {'kind': 'budget', 'commands': [], 'minimum_timeout_seconds': 90, 'reason': 'long computation'}
-        self.record()
-        self.assertEqual(continuation_gate(self.context)['minimum_timeout_seconds'], 90)
-        self.assertEqual(self.context.config['runtime']['agent_timeout_seconds'], 30)
-        self.context.config['runtime']['agent_timeout_seconds'] = 90
+        row = self.record()
+        run = self.context.run
+        before = deepcopy(run)
+        self.context.config['runtime']['agent_timeout_seconds'] = 200
+        blocker = continuation_gate(self.context)
+        self.assertEqual(blocker, {'kind': 'budget', 'task_id': 'task', 'minimum_timeout_seconds': 90})
+        stop = continuation_stop(self.context, blocker)
+        self.assertEqual((stop['kind'], stop['reason']), ('continuation', 'timeout_required'))
+        self.assertEqual(stop['data'], {'limit_key': 'agent_timeout_seconds', 'limit': 30,
+                                        'limit_value': 90, 'limit_basis': 'required'})
+        self.assertEqual(stop['source'], {'continuation_id': row['id'], 'task_id': 'task', 'dispatch_id': 'worker1'})
+        self.assertEqual(run, before)
+
+        run['limit_raises'].append(limits.prepare(run, {'agent_timeout_seconds': 90}))
+        self.context.config['runtime']['agent_timeout_seconds'] = 10
         self.assertIsNone(continuation_gate(self.context))
+        resolve_continuation(self.context)
+        self.assertIsNone(run['pending_continuation'])
+        self.assertEqual(self.context.limits().value('agent_timeout_seconds'), 90)
+        for key in ('attempts', 'rounds', 'dispatches', 'continuation_history', 'accepted'):
+            self.assertEqual(run[key], before[key])
+        self.assertEqual(self.context.config['permissions']['worker_commands'], [])
+        self.assertEqual(self.context.snapshot(), self.candidate)
 
     def test_satisfied_budget_does_not_interpret_reason_as_a_clock_gate(self):
         self.result['continuation_request'] = {
@@ -103,8 +127,9 @@ class ContinuationTests(unittest.TestCase):
     def test_changed_candidate_and_changed_original_source_fail_closed(self):
         self.record()
         self.candidate['files']['code'] = 'edited'
-        with self.assertRaisesRegex(HarnessError, 'candidate'):
+        with self.assertRaises(HarnessError) as caught:
             continuation_gate(self.context)
+        assert_stop(self, caught.exception, 'workspace_mismatch', 'candidate_changed', source={'task_id': 'task'})
         Path(self.source['artifact']).write_text('{}')
         with self.assertRaises(HarnessError):
             packet(self.context, 'task')
@@ -112,8 +137,9 @@ class ContinuationTests(unittest.TestCase):
     def test_pending_request_cannot_be_replayed_after_another_model_call(self):
         self.record()
         self.context.run['dispatches'].append({'id': 'commander2', 'role': 'commander', 'invoked': True})
-        with self.assertRaisesRegex(HarnessError, 'superseded'):
+        with self.assertRaises(HarnessError) as caught:
             continuation_gate(self.context)
+        assert_stop(self, caught.exception, 'runtime_failure', 'invariant')
 
     def test_repeated_requests_preserve_immutable_history(self):
         first = self.record()
@@ -129,16 +155,18 @@ class ContinuationTests(unittest.TestCase):
     def test_invalid_pending_pointer_and_symlink_source_block_projection(self):
         row = self.record()
         self.context.run['pending_continuation'] = 'missing'
-        with self.assertRaisesRegex(HarnessError, 'pointer'):
+        with self.assertRaises(HarnessError) as caught:
             packet(self.context)
+        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity')
         self.context.run['pending_continuation'] = row['id']
         source = Path(self.source['artifact'])
         other = self.root / 'same-bytes.json'
         other.write_bytes(source.read_bytes())
         source.unlink()
         source.symlink_to(other)
-        with self.assertRaisesRegex(HarnessError, 'symlink'):
+        with self.assertRaises(HarnessError) as caught:
             continuation_gate(self.context)
+        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity', source=self.source)
 
 
 if __name__ == '__main__':

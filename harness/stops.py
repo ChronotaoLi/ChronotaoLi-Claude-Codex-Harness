@@ -10,7 +10,8 @@ Exit templates may be conditional: ``(template, "flag")`` applies when
 ``data.flag`` is true (or a non-empty list), ``(template, "!flag")`` when it is
 false. A value whose applying exits need a field it lacks degrades to
 ``unclassified`` (exit 1). ``{field:scope_args}`` renders a list of scope entries
-as ``--scope=VALUE`` shell words.
+as ``--scope=VALUE`` shell words. The computed condition ``limit_can_advance``
+checks whether the proposed limit can clear the current gate.
 """
 from __future__ import annotations
 
@@ -96,6 +97,16 @@ _quota_windows = _bounded(lambda v: type(v) is list and all(_quota_window(x) for
 _ids = _bounded(lambda v: type(v) is list and all(_id(x) for x in v), items=32)
 
 
+def _waiver_problems(v):
+    required = {"review_dispatch_id", "finding_index", "problem"}
+    return type(v) is list and all(
+        type(row) is dict and row.keys() in (required, required | {"waiver_id"})
+        and _id(row["review_dispatch_id"]) and _int(row["finding_index"])
+        and row["problem"] in ("unknown_review", "other_scope", "unregistered", "unqualified",
+                               "not_blocking", "not_open", "waived")
+        and ("waiver_id" not in row or _id(row["waiver_id"])) for row in v)
+
+
 SOURCE_TYPES = {"task_id": _id, "dispatch_id": _id, "request_id": _id, "continuation_id": _id,
                 "artifact": _artifact, "artifact_digest": _digest}
 COMMON_DATA = {"detail": _text, "dropped_fields": _strings, "superseded": _superseded}
@@ -115,12 +126,18 @@ ROLE = _enum("commander", "worker", "reviewer")
 _CALL_FACTS = {"api_error": _label, "api_error_type": _enum(*BODY_TYPES), "terminal_reason": _label,
                "unrecognized_labels": _label_names, "http_status_state": _enum("missing", "null", "valid", "invalid"),
                "exit_confirmed": _bool, "attempt_charged": _bool}
-_row("plan_approval", "initial_plan", 0, "计划等待明确批准", ("status {run} --full", "resume {run} --approve-plan"),
-     ("artifact", "artifact_digest"), revision=_int, task_count=_int)
+_APPROVAL_EXITS = ("status {run}", "resume {run} --approve-plan {request_id}")
+_row("plan_approval", "initial_plan", 0, "计划等待明确批准",
+     (*_APPROVAL_EXITS, "resume {run} --reject-request FILE", "abandon {run}"),
+     ("request_id", "dispatch_id", "artifact", "artifact_digest"),
+     task_count=_int, missing_commands=_command_map, config_key=_key)
+_row("plan_approval", "supplied_plan", 0, "供给计划等待明确批准", (*_APPROVAL_EXITS, "abandon {run}"),
+     ("request_id",), task_count=_int, missing_commands=_command_map, config_key=_key)
 _row("operator_decision", "answer_required", 3, "等待操作者决定",
-     ("resume {run} --operator-decision FILE", ("resume {run} --operator-decision FILE --reverify", "reverify_available")),
+     ("resume {run} --operator-decision FILE", ("resume {run} --operator-decision FILE --reverify", "reverify_available"),
+      ("waive {run} FILE", "findings_open")),
      ("request_id", "task_id"), request_kind=_enum("worker", "handoff", "commander"),
-     candidate_changed=_bool, reverify_available=_bool)
+     candidate_changed=_bool, reverify_available=_bool, findings_open=_bool)
 _row("operator_decision", "operator_stopped", 3, "操作者已决定停止", ("resume {run} --operator-decision FILE",),
      ("request_id", "task_id"), request_kind=_enum("worker", "handoff", "commander"))
 # A held proposal (spec-6 2.3): its receipt is kept; scope widening or a rejection are the exits.
@@ -137,11 +154,83 @@ _row("scope_extension", "initial_plan", 3, "首版计划有模式无法证明在
 _row("scope_extension", "supplied_plan", 3, "供给的首版计划越出启动后声明的范围边界",
      (("resume {run} {suggested_scope:scope_args}", "suggested_scope"), "abandon {run}"), (),
      suggested_scope=_strings, gaps=_strings_map, scope=_strings, widened=_strings)
+_row("plan_evidence", "ignored_paths", 3, "供给的首版计划要求未跟踪且被 Git 排除的证据路径",
+     ("resume {run}", "abandon {run}"), (), paths=_strings_map)
+_LIMIT_COMMAND = "resume {run} --limit {limit_key}={limit_value}"
+_LIMIT_ADVANCES = "limit_can_advance"
+LIMIT_RESUME = (_LIMIT_COMMAND, _LIMIT_ADVANCES)
+
+
+def _limit_key(value):
+    from .limits import valid_key
+    return valid_key(value)
+
+
+def _positive_int(value):
+    return _int(value) and value > 0
+
+
+def _limit_value(value):
+    from .limits import VALUE_LIMIT
+    return type(value) is int and 0 < value <= VALUE_LIMIT
+
+
+_LIMIT_FIELDS = {"limit_key": _limit_key, "limit": _positive_int,
+                 "limit_value": _limit_value, "limit_basis": _enum("next", "lower_bound", "required", "suggested")}
+
+
+def limit_data(key, current, basis, value=None):
+    """Describe the actual gate and the bounded value that can be submitted to resume."""
+    from .limits import VALUE_LIMIT
+    if basis == "suggested":
+        value = current * 2
+    return {"limit_key": key, "limit": current, "limit_value": min(value, VALUE_LIMIT), "limit_basis": basis}
+
+
+def _limit_obstacle(data):
+    """The reason this value cannot raise the current limit enough to pass this gate."""
+    current, proposed = data["limit"], data["limit_value"]
+    if proposed <= current:
+        return "当前上限已达到或超过 --limit 可设的最大值"
+    basis = data["limit_basis"]
+    minimum = proposed  # Continuation requests already have a stricter input bound.
+    if basis == "required":
+        minimum = data.get("required_chars", proposed)
+    elif basis in ("next", "lower_bound"):
+        # Dispatch admission checks one call. The reported remaining-call
+        # lower bound estimates later work and is not a reservation.
+        minimum = data.get("used", current) + 1
+    if proposed < minimum:
+        return f"这次门禁至少需要 {minimum}，超过 --limit 可设的最大值"
+    return None
+
+
+def limit_diagnostic(value, run_id=None):
+    data = value["data"]
+    if "limit_key" not in data:
+        return ""
+    obstacle = _limit_obstacle(data)
+    if obstacle:
+        return f"；{obstacle}"
+    command = _ExitFormatter().format(_LIMIT_COMMAND, **data, run=run_id or "RUN")
+    note = {
+        "next": "为这道闸再给一次额度",
+        "lower_bound": "按记录的剩余调用下界提高，审阅分批或返工可能需要更多",
+        "required": "按测得的最低需要值提高，后续可能需要更多",
+        "suggested": "试用较高上限，实际需要值未知",
+    }[data["limit_basis"]]
+    if (data["limit_basis"] == "lower_bound"
+            and data["limit_value"] < data.get("used", 0) + data.get("minimum_remaining_calls", 0)):
+        note = "可提高到最大值并继续派发，剩余额度低于已知下界，后续仍可能停止"
+    return f"；{note}：harness {command}"
+
+
 for _r, _t, _extra in (("commands_required", "续作需要授权精确命令", {"missing_commands": _command_list}),
                        ("timeout_required", "续作需要更长的单次时限",
-                        {"config_key": _key, "minimum_timeout_seconds": _int, "agent_timeout_seconds": _int})):
-    _row("continuation", _r, 3, _t, ("resume {run}", "resume {run} --reject-request FILE", "constrain {run} FILE"),
-         ("continuation_id", "task_id", "dispatch_id"), **_extra)
+                        _LIMIT_FIELDS)):
+    _row("continuation", _r, 3, _t,
+         (LIMIT_RESUME if _r == "timeout_required" else "resume {run}", "resume {run} --reject-request FILE",
+          "constrain {run} FILE"), ("continuation_id", "task_id", "dispatch_id"), **_extra)
 _row("missing_commands", "selected_task", 3, "选中任务所需命令尚未授权", ("resume {run}",), ("task_id",),
      config_key=_key, missing=_command_map)
 _row("missing_commands", "all_ready_tasks", 3, "全部就绪任务所需命令尚未授权", ("resume {run}",), (),
@@ -151,22 +240,26 @@ _row("environment", "worker_blocked", 3, "worker 报告环境受阻",
      ("task_id", "dispatch_id", "artifact", "artifact_digest"), invalid_output=_bool)
 _row("environment", "checks_failed", 3, "环境前置检查未通过", ("resume {run}",), ("task_id", "artifact"))
 _row("budget", "task_attempts", 3, "任务工作尝试达到上限",
-     ("status {run}", "resume {run}", "constrain {run} FILE", "abandon {run}"), ("task_id",),
-     config_key=_key, limit=_int, used=_int)
-_row("budget", "agent_dispatches", 3, "模型派发次数达到上限", ("resume {run}", "abandon {run}"), (),
-     config_key=_key, used=_int, limit=_int, minimum_remaining_calls=_int)
-_row("budget", "context_capacity", 3, "必要上下文超过预算", ("resume {run}", "abandon {run}"), ("artifact",),
-     config_key=_key, required_chars=_int, budget_chars=_int, scope=_enum("dispatch", "final_review"))
+     ("status {run}", LIMIT_RESUME, "constrain {run} FILE", "waive {run} FILE", "abandon {run}"), ("task_id",),
+     used=_int, **_LIMIT_FIELDS)
+_row("budget", "final_rejections", 3, "整体否决次数达到上限",
+     ("status {run}", LIMIT_RESUME, "waive {run} FILE", "abandon {run}"),
+     ("dispatch_id", "artifact", "artifact_digest"),
+     used=_int, attempt=_int, **_LIMIT_FIELDS)
+_row("budget", "agent_dispatches", 3, "模型派发次数达到上限", (LIMIT_RESUME, "abandon {run}"), (),
+     used=_int, minimum_remaining_calls=_int, **_LIMIT_FIELDS)
+_row("budget", "context_capacity", 3, "必要上下文超过预算", (LIMIT_RESUME, "abandon {run}"), ("artifact",),
+     required_chars=_int, scope=_enum("dispatch", "final_review"), empty_plan=_bool, **_LIMIT_FIELDS)
 _row("budget", "proposal_capacity", 3, "已判定合格的提案在当前条件下超过整体审阅容量（提案保留）",
-     ("resume {run}", "resume {run} --reject-request FILE"), _PROPOSAL_SOURCE,
-     config_key=_key, required_chars=_int, budget_chars=_int, registered_plan_chars=_int)
-_row("budget", "agent_timeout", 3, "调用超过单次时限", ("resume {run}",),
-     ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE, config_key=_key, limit_seconds=_int,
-     **_CALL_FACTS)
-_row("budget", "agent_turns", 3, "Claude 轮数用尽", ("resume {run}",),
-     ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE, config_key=_key, http_status=_int,
-     **_CALL_FACTS)
-_row("verification", "final_timeout", 3, "整体验证超时", ("resume {run}",), ("artifact",), config_key=_key, attempt=_int)
+     (LIMIT_RESUME, "resume {run} --reject-request FILE"), _PROPOSAL_SOURCE,
+     required_chars=_int, baseline_chars=_int, **_LIMIT_FIELDS)
+_row("budget", "agent_timeout", 3, "调用超过单次时限", ("resume {run}", LIMIT_RESUME),
+     ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE, **_LIMIT_FIELDS, **_CALL_FACTS)
+_row("budget", "agent_turns", 3, "Claude 轮数用尽", ("resume {run}", LIMIT_RESUME),
+     ("dispatch_id", "task_id", "artifact", "artifact_digest"), role=ROLE, http_status=_int,
+     **_LIMIT_FIELDS, **_CALL_FACTS)
+_row("verification", "final_timeout", 3, "整体验证超时", ("resume {run}", LIMIT_RESUME), ("artifact",),
+     attempt=_int, **_LIMIT_FIELDS)
 _row("verification", "setup_failed", 3, "全新检出的依赖准备失败", ("resume {run}",), ("artifact",), attempt=_int)
 _row("verification", "checks_modified_files", 3, "验证修改了受检文件", ("resume {run}",), ("task_id", "artifact"),
      scope=_enum("task", "final"), phase=_enum("setup", "checks"))
@@ -257,13 +350,18 @@ _row("invalid_input", "incompatible_options", 2, "选项不能同用", (), (), o
 _row("invalid_input", "plan_outside_scope", 2, "供给的计划越出声明的范围边界", (), (),
      option=_key, suggested_scope=_strings, gaps=_strings_map, scope=_strings)
 _row("invalid_input", "scope_pattern", 2, "范围边界条目形式不合法", (), (), option=_key, patterns=_strings)
-_row("invalid_input", "plan_unpublished", 2, "首版计划尚未发布，不能批准", ("status {run}",), (),
+_row("invalid_input", "plan_not_awaiting", 2, "首版计划未处于待批准状态", ("status {run}",), (),
      option=_key, status=_key)
 _row("invalid_input", "stale_request", 2, "输入针对的请求或来源已失效", ("status {run}",),
      ("request_id", "continuation_id", "dispatch_id"), option=_key)
-# ``stage``: where a constrain was refused (terminal, unsettled, unknown_task, task_accepted, pending_acceptance).
+# ``stage``: the lifecycle gate that refused the registration or recovery input.
 _row("invalid_input", "run_state", 2, "该命令或选项不适用于 run 的当前状态", ("status {run}",), ("task_id",),
      status=_key, stage=_key)
+_row("invalid_input", "finding_waiver", 2, "问题裁定输入不适用于当前审阅历史",
+     ("status {run}",), ("task_id",), problems=_bounded(_waiver_problems, items=60),
+     waiver_id=_text, problem=_enum("unknown_waiver"))
+_row("invalid_input", "waiver_bound", 2, "问题裁定已由派发绑定，不能撤回",
+     ("status {run}",), ("task_id", "dispatch_id"), waiver_id=_id)
 # ``file`` only where one file's own check refused; the merged validation cannot tell which file it came from.
 _row("invalid_input", "config_file", 2, "配置文件不合格", (), ("artifact",),
      file=_enum("operator", "project"), config_key=_key)
@@ -285,6 +383,8 @@ def bounded(text):
 
 
 def _holds(data, flag):
+    if flag == _LIMIT_ADVANCES:
+        return _LIMIT_FIELDS.keys() <= data.keys() and _limit_obstacle(data) is None
     if flag.startswith("!"):
         return data.get(flag[1:]) is False
     value = data.get(flag)
@@ -418,6 +518,8 @@ def required_fields(kind, reason, data):
     names = set()
     for template in active_exits(entry, data):
         names |= {field for _, field, _, _ in string.Formatter().parse(template) if field and field != "run"}
+    if "limit_key" in entry["data"]:
+        names.update(_LIMIT_FIELDS)
     return sorted(names)
 
 
@@ -613,6 +715,7 @@ def of(error):
             carried = getattr(error, "stop", None)
             value = ({**carried, "data": dict(carried["data"]), "source": dict(carried["source"])}
                      if carried is not None else _fallback(error))
+        text += limit_diagnostic(value)
         value["data"]["detail"] = bounded(text)
         # The diagnostic is the last field added: fit the complete value, then check it.
         value = _fit(value, len(text))
@@ -639,6 +742,14 @@ def validate_ledger(run):
     expected = {"awaiting_approval": "plan_approval", "interrupted": "interrupted"}.get(status)
     if (kind != expected) if expected else kind in ("plan_approval", "interrupted"):
         raise HarnessError(message)
+
+
+def plan_approval_hold(run):
+    """The saved stop that an explicit first-plan approval must name."""
+    value = run.get("stop")
+    if value is not None and value["kind"] == "plan_approval":
+        return value
+    return None
 
 
 def project(value, run_id=None, *, omit_detail=False):

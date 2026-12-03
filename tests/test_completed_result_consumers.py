@@ -19,7 +19,7 @@ from git_isolation import fixture_git
 from harness import dashboard, git, observe
 from harness.util import read_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import ROOT, RepoCase, write_project_config
+from test_harness import ROOT, RepoCase, result_identity, write_project_config
 
 
 OFFLINE_RUN = """
@@ -202,8 +202,9 @@ class CompletedResultConsumers(RepoCase):
             "snapshot_digest": approval["snapshot_digest"],
             "attempts": [approval["attempt"]],
             "verification_mode": "run_worktree",
+            "finding_waivers": [],
         }
-        self.assertEqual(self.saved["result"], self.expected)
+        self.assertEqual(result_identity(self.saved["result"]), self.expected)
         self.assertNotEqual(self.commit, self.base)
         self.assertNotEqual(read_json(self.stale)["status"], "completed")
         self.assert_operation(self.start_output, "run")
@@ -360,9 +361,12 @@ class CompletedResultConsumers(RepoCase):
         self.completed_fixture()
         for label, field, value in (
             ("nonterminal", "status", "running"),
-            ("unusable attempts", "result", {**self.expected, "attempts": [{"toString": 1}]}),
-            ("mismatched tree", "result", {**self.expected, "tree": "wrong-tree"}),
-            ("mismatched mode", "result", {**self.expected, "verification_mode": "fresh_checkout"}),
+            ("unexpected result field", "result", {**self.saved["result"], "extra_key": True}),
+            ("missing result field", "result",
+             {key: value for key, value in self.saved["result"].items() if key != "commit"}),
+            ("unusable attempts", "result", {**self.saved["result"], "attempts": [{"toString": 1}]}),
+            ("mismatched tree", "result", {**self.saved["result"], "tree": "wrong-tree"}),
+            ("mismatched mode", "result", {**self.saved["result"], "verification_mode": "fresh_checkout"}),
             ("non-array history", "final_history", {"attempt": 1}),
             ("non-object history record", "final_history", [None]),
             ("incomplete history record", "final_history", [{"status": "approved"}]),
@@ -390,7 +394,7 @@ class CompletedResultConsumers(RepoCase):
         self.completed_fixture()
         for label, field, value in (
             ("nonterminal", "status", "running"),
-            ("attempts", "result", {**self.expected, "attempts": [{"toString": 1}]}),
+            ("attempts", "result", {**self.saved["result"], "attempts": [{"toString": 1}]}),
         ):
             with self.subTest(damage=label):
                 self.ledger.write_text(json.dumps({**self.saved, field: value}))
@@ -399,13 +403,14 @@ class CompletedResultConsumers(RepoCase):
                 self.assertIn("期望 HEAD", dom)
                 self.assertIn(self.commit, dom)
                 self.assertIn("worker 结果计数", dom)
-                for hidden in ("结果提交", "结果树", "批准它的整体尝试", "验证模式", "分支之后可能已移动"):
+                for hidden in ("结果提交", "结果树", "批准它的整体尝试", "验证模式", "完成时的忽略文件", "分支之后可能已移动"):
                     self.assertNotIn(hidden, dom)
 
     def test_completed_result_surfaces(self):
         self.completed_fixture()
+        saved_result = self.saved["result"]
         with self.subTest(surface="CLI run stdout"):
-            self.assertEqual(self.start_output.get("result"), self.expected)
+            self.assertEqual(self.start_output.get("result"), saved_result)
 
         self.retire_approved_commit()
         for cwd in (self.repo, self.subdirectory):
@@ -418,7 +423,7 @@ class CompletedResultConsumers(RepoCase):
                     if command == "resume":
                         self.assert_operation(output, "resume")
                     with self.subTest(surface=f"CLI {command} stdout"):
-                        self.assertEqual(output.get("result"), self.expected)
+                        self.assertEqual(output.get("result"), saved_result)
             for mode in ("deny", "locate"):
                 with self.subTest(surface="cold failure protections", cwd=cwd.name, mode=mode):
                     for command in ("status", "resume"):
@@ -450,6 +455,13 @@ class CompletedResultConsumers(RepoCase):
             self.assertEqual(rows[head + 3][0], "批准它的整体尝试")
             self.assertEqual(re.findall(r"\d+", rows[head + 3][1]), list(map(str, self.expected["attempts"])))
             self.assertEqual(rows[head + 4], ("验证模式", self.expected["verification_mode"]))
+            observation = saved_result["ignored_files"]
+            label, displayed = rows[head + 5]
+            self.assertEqual(label, "完成时的忽略文件")
+            self.assertIn(observation["observed_at"], displayed)
+            self.assertIn(f'{observation["entry_count"]} 个（显示 {len(observation["entries"])} 个', displayed)
+            for entry in observation["entries"]:
+                self.assertIn(entry["path"], displayed)
             self.assertIn("台账记录", markup)
             self.assertIn("分支之后可能已移动", markup)
 
@@ -468,16 +480,16 @@ class CompletedResultConsumers(RepoCase):
             with self.subTest(surface="direct status summary"):
                 from harness.cli import status_summary
 
-                self.assertEqual(status_summary(self.saved).get("result"), self.expected)
+                self.assertEqual(status_summary(self.saved).get("result"), saved_result)
             with self.subTest(surface="read-only observe detail"):
                 detail = observe.run_detail(self.state, self.run_id)
                 self.assertIsNone(detail["ledger_error"])
                 self.assertIsNone(detail["summary_error"])
-                self.assertEqual(detail["summary"].get("result"), self.expected)
+                self.assertEqual(detail["summary"].get("result"), saved_result)
             with self.subTest(surface="handoff JSON"):
                 handoff = read_json(self.handoff)
                 self.assertEqual(handoff["status"], "completed")
-                self.assertEqual(handoff.get("result"), self.expected)
+                self.assertEqual(handoff.get("result"), saved_result)
             self.assertEqual(denied_calls, [])
 
         for handoff in ("stale", "missing"):
@@ -490,7 +502,7 @@ class CompletedResultConsumers(RepoCase):
                 child, trace = self.cold_cli(self.repo, command)
                 output = self.successful_json(child)
                 with self.subTest(surface="ledger authority", handoff=handoff, command=command):
-                    self.assertEqual(output.get("result"), self.expected)
+                    self.assertEqual(output.get("result"), saved_result)
                 with self.subTest(surface="optional handoff untouched", handoff=handoff, command=command):
                     self.assertEqual(self.handoff.read_bytes() if self.handoff.exists() else None, before)
                     self.assertEqual(self.ledger.read_bytes(), self.saved_bytes)

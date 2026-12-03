@@ -9,13 +9,14 @@ from unittest.mock import patch
 
 import harness.finalization as finalization
 import harness.review_progress as review_progress
+from harness.budgets import final_rejections_used
 from harness.state_files import StateFiles
 from harness.recovery import run_files
 from harness.review_progress import BATCH_LIMIT, frozen_judgment, repair_findings, required_findings
 from harness.task_lifecycle import TaskLifecycle
 from harness.contracts import envelope, review_approved, review_schema
 from harness.util import EvidenceError, HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop, crash_after_save
 import test_review_finding_identity  # by module: a TestCase imported by name is collected again here
 from test_runtime_changes import ScriptedBackend, finding, frozen_review_input, review_output, revised, set_review, trigger_kind
 
@@ -86,12 +87,44 @@ def interrupt_at_event(engine, name):
     return patch.object(engine.context, "event", side_effect=event)
 
 
+def tamper_first_finding_index(case, engine, backend, required_in_stage):
+    """Stop with an unregistered review batch, then change only the type of its first index."""
+    crash, reached = crash_after_save(engine, lambda run: bool(required_in_stage(run)))
+    with crash, case.assertRaises(KeyboardInterrupt):
+        engine.start("Implement greet", plan())
+    case.assertTrue(reached["fired"])
+    saved = state(engine)
+    first = required_in_stage(saved)[0]
+    case.assertIs(type(first["finding_index"]), int)
+    case.assertEqual(first["finding_index"], 0)
+    first["finding_index"] = False
+    write_json(engine.directory / "state.json", saved)
+    dispatched = copy.deepcopy(backend.calls)
+    with case.assertRaises(HarnessError) as caught:
+        case.engine(backend).resume(saved["id"])
+    stop = caught.exception.stop
+    case.assertEqual((stop["kind"], stop["reason"]), ("evidence", "runtime_integrity"))
+    case.assertEqual(backend.calls, dispatched)
+    case.assertIs(required_in_stage(state(engine))[0]["finding_index"], False)
+
+
 class TaskBatchTests(RepoCase):
     """Rules 4, 5, 9, 10: 20, 20, 20 and 1 new findings, then approval: 61 lack a resolution on the fifth candidate."""
 
     def setUp(self):
         super().setUp()
         self.config.data["runtime"]["max_attempts"] = 30
+
+    def test_resume_rejects_a_saved_task_batch_with_a_boolean_finding_index(self):
+        backend = scripted([1])
+
+        def required(run):
+            pending = run.get("pending_task", {})
+            if pending.get("stage") == "reviewing":
+                return pending["required_findings"]
+            return []
+
+        tamper_first_finding_index(self, self.engine(backend), backend, required)
 
     def test_sixty_one_findings_are_reviewed_in_two_batches_on_one_candidate(self):
         backend = scripted([20, 20, 20, 1])
@@ -173,6 +206,7 @@ class TaskBatchTests(RepoCase):
             engine.start("Implement greet", plan())
         saved = state(engine)
         self.assertEqual(saved["pending_task"]["stage"], "reviewing")
+        self.assertNotIn("prior_reviews", saved["pending_task"])
         self.assertEqual(labels(saved["pending_task"]["required_findings"]), ["r3-19"])
         self.assertNotIn("reviewer:review:greet", saved["review_receipts"])
         self.assertEqual(len(saved["review_history"]["greet"]), 5)
@@ -199,6 +233,10 @@ class TaskBatchTests(RepoCase):
         saved = state(engine)
         receipt = saved["review_receipts"]["reviewer:review:greet"]
         self.assertEqual(len(saved["review_history"]["greet"]), 5)
+        self.assertNotIn("prior_reviews", saved["pending_task"])
+        # Old ledgers may still carry a projection. Replay uses the dispatch's frozen request.
+        engine.run["pending_task"]["prior_reviews"] = "unreadable saved history"
+        engine.context.save()
         result = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(calls(backend, kind="review")), 6)
@@ -355,9 +393,7 @@ class TaskBatchSelectionTests(unittest.TestCase):
             for read in (lambda: required_findings(run, "t", "C", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"])), lambda: repair_findings(run, "t", files=StateFiles(Path(tmp).resolve()).under("runs", run["id"]))):
                 with self.assertRaises(EvidenceError) as caught:
                     read()
-                self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
-                                 ("evidence", "runtime_integrity"))
-                self.assertIn("对照不符", str(caught.exception))
+                assert_stop(self, caught.exception, "evidence", "runtime_integrity")
 
 
 def final_fixture(tmp):
@@ -453,7 +489,7 @@ class FinalBatchTests(RepoCase):
 
     def setUp(self):
         super().setUp()
-        self.config.data["runtime"]["max_attempts"] = 10
+        self.config.data["runtime"].update(max_attempts=10, max_final_rejections=5)
 
     def final_backend(self, extra=None):
         def change(backend, kwargs, packet, result):
@@ -470,6 +506,54 @@ class FinalBatchTests(RepoCase):
                 touch(kwargs, backend)
         return ScriptedBackend(change)
 
+    def test_resume_rejects_a_saved_final_batch_with_a_boolean_finding_index(self):
+        backend = self.final_backend()
+
+        def required(run):
+            if run["final_history"]:
+                record = run["final_history"][-1]
+                if (record["status"], record["phase"]) == ("running", "reviewing"):
+                    return record["required_findings"]
+            return []
+
+        tamper_first_finding_index(self, self.engine(backend), backend, required)
+
+    def test_completion_refuses_approved_batch_with_a_boolean_finding_index(self):
+        def change(backend, kwargs, packet, result):
+            finals = len(calls(backend, kind="final_review"))
+            if kwargs["kind"] == "final_review" and finals == 1:
+                set_review(result, [finding()])
+            elif trigger_kind(kwargs, packet) == "final":
+                task = copy.deepcopy(packet["original_tasks"][0])
+                task.update(id="correct", depends_on=["greet"])
+                revised(result, packet, "Resolve final findings", new_tasks=[task])
+            elif kwargs["role"] == "worker" and kwargs["task"]["id"] == "correct":
+                touch(kwargs, backend)
+
+        backend = ScriptedBackend(change)
+        engine = self.engine(backend)
+
+        def approved(run):
+            return bool(run["final_history"] and run["final_history"][-1]["status"] == "approved")
+
+        crash, reached = crash_after_save(engine, approved)
+        with crash, self.assertRaises(KeyboardInterrupt):
+            engine.start("Implement greet", plan())
+        self.assertTrue(reached["fired"])
+        saved = state(engine)
+        record = saved["final_history"][-1]
+        first, = record["required_findings"]
+        self.assertEqual(first["finding_index"], 0)
+        first["finding_index"] = False
+        write_json(engine.directory / "state.json", saved)
+        dispatched = list(backend.calls)
+        with self.assertRaises(HarnessError) as caught:
+            self.engine(backend).resume(saved["id"])
+        stop = caught.exception.stop
+        self.assertEqual((stop["kind"], stop["reason"]), ("runtime_failure", "invariant"))
+        self.assertEqual(backend.calls, dispatched)
+        self.assertNotIn("result", state(engine))
+
     def test_whole_run_batches_share_the_task_rules_and_pass_the_completion_gate(self):
         backend = self.final_backend()
         engine = self.engine(backend)
@@ -482,6 +566,7 @@ class FinalBatchTests(RepoCase):
         self.assertEqual(labels(finals[4]["packet"]["required_findings"]), [f"g2-{index}" for index in range(16, 22)])
         history = result["final_history"]
         self.assertEqual([item["status"] for item in history], ["rejected"] * 3 + ["approved"])
+        self.assertEqual(final_rejections_used(result), 3)
         self.assertTrue(all(item["approved_batches"] == [] for item in history[:3]))
         last = history[-1]
         self.assertEqual((len(last["approved_batches"]), len(last["required_findings"])), (1, 6))
@@ -491,6 +576,13 @@ class FinalBatchTests(RepoCase):
                           for row in finals[3]["packet"]["required_findings"]])
         self.assertEqual(batch["review_source"]["dispatch_id"], batch["dispatch_id"])
         self.assertNotEqual(batch["dispatch_id"], last["review_source"]["dispatch_id"])
+        packet = finals[4]["packet"]
+        self.assertEqual(packet["latest_prior_review"]["review_source"], history[2]["review_source"])
+        self.assertEqual(packet["latest_prior_review"]["batch_count"], 1)
+        ref = packet["prior_reviews_index"]["input_index"]
+        indexed = read_json(Path(packet["input_evidence_indexes"][ref]["artifact"]))["records"]
+        self.assertEqual([row["dispatch_id"] for row in indexed],
+                         [item["review_source"]["dispatch_id"] for item in history[:3]] + [batch["dispatch_id"]])
         self.assertEqual(read_json(Path(last["artifact"])), last)
         self.assertEqual([(row["attempt"], row["next_batch"]) for row in events(engine, "final_review_batch_approved")],
                          [(4, 6)])
@@ -512,8 +604,7 @@ class FinalBatchTests(RepoCase):
         with patch("harness.review_progress.review_approved", side_effect=failing), \
                 self.assertRaises(HarnessError) as caught:
             final.final_review()
-        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]), ("evidence", "runtime_integrity"))
-        self.assertIn("批准条目不满足批准契约", str(caught.exception))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         self.assertTrue(final.final_review())
         # The load checks refuse a damaged approved_batches before anything reads it.
         batch.pop("review")
@@ -558,7 +649,7 @@ class FinalBatchTests(RepoCase):
                                  saved["review_receipts"]["reviewer:final_review:final"]["dispatch_id"])
                 self.assertEqual(read_json(Path(last["artifact"])), last)
 
-    def test_feedback_triggers_and_prior_reviews_leave_approved_batches_out(self):
+    def test_feedback_triggers_and_latest_review_leave_approved_batches_out(self):
         """Rule 13: an attempt rejected on its second batch keeps the batch in the ledger only."""
         captured = {}
 
@@ -589,9 +680,10 @@ class FinalBatchTests(RepoCase):
         self.assertEqual(len(decides), 4)
         self.assertNotIn("approved_batches", decides[-1]["packet"]["trigger"]["final_review"])
         self.assertEqual(decides[-1]["packet"]["trigger"]["final_review"]["attempt"], 4)
-        reviewed = calls(backend, kind="final_review")[-1]["packet"]["prior_reviews"]
-        self.assertEqual(len(reviewed), 4)
-        self.assertFalse(any("approved_batches" in item for item in reviewed))
+        reviewed = calls(backend, kind="final_review")[-1]["packet"]["latest_prior_review"]
+        self.assertEqual(reviewed["review_source"], history[3]["review_source"])
+        self.assertEqual(reviewed["batch_count"], 2)
+        self.assertNotIn("approved_batches", reviewed)
         worker = [call for call in calls(backend, role="worker") if call["task_id"] == "correct5"]
         self.assertEqual(len(worker), 1)
         self.assertNotIn("approved_batches", json.dumps(worker[0]["packet"]))

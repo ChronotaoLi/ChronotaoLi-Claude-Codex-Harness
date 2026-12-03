@@ -20,25 +20,18 @@ from harness.shared import asset_digest
 from harness.util import HarnessError, group_alive, read_json, run_process, write_json
 from test_harness import (ROOT, RepoCase, cli_notice, run_cli, scratch, write_operator_config,
                           write_project_config)
+from test_harness import approve_first_plan
+from test_harness import approve_first_plan_args
 
 
 class ResumeConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.config = Config.load(ROOT / "harness.toml")
 
-    def test_dispatch_budget_has_a_bounded_default_and_can_only_increase(self):
+    def test_dispatch_budget_has_a_validated_starting_default(self):
         data = copy.deepcopy(self.config.data)
         del data["runtime"]["max_agent_dispatches"]
         self.assertEqual(normalized(data)["runtime"]["max_agent_dispatches"], 200)
-        for key in ("max_attempts", "max_agent_dispatches"):
-            config = copy.deepcopy(self.config)
-            old = config.data["runtime"][key]
-            config.data["runtime"][key] = old + 1
-            with self.subTest(key=key):
-                self.assertEqual(config.resume_changes(self.config.data), {key: {"old": old, "new": old + 1}})
-                config.data["runtime"][key] = old - 1
-                with self.assertRaises(HarnessError):
-                    config.resume_changes(self.config.data)
         for value in (0, -1, True, "200"):
             invalid = copy.deepcopy(self.config.data)
             invalid["runtime"]["max_agent_dispatches"] = value
@@ -50,29 +43,33 @@ class ResumeConfigurationTests(unittest.TestCase):
         second = {"cwd": ".", "argv": ["rm", "--", "generated file.txt"]}
         self.config.data["permissions"]["worker_commands"] = [first]
         saved = copy.deepcopy(self.config.data)
+        adopted = self.config.adopted()
         self.config.data["permissions"]["worker_commands"] = [second, first]
         current = copy.deepcopy(self.config.data)
-        self.assertEqual(self.config.resume_changes(saved), {
+        self.assertEqual(self.config.resume_changes(saved, adopted), {
             "worker_commands": {"old": [first], "new": [second, first], "added": [second]}})
         self.assertEqual(self.config.data, current)
         self.assertEqual(saved["permissions"]["worker_commands"], [first])
+        adopted = self.config.adopted()
         self.config.data["permissions"]["worker_commands"] = [first, second]
-        self.assertEqual(self.config.resume_changes(current), {})
+        self.assertEqual(self.config.resume_changes(saved, adopted), {})
 
     def test_command_removals_and_argument_changes_remain_rejected(self):
         original = {"cwd": ".", "argv": ["rm", "--", "generated.txt"]}
         self.config.data["permissions"]["worker_commands"] = [original]
         saved = copy.deepcopy(self.config.data)
+        adopted = self.config.adopted()
         for commands in ([], [{"cwd": ".", "argv": ["rm", "--", "different.txt"]}], [{"cwd": ".", "argv": ["rm", "generated.txt"]}]):
             self.config.data["permissions"]["worker_commands"] = commands
             with self.subTest(commands=commands), self.assertRaises(HarnessError):
-                self.config.resume_changes(saved)
+                self.config.resume_changes(saved, adopted)
 
     def test_resume_allows_appending_literal_star_and_newline_commands(self):
         saved = copy.deepcopy(self.config.data)
+        adopted = self.config.adopted()
         commands = [{"cwd": ".", "argv": ["echo", "*"]}, {"cwd": ".", "argv": ["echo", "line\nbreak"]}]
         self.config.data["permissions"]["worker_commands"] = commands
-        changes = self.config.resume_changes(saved)
+        changes = self.config.resume_changes(saved, adopted)
         self.assertEqual(changes["worker_commands"]["added"], commands)
 
 
@@ -89,7 +86,7 @@ class AssetPortabilityTests(unittest.TestCase):
 
     def test_identical_resources_relocate_without_invalidating_digest(self):
         original, relocated = self.installation("original"), self.installation("relocated")
-        self.assertEqual(original.resume_changes(relocated.data), {})
+        self.assertEqual(original.resume_changes(relocated.data, relocated.adopted()), {})
         self.assertEqual(asset_digest(original), asset_digest(relocated))
         for key in ("rules", "mcp"):
             path = relocated.asset(key)
@@ -130,19 +127,35 @@ class ResumeConfigurationIntegrationTests(RepoCase):
         engine = self.paused_run()
         command = {"cwd": ".", "argv": ["rm", "--", "generated file.txt"]}
         self.config.data["permissions"]["worker_commands"] = [command]
-        result = self.engine().resume(engine.run["id"], approve_plan=True)
+        result = approve_first_plan(self.engine(), engine.run["id"])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["config_snapshot"]["permissions"]["worker_commands"], [command])
+        self.assertEqual(result["adopted_config"]["worker_commands"], [command])
         events = [json.loads(line) for line in (engine.directory / "events.jsonl").read_text().splitlines()]
         changes = [item["changes"] for item in events if item["event"] == "resume_config_changed"]
         self.assertEqual(changes, [{"worker_commands": {"old": [], "new": [command], "added": [command]}}])
+
+    def test_removing_a_previously_adopted_grant_is_refused_before_a_raise(self):
+        engine = self.paused_run()
+        command = {"cwd": ".", "argv": [sys.executable, "--version"]}
+        self.config.data["permissions"]["worker_commands"] = [command]
+        adopted = self.engine().resume(engine.run["id"])
+        self.assertEqual(adopted["adopted_config"]["worker_commands"], [command])
+        self.assertEqual(adopted["config_snapshot"]["permissions"]["worker_commands"], [])
+        self.config.data["permissions"]["worker_commands"].clear()
+        path = engine.directory / "state.json"
+        before = path.read_bytes()
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(), engine.run["id"], limit=["context_chars=130000"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("config_mismatch", "immutable_config"))
+        self.assertEqual(path.read_bytes(), before)
 
     def test_relocated_identical_shared_resources_can_resume_the_same_run(self):
         engine = self.paused_run()
         relocated = self.repo / ".harness" / "relocated-installation"
         shutil.copytree(ROOT / "shared", relocated / "shared")
         config = Config(relocated / "harness.toml", copy.deepcopy(self.config.data))
-        result = Runtime(config, self.repo, backend=DemoBackend()).resume(engine.run["id"], approve_plan=True)
+        result = approve_first_plan(Runtime(config, self.repo, backend=DemoBackend()), engine.run["id"])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["asset_digest"], asset_digest(config))
 
@@ -172,7 +185,7 @@ class ResumeConfigurationFilesTests(RepoCase):
         events = [json.loads(line) for line in (self.directory / "events.jsonl").read_text().splitlines()]
         return [item["changes"] for item in events if item["event"] == "resume_config_changed"]
 
-    def test_relaxations_in_either_file_are_adopted(self):
+    def test_only_worker_grants_and_wait_policy_are_adopted(self):
         created = read_json(self.ledger)
         # The ledger keeps its fields: the operator file's path and the effective configuration.
         self.assertEqual(created["config_path"], str(self.operator.resolve()))
@@ -181,16 +194,15 @@ class ResumeConfigurationFilesTests(RepoCase):
         self.operator.write_bytes(self.operator.read_bytes().replace(b"max_attempts = 5", b"max_attempts = 6"))
         write_project_config(self.repo, self.config.data["verification"]["commands"], [command])
         with self.project.open("a", encoding="utf-8") as output:
-            output.write("\n[runtime]\nmax_agent_dispatches = 300\n")
-        code, errors = self.resume("--approve-plan")
+            output.write("\n[runtime]\nmax_agent_dispatches = 300\nquota_wait_max_seconds = 0\n")
+        code, errors = self.resume(*approve_first_plan_args(self, self.directory.name))
         self.assertEqual(code, 0, errors)
         saved = read_json(self.ledger)
         self.assertEqual(saved["status"], "completed")
-        snapshot = saved["config_snapshot"]
-        self.assertEqual((snapshot["runtime"]["max_attempts"], snapshot["runtime"]["max_agent_dispatches"],
-                          snapshot["permissions"]["worker_commands"]), (6, 300, [command]))
-        self.assertEqual(self.changes(), [{"max_attempts": {"old": 5, "new": 6},
-                                           "max_agent_dispatches": {"old": 200, "new": 300},
+        self.assertEqual(saved["config_snapshot"], created["config_snapshot"])
+        self.assertEqual(saved["adopted_config"], {"worker_commands": [command], "quota_wait_max_seconds": 0})
+        self.assertEqual(saved["limit_raises"], [])
+        self.assertEqual(self.changes(), [{"quota_wait_max_seconds": {"old": 21600, "new": 0},
                                            "worker_commands": {"old": [], "new": [command], "added": [command]}}])
 
     def test_other_differences_are_refused_and_leave_the_ledger_unchanged(self):
@@ -199,8 +211,6 @@ class ResumeConfigurationFilesTests(RepoCase):
             "verification commands": lambda: write_project_config(self.repo, [{"cwd": ".", "argv": [sys.executable, "-c", "pass"]}]),
             "fresh checkout": lambda: self.project.write_bytes(
                 project.replace(b"[verification]\n", b"[verification]\nfresh_checkout = true\n")),
-            "budget lowered by the project file": lambda: self.project.write_bytes(
-                project + b"\n[runtime]\nmax_attempts = 4\n"),
             "reviewer model": lambda: self.operator.write_bytes(
                 operator.replace(b'model = "gpt-6.2-sol"', b'model = "gpt-6.2-sol-other"')),
             "memory expiry": lambda: self.operator.write_bytes(
@@ -211,14 +221,14 @@ class ResumeConfigurationFilesTests(RepoCase):
                 change()
                 self.assertNotEqual((self.operator.read_bytes(), self.project.read_bytes()), (operator, project))
                 saved = self.ledger.read_bytes()
-                code, errors = self.resume("--approve-plan")
+                code, errors = self.resume(*approve_first_plan_args(self, self.directory.name))
                 self.assertEqual(code, 2, errors)
                 stop = cli_notice(errors)
                 self.assertEqual((stop["kind"], stop["reason"]), ("config_mismatch", "immutable_config"))
                 self.assertEqual(self.ledger.read_bytes(), saved)
                 self.operator.write_bytes(operator)
                 self.project.write_bytes(project)
-        code, errors = self.resume("--approve-plan")
+        code, errors = self.resume(*approve_first_plan_args(self, self.directory.name))
         self.assertEqual(code, 0, errors)
         self.assertEqual(read_json(self.ledger)["status"], "completed")
         self.assertEqual(self.changes(), [])
@@ -239,7 +249,7 @@ class ResumeConfigurationFilesTests(RepoCase):
                 self.assertEqual(code, 0, errors)
                 # Reported again as before, not refused: the plan still waits for approval.
                 self.assertEqual(cli_notice(errors)["kind"], "plan_approval")
-        code, errors = self.resume("--approve-plan", config=moved)
+        code, errors = self.resume(*approve_first_plan_args(self, self.directory.name), config=moved)
         self.assertEqual(code, 0, errors)
         self.assertEqual(read_json(self.ledger)["status"], "completed")
         self.assertEqual(self.changes(), [])
@@ -266,7 +276,9 @@ class CLIBoundaryTests(RepoCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(output, "")
                 # A non-object is not a current-version ledger: the shared refusal, no field read.
-                self.assertIn(f"台账版本缺失或无效，不支持（当前版本 {RUN_SCHEMA_VERSION}）", errors)
+                stop = cli_notice(errors)
+                self.assertEqual((stop["kind"], stop["reason"], stop["data"]),
+                                 ("unsupported_ledger", "ledger_version", {"supported": RUN_SCHEMA_VERSION}))
                 self.assertNotIn("Traceback", errors)
                 self.assertEqual(read_json(path), value)
 
@@ -278,7 +290,12 @@ class CLIBoundaryTests(RepoCase):
             with self.subTest(value=value):
                 self.assertEqual(code, 2)
                 self.assertEqual(output, "")
-                self.assertIn(f"不支持（当前版本 {RUN_SCHEMA_VERSION}）", errors)
+                stop = cli_notice(errors)
+                expected = {"supported": RUN_SCHEMA_VERSION}
+                if isinstance(value, dict):
+                    expected["schema_version"] = value["schema_version"]
+                self.assertEqual((stop["kind"], stop["reason"], stop["data"]),
+                                 ("unsupported_ledger", "ledger_version", expected))
                 self.assertNotIn("Traceback", errors)
                 self.assertEqual(read_json(path), value)
 
@@ -288,7 +305,9 @@ class CLIBoundaryTests(RepoCase):
         path.write_bytes(b"damaged sqlite database")
         code, _, errors = self.invoke(["memory", "export"])
         self.assertEqual(code, 1)
-        self.assertIn("SQLite", errors)
+        stop = cli_notice(errors)
+        self.assertEqual((stop["kind"], stop["reason"], stop["data"]["error_type"]),
+                         ("runtime_failure", "database", "DatabaseError"))
         self.assertNotIn("Traceback", errors)
         self.assertEqual(path.read_bytes(), b"damaged sqlite database")
         for error in (sqlite3.ProgrammingError, sqlite3.InterfaceError, TypeError, AttributeError):
@@ -301,7 +320,7 @@ class CLIBoundaryTests(RepoCase):
         code, output, errors = self.invoke(["resume", "run_test", "--reverify"], Runtime=Mock(return_value=engine))
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output)["status"], "completed")
-        engine.resume.assert_called_once_with("run_test", approve_plan=False, step=False, reverify=True)
+        engine.resume.assert_called_once_with("run_test", approve_plan=None, step=False, reverify=True)
 
     @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP is a POSIX signal")
     def test_hangup_preserves_interrupted_run_and_restores_signal_handlers(self):

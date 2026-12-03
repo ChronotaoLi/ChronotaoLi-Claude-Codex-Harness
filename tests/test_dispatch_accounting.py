@@ -2,11 +2,11 @@ import copy
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git
+from harness import stops
 from harness.shared import read_skill
 from harness.util import HarnessError, read_json, write_json
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, after_role_input, assert_stop
 from test_runtime_changes import finding
 
 
@@ -32,29 +32,31 @@ class DispatchAccountingTests(RepoCase):
                 self.assertEqual(sum(saved["attempts"].values()), 0)
                 self.assertEqual(saved["agent_dispatches"], 0)
                 self.assertEqual(backend.requests, [])
-            self.config.data["runtime"]["context_chars"] = 100000
-            result = self.engine(backend).resume(engine.run["id"])
+            result = self.engine(backend).resume(engine.run["id"],
+                **self.raise_resume_limits({"context_chars": 100000}))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["attempts"], {"greet": 1})
         self.assertFalse(any(call["role"] == "commander" for call in backend.calls))
 
-    def test_snapshot_failure_finishes_prepared_dispatch_without_accounting(self):
+    def test_snapshot_failure_leaves_no_prepared_dispatch(self):
         backend = RecordingBackend()
         engine = self.engine(backend)
-        original_snapshot = git.snapshot
+        original_snapshot = engine.context.snapshot
+        prepared = []
+        after_input, _ = after_role_input(engine, "worker", lambda: prepared.append(True))
 
-        def unreadable_candidate(path, **kwargs):
-            entries = engine.run["dispatches"] if engine.run else []
-            if entries and entries[-1]["role"] == "worker" and entries[-1]["status"] == "running":
-                raise HarnessError("candidate snapshot unavailable")
-            return original_snapshot(path, **kwargs)
+        def unreadable_candidate():
+            if prepared:
+                raise HarnessError("injected snapshot failure",
+                                   stop=stops.make("runtime_failure", "invariant"))
+            return original_snapshot()
 
-        with patch("harness.git.snapshot", side_effect=unreadable_candidate):
-            with self.assertRaisesRegex(HarnessError, "snapshot unavailable"):
-                engine.start("Implement greet", self.plan())
+        with after_input, patch.object(engine.context, "snapshot", unreadable_candidate), \
+                self.assertRaises(HarnessError) as caught:
+            engine.start("Implement greet", self.plan())
+        self.assertEqual(caught.exception.stop["reason"], "invariant")
         saved = read_json(engine.directory / "state.json")
-        self.assertEqual(saved["dispatches"][-1]["status"], "failed")
-        self.assertTrue(saved["dispatches"][-1]["exit_confirmed"])
+        self.assertEqual(saved["dispatches"], [])
         self.assertEqual(saved["attempts"], {})
         self.assertEqual(sum(saved["attempts"].values()), 0)
         self.assertEqual(saved["agent_dispatches"], 0)
@@ -68,15 +70,17 @@ class DispatchAccountingTests(RepoCase):
         self.config.data["runtime"]["max_agent_dispatches"] = 1
         backend = RecordingBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "max_agent_dispatches"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan)
+        assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                    data={"limit_key": "max_agent_dispatches", "limit": 1, "used": 1})
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["agent_dispatches"], 1)
         self.assertEqual(saved["attempts"], {})
         self.assertEqual(sum(saved["attempts"].values()), 0)
         self.assertEqual([call["role"] for call in backend.calls], ["commander"])
-        self.assertTrue(saved["dispatches"][-1]["exit_confirmed"])
-        self.assertEqual(saved["dispatches"][-1]["status"], "failed")
+        commander, = saved["dispatches"]
+        self.assertIs(commander["invoked"], True)
 
     def test_backend_failure_keeps_worker_and_dispatch_counts_persisted_together(self):
         def unavailable(backend, kwargs, packet):
@@ -91,13 +95,19 @@ class DispatchAccountingTests(RepoCase):
         backend = RecordingBackend()
         backend.before_result = unavailable
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "provider unavailable"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "worker", "provider": "claude", "attempt_charged": True},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"], "task_id": "greet"})
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["attempts"], {"greet": 1})
         self.assertEqual(sum(saved["attempts"].values()), 1)
         self.assertEqual(saved["agent_dispatches"], 1)
         self.assertFalse((backend.requests[0]["job"] / "response.json").exists())
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(saved["id"])
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit": 1, "used": 1},
+                    source={"task_id": "greet"})
         self.assertEqual(len(backend.requests), 1)

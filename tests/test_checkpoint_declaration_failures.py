@@ -7,7 +7,7 @@ from unittest.mock import patch
 from harness.progress import CheckpointDeclarationError
 from harness.util import HarnessError, read_json
 from test_checkpoint_lifecycle import digest
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -72,8 +72,9 @@ class CheckpointDeclarationFailureTests(RepoCase):
                               checkpoints=[self.declaration(kwargs['cwd'])])
         backend = ScriptedBackend(block_first)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
         saved = read_json(engine.directory / 'state.json')
         diagnostic = saved['feedback']['checkpoints_discarded']
         self.assertEqual(diagnostic['task_id'], 'greet')
@@ -205,13 +206,18 @@ class CheckpointDeclarationFailureTests(RepoCase):
         backend = self.backend()
         engine = self.engine(backend)
         original_record = engine.services.progress.record_checkpoints
+        tampered_sources = []
+
         def tamper(task_id, dispatch_id, result, source):
+            tampered_sources.append({'artifact': source['artifact'], 'dispatch_id': dispatch_id})
             result['checkpoints'][0]['summary'] = 'invalid\0summary'
             Path(source['artifact']).write_bytes(b'changed original')
             return original_record(task_id, dispatch_id, result, source)
         with patch.object(engine.services.progress, 'record_checkpoints', side_effect=tamper):
-            with self.assertRaisesRegex(HarnessError, 'original result changed') as error:
+            with self.assertRaises(HarnessError) as error:
                 engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        tampered_source, = tampered_sources
+        assert_stop(self, error.exception, 'evidence', 'runtime_integrity', source=tampered_source)
         self.assertNotIsInstance(error.exception, CheckpointDeclarationError)
         self.assertFalse(any(d['role'] == 'verification' for d in engine.run['dispatches']))
         self.assertEqual(len(backend.calls), 1)
@@ -228,11 +234,14 @@ class CheckpointDeclarationFailureTests(RepoCase):
         result = {k: v for k, v in original.items() if k not in ('task_id', 'dispatch_id')}
         result['checkpoints'] = 'malformed'
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, 'cached evidence changed') as error:
+        with self.assertRaises(HarnessError) as error:
             engine.services.progress.record_checkpoints('greet', dispatch['id'], result, source)
+        assert_stop(self, error.exception, 'evidence', 'runtime_integrity')
+        self.assertEqual(error.exception.stop['source'], {})
         self.assertNotIsInstance(error.exception, CheckpointDeclarationError)
-        with self.assertRaisesRegex(HarnessError, 'cached evidence changed'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, 'evidence', 'load_integrity')
         self.assertEqual(len(backend.calls), calls)
         self.assertFalse(any(d['role'] == 'verification' for d in engine.run['dispatches']))
 
@@ -241,9 +250,11 @@ class CheckpointDeclarationFailureTests(RepoCase):
             items[0]['inputs'][0]['sha256'] = digest(kwargs['cwd'] / 'hello.py')
         backend = self.backend(mutate=valid)
         engine = self.engine(backend)
-        with patch('harness.progress.write_json', side_effect=OSError('storage unavailable')):
-            with self.assertRaisesRegex(OSError, 'storage unavailable'):
+        failure = OSError('storage unavailable')
+        with patch('harness.progress.write_json', side_effect=failure):
+            with self.assertRaises(OSError) as caught:
                 engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
+        self.assertIs(caught.exception, failure)
         self.assertEqual(engine.run.get('task_checkpoints', []), [])
         self.assertFalse(any(d['role'] == 'verification' for d in engine.run['dispatches']))
         self.assertEqual(len(backend.calls), 1)

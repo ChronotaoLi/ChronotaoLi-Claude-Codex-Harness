@@ -9,7 +9,7 @@ from harness.adapters import provider_schema
 from harness.contracts import DETAIL, REVIEW, WORK, envelope, output_constraints
 from harness.context import WORKER_CONTEXT_CHARS
 from harness.util import dump, HarnessError, read_json
-from test_harness import RepoCase, ROOT
+from test_harness import assert_stop, RepoCase, ROOT
 from test_runtime_changes import (READ_ONLY, ScriptedBackend, review_output, revised, trigger_kind, update, validate_work_contract,
                                   validated_review)
 
@@ -47,9 +47,9 @@ class WorkerSummaryContractTests(unittest.TestCase):
         self.assertTrue(constraints["response.summary"]["non_blank"])
         self.assertEqual(constraints["response.blockers[]"]["maxLength"], 4000)
         self.assertEqual(constraints["response.evidence[]"]["maxLength"], 4000)
-        for strict in (False, True):
-            wire = provider_schema(contract, strict=strict)
-            self.assertEqual(wire["properties"]["summary"], {"type": "string"})
+        for cli in ("claude", "codex"):
+            wire = provider_schema(contract, cli)
+            self.assertEqual(wire["properties"]["summary"], {"type": "string", "maxLength": 32000})
 
 
 class WorkerSummaryLifecycleTests(RepoCase):
@@ -118,8 +118,10 @@ class WorkerSummaryLifecycleTests(RepoCase):
             if kwargs["role"] == "worker":
                 result.update(status="blocked", blocker_kind="environment", summary=summary, blockers=[blocker])
         engine = self.engine(ScriptedBackend(environment_blocked))
-        with self.assertRaisesRegex(HarnessError, "环境受阻") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    source={"task_id": "greet"}, data={"invalid_output": False})
         # The full text goes to stderr; the ledger and run_stopped keep the same bounded excerpt.
         error = str(caught.exception)
         stopped = [event for event in events(engine) if event["event"] == "run_stopped"]

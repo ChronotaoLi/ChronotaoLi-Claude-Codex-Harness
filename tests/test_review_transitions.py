@@ -19,7 +19,7 @@ from harness.finalization import FinalAcceptance
 from harness.review_progress import batch_after
 from harness.task_lifecycle import TaskLifecycle
 from harness.util import HarnessError, read_json, write_json
-from test_harness import RepoCase, after_save, crash_point
+from test_harness import RepoCase, after_save, assert_stop, crash_point
 import test_review_batches as batches   # by module: a TestCase imported by name is collected again here
 from test_runtime_changes import ScriptedBackend, finding, revised, set_review, trigger_kind
 
@@ -173,9 +173,9 @@ def final_120():
 class TransitionCase(RepoCase):
     def setUp(self):
         super().setUp()
-        self.config.data["runtime"].update(max_attempts=30)
+        self.config.data["runtime"].update(max_attempts=30, max_final_rejections=5)
 
-    def assert_stop(self, saved, kind, reason):
+    def assert_ledger_stop(self, saved, kind, reason):
         self.assertEqual(batches.stop_of(saved), (kind, reason))
 
 
@@ -204,7 +204,7 @@ class SignalInTransitionTests(TransitionCase):
                 saved = batches.state(engine)
                 self.assertEqual(saved["status"], "interrupted")
                 dispatch, registered = fired["dispatch"], sum(registrations(saved), [])
-                self.assert_stop(saved, "interrupted", "signal")
+                self.assert_ledger_stop(saved, "interrupted", "signal")
                 self.assertNotIn(key, saved["review_receipts"])
                 self.assertEqual(registered.count(dispatch), 1)
                 new(saved, dispatch)
@@ -287,8 +287,7 @@ class SingleRegistrationTests(TransitionCase):
 
     def assert_refused_at_load(self, error, after, damaged):
         """A ledger that fails the load checks is never run, and the stop is not written into it."""
-        self.assertEqual((error.stop["kind"], error.stop["reason"]), ("evidence", "load_integrity"))
-        self.assertIn("登记了不止一次", str(error))
+        assert_stop(self, error, "evidence", "load_integrity")
         self.assertEqual(after, damaged)
 
     def tamper_and_resume(self, engine, backend, saved, damage):
@@ -313,8 +312,8 @@ class SingleRegistrationTests(TransitionCase):
         with self.subTest("a registered receipt is not replayed into the next batch"):
             error, after, damaged = self.tamper_and_resume(engine, backend, saved, lambda run: run["review_receipts"].update(
                 {TASK_KEY: copy.deepcopy(run["review_history"]["greet"][-1]["review_source"])}))
-            self.assert_stop(after, "evidence", "runtime_integrity")
-            self.assertIn("已登记", str(error))
+            self.assert_ledger_stop(after, "evidence", "runtime_integrity")
+            assert_stop(self, error, "evidence", "runtime_integrity")
             self.assertEqual(after["review_receipts"], damaged["review_receipts"])
             self.assertEqual((after["review_history"], after["pending_task"]), (damaged["review_history"], damaged["pending_task"]))
         with self.subTest("two records"):
@@ -337,8 +336,8 @@ class SingleRegistrationTests(TransitionCase):
         with self.subTest("a registered receipt is not replayed into the next batch"):
             error, after, damaged = self.tamper_and_resume(engine, backend, saved, lambda run: run["review_receipts"].update(
                 {FINAL_KEY: copy.deepcopy(batch["review_source"])}))
-            self.assert_stop(after, "evidence", "runtime_integrity")
-            self.assertIn("已登记", str(error))
+            self.assert_ledger_stop(after, "evidence", "runtime_integrity")
+            assert_stop(self, error, "evidence", "runtime_integrity")
             self.assertEqual(after["review_receipts"], damaged["review_receipts"])
             self.assertEqual(after["final_history"], damaged["final_history"])
             self.assertEqual(read_json(Path(after["final_history"][-1]["artifact"]))["approved_batches"], [batch])
@@ -445,7 +444,7 @@ class ApprovedBatchProgressTests(TransitionCase):
                 # The batch sequence check refused it: the approved batch closed less than its rows.
                 self.assertEqual(raised, [caught.exception])
                 saved = batches.state(engine)
-                self.assert_stop(saved, "evidence", "runtime_integrity")
+                self.assert_ledger_stop(saved, "evidence", "runtime_integrity")
                 kind = "review" if side == "task" else "final_review"
                 self.assertEqual(batches.sizes(batches.calls(backend, kind=kind)), [0, 1])
                 receipt = saved["review_receipts"][key]
@@ -488,7 +487,7 @@ class LedgerSweepCase(TransitionCase):
                     run(engine, backend)
                 saved = batches.state(engine)
                 self.assertEqual(saved["status"], "interrupted")
-                self.assert_stop(saved, "interrupted", "signal")
+                self.assert_ledger_stop(saved, "interrupted", "signal")
                 self.assertEqual(len(fired["ledgers"]), len(seen["events"]))
                 self.assertNotEqual(fired["ledgers"][0], fired["ledgers"][-1])
                 expected_ledger, saved_ledger = fired["ledgers"][-1], ledger(saved)
@@ -633,7 +632,7 @@ class LeaveTransitionTests(LedgerSweepCase):
             self.engine(backend).resume(engine.run["id"])
         self.assertEqual(len(signals), 1)
         saved = batches.state(engine)
-        self.assert_stop(saved, "interrupted", "signal")
+        self.assert_ledger_stop(saved, "interrupted", "signal")
         self.assertNotIn(FINAL_KEY, saved["review_receipts"])
         left, = saved["final_history"]
         self.assertEqual((left["status"], left["review_source"]["dispatch_id"]), ("invalidated", original))
@@ -651,8 +650,8 @@ class LeaveTransitionTests(LedgerSweepCase):
 
         def run(engine, backend):
             rejected_on_c(self, engine, lambda: engine.start("Implement greet", batches.plan()))
-            hello, _ = written_on_b(self, engine, backend)
-            os.chmod(hello, 0o644)
+            hello, _, c_mode = written_on_b(self, engine, backend)
+            hello.chmod(c_mode)
             resumed = self.engine(backend)
             # The swept transition is the one the scheduler reaches before any model call on C.
             before, step = len(backend.calls), resumed.services.scheduler.next_step

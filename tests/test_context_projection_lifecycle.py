@@ -9,7 +9,7 @@ from harness.commands import command_id
 from harness.context import ContextCapacityError
 from harness.packets import PacketBuilder
 from harness.util import HarnessError, read_json
-from test_harness import RepoCase, ROOT, walk_exit
+from test_harness import assert_stop, RepoCase, ROOT, walk_exit
 from test_runtime_changes import READ_ONLY, ScriptedBackend, revised, trigger_kind, update
 
 
@@ -50,9 +50,8 @@ class ContextProjectionLifecycleTests(RepoCase):
             self.assertEqual(report['kind'], 'decide')
             self.assertGreater(report['required_chars'], report['budget_chars'])
             self.assertFalse(any(c['kind'] == 'decide' for c in backend.calls))
-            self.config.data['runtime']['context_chars'] = 200000
             self.assertEqual(state['stop']['source']['artifact'], str(reports[0]))
-            # Row context-dispatch: the listed plain resume after raising context_chars.
+            # Row context-dispatch: the listed --limit resumes with the measured capacity.
             result = walk_exit(self, engine.directory, ('budget', 'context_capacity'), backend=backend,
                                expect_status='completed')
         # The same decision is derived again: the next model call is the decide, not the worker.
@@ -60,6 +59,44 @@ class ContextProjectionLifecycleTests(RepoCase):
         self.assertEqual([c['kind'] for c in backend.calls[:3]], ['implement', 'decide', 'implement'])
         self.assertEqual(sum(c['kind'] == 'decide' for c in backend.calls), 1)
         self.assertEqual(sum(result['attempts'].values()), 2)
+
+    def test_new_command_index_tamper_blocks_worker_registration(self):
+        grant = {'cwd': '.', 'argv': ['python3', '-c', '#' + 'x' * 9000]}
+        self.config.data['permissions']['worker_commands'] = [grant]
+        plan = read_json(ROOT / 'examples/plan.json')
+        backend = ScriptedBackend()
+        engine = self.engine(backend)
+        packets = engine.services.packets
+        assemble = packets.role_input
+        original = {}
+
+        def tamper_index(**kwargs):
+            contract, required = assemble(**kwargs)
+            if kwargs['role'] == 'worker':
+                packet = required['packet']
+                digest = packet['exact_command_catalog']['input_index']
+                path = Path(packet['input_evidence_indexes'][digest]['artifact'])
+                original[path] = path.read_bytes()
+                path.write_bytes(b'{}')
+            return contract, required
+
+        with patch.object(packets, 'role_input', tamper_index), self.assertRaises(HarnessError) as caught:
+            engine.start('Implement greeting', plan)
+        self.assertEqual((caught.exception.stop['kind'], caught.exception.stop['reason']),
+                         ('evidence', 'runtime_integrity'))
+        saved = read_json(engine.directory / 'state.json')
+        self.assertEqual(saved['dispatches'], [])
+        self.assertEqual(saved['agent_dispatches'], 0)
+        self.assertEqual(backend.calls, [])
+        job, = (engine.directory / 'dispatches').iterdir()
+        self.assertEqual({path.name for path in job.iterdir()}, {'context-report.json'})
+
+        path, = original
+        path.write_bytes(original[path])
+        completed = self.engine(backend).resume(saved['id'])
+        self.assertEqual(completed['status'], 'completed')
+        worker, = [entry for entry in completed['dispatches'] if entry['role'] == 'worker']
+        self.assertIs(worker['invoked'], True)
 
     def test_saved_command_index_tamper_blocks_recovery_before_any_model_call(self):
         grant = {'cwd': '.', 'argv': ['python3', '-c', '#' + 'x' * 9000]}
@@ -95,8 +132,9 @@ class ContextProjectionLifecycleTests(RepoCase):
         path.write_bytes(tampered)
         count = len(backend.calls)
         try:
-            with self.assertRaisesRegex(HarnessError, 'input index'):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run['id'])
+            assert_stop(self, caught.exception, "evidence", "runtime_integrity")
             self.assertEqual(len(backend.calls), count)
             self.assertEqual(path.read_bytes(), tampered)
         finally:

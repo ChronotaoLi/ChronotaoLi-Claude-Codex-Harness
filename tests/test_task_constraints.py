@@ -15,6 +15,7 @@ import shutil
 import signal
 import sys
 import threading
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,7 @@ from harness import cli, dashboard, stops, task_constraints
 from harness.cli import status_summary
 from harness.planning import DECIDE_KEY, Planner
 from harness.recovery import snapshot_digest
+from harness.run_lifecycle import RunLifecycle
 from harness.runtime import Runtime
 from harness.scheduler import Scheduler, Step
 from harness.task_lifecycle import TaskLifecycle
@@ -30,7 +32,10 @@ from harness.util import HarnessError, ensure_dispatches_exited, read_json, stri
 from git_isolation import fixture_git
 from test_dashboard import http_request
 from test_decide import DecideCase, Script, ask, implement, reject_first, revise, task as plan_task
-from test_harness import ROOT, RepoCase, cli_notice, interrupt_started_agent
+from test_harness import (
+    ROOT, RepoCase, cli_notice, interrupt_started_agent,
+    approve_first_plan, published_and_paused,
+)
 from test_ledger_references import tamper
 from test_runtime_changes import ScriptedBackend, decided, finding, revised, set_review, update
 from test_scope_boundary import HeldCase, blocked_then, implement_after_rejection, rejection, request_of
@@ -41,6 +46,27 @@ import test_no_dispatch as no_dispatch
 import test_review_batches as review_batches
 
 REFERENCES = ('artifact', 'artifact_digest')
+
+
+class ConstrainTripwireTests(unittest.TestCase):
+    def test_an_unclassified_stop_from_direct_constrain_fails_its_test(self):
+        runtime = Runtime.__new__(Runtime)
+        runtime.services = SimpleNamespace(lifecycle=RunLifecycle.__new__(RunLifecycle))
+
+        class CallsConstrain(unittest.TestCase):
+            def runTest(inner):
+                with inner.assertRaises(HarnessError):
+                    runtime.constrain("run_fixture", {"task_id": "t", "summary": "Keep the contract"})
+
+        # Use a real untyped exception from runtime code so the tripwire enforces it.
+        result = unittest.TestResult()
+        with patch.object(runtime.services.lifecycle, "constrain", lambda *_: stops.validate({})):
+            CallsConstrain().run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors, [])
+        (_, failure), = result.failures
+        self.assertIn("stop tripwire", failure)
+        self.assertIn("untyped_harness_error", failure)
 
 
 def two_tasks(second='other'):
@@ -258,7 +284,7 @@ class TaskConstraintDeliveryTests(RepoCase):
                 set_review(result, [finding()])
         self.backend = ScriptedBackend(change)
         engine = self.engine(self.backend)
-        self.ident = engine.start('Implement greet and other', two_tasks(second), pause_after_plan=True)['id']
+        self.ident = published_and_paused(engine, 'Implement greet and other', two_tasks(second))['id']
         self.directory = engine.directory
 
     def register(self, task_id, summary):
@@ -285,7 +311,7 @@ class TaskConstraintDeliveryTests(RepoCase):
 
         # The first review rejects greet; one attempt is the limit, so the run stops before the next decision.
         with self.assertRaises(HarnessError) as raised:
-            self.engine(self.backend).resume(self.ident, approve_plan=True)
+            approve_first_plan(self.engine(self.backend), self.ident)
         stop = stops.of(raised.exception)
         self.assertEqual((stop['kind'], stop['reason']), ('budget', 'task_attempts'))
         both = {'task_constraints': {'greet': view(first), 'other': view(other)}}
@@ -299,9 +325,8 @@ class TaskConstraintDeliveryTests(RepoCase):
         self.assertEqual((replaced['previous'], withdrawn['previous'], withdrawn['summary']), (first['id'], other['id'], None))
         self.assertEqual(status_summary(read_json(self.directory / 'state.json'))['task_constraints'], {
             'greet': {'id': replaced['id'], 'sequence': 3, 'summary': 'Keep greet to one line; add no helper.'}})
-        self.config.data['runtime']['max_attempts'] = 4
         seen = len(self.backend.calls)
-        run = self.engine(self.backend).resume(self.ident)
+        run = self.engine(self.backend).resume(self.ident, **self.raise_resume_limits({"task_attempts.greet": 4}))
         self.assertEqual(run['status'], 'completed')
         self.assertEqual(run['task_constraints'], [first, other, replaced, withdrawn])
         # Only the replacement reaches greet's later calls; the withdrawn task's calls carry nothing,
@@ -323,7 +348,7 @@ class TaskConstraintDeliveryTests(RepoCase):
         first = self.register('greet', 'Keep greet to one line.')
         named = self.register('changed_files', 'Touch only other.py.')
         # Approval runs the whole-run capacity preflight, whose final-review packet carries the map.
-        run = self.engine(self.backend).resume(self.ident, approve_plan=True, step=True)
+        run = approve_first_plan(self.engine(self.backend), self.ident, step=True)
         self.assertEqual((run['status'], list(run['accepted']), run['context_capacity']['status']), ('paused', ['greet'], 'fits'))
         both = {'task_constraints': {'greet': view(first), 'changed_files': view(named)}}
         self.assertEqual([(c['role'], c['kind'], c['task_id'], carried(c)) for c in self.backend.calls], [
@@ -371,11 +396,11 @@ class TaskConstraintDeliveryTests(RepoCase):
         self.assertGreater(during['projected_chars'] - before['projected_chars'], 8000)
         # A plan that fits only without them is not judged required_overflow, the status that makes a
         # revision invalid on its first judgment and holds it on replay.
-        self.config.data['runtime']['context_chars'] = during['required_chars']
-        self.assertEqual(capacity(engine)['status'], 'projected_overflow')
-        self.config.data['runtime']['context_chars'] = before['budget_chars']
+        # Substitute the limit in the in-memory ledger used only by this estimate.
+        with patch.dict(engine.run['config_snapshot']['runtime'], context_chars=during['required_chars']):
+            self.assertEqual(capacity(engine)['status'], 'projected_overflow')
 
-        run = self.engine(self.backend).resume(self.ident, approve_plan=True, step=True)
+        run = approve_first_plan(self.engine(self.backend), self.ident, step=True)
         self.assertEqual((run['status'], list(run['accepted'])), ('paused', ['greet']))
         engine = self.loaded()
         rows, full = engine.run['task_constraints'], capacity(engine)
@@ -401,7 +426,7 @@ class TaskConstraintDeliveryTests(RepoCase):
         rows = [self.register('greet', 'g' * 4000), self.register('other', 'o' * 4000)]
         state = read_json(self.directory / 'state.json')
         with self.assertRaises(HarnessError) as raised:
-            self.engine(self.backend).resume(self.ident, approve_plan=True)
+            approve_first_plan(self.engine(self.backend), self.ident)
         stop = stops.of(raised.exception)
         self.assertEqual((stop['kind'], stop['reason'], stop['data']['scope']), ('budget', 'context_capacity', 'dispatch'))
         overflow = read_json(Path(stop['source']['artifact']))
@@ -517,9 +542,7 @@ class OwedDecisionTests(DecideCase):
         self.assertEqual(len(self.backend.calls), calls)
         self.assertEqual((saved['attempts'], saved['agent_dispatches'], saved['worker_receipts']),
                          (before['attempts'], before['agent_dispatches'], {}))
-        # It stops at the worker's dispatch, after its entry is prepared and before it is invoked.
-        self.assertEqual([(entry['role'], entry['invoked']) for entry in saved['dispatches'][len(before['dispatches']):]],
-                         [('worker', False)])
+        self.assertEqual(saved['dispatches'], before['dispatches'])
         # Replacing and withdrawing the constraint void nothing more; the decision is still owed.
         for summary in ('Keep a to two lines.', None):
             self.assertIsNone(self.register('a', summary)['superseded_directive'])
@@ -715,9 +738,9 @@ class ShortConstraintTests(DecideCase):
             return None
         self.backend = Script(decide, work, review)
         tasks = [plan_task('a'), plan_task('b', ['a'], paths=['a.txt', 'b.txt'])]
-        self.ident = self.engine(self.backend).start('two', {'tasks': tasks}, pause_after_plan=True)['id']
+        self.ident = published_and_paused(self.engine(self.backend), 'two', {'tasks': tasks})['id']
         record.update(self.register('a', SHORT))
-        run = self.engine(self.backend).resume(self.ident, approve_plan=True)
+        run = approve_first_plan(self.engine(self.backend), self.ident)
         self.assertEqual(run['status'], 'completed')
         firsts = {}
         for tid in ('a', 'final'):
@@ -798,10 +821,10 @@ class ConstrainCommandTests(HeldCase):
         self.assertEqual((written(), len(backend.calls)), (before, calls))
         return stop
 
-    def first_call(self, engine, backend):
+    def first_call(self, engine, backend, **resume_options):
         """The plain resume's model calls after a registration, as (role, kind, the constraint fields it carried)."""
         calls = len(backend.calls)
-        self.continued(engine, backend)
+        self.continued(engine, backend, **resume_options)
         return [(c['role'], c['kind'], carried(c)) for c in backend.calls[calls:]]
 
     # ---- 7.1 items 1-4: stops after a rejection or an interrupted worker ----------------------------
@@ -817,8 +840,8 @@ class ConstrainCommandTests(HeldCase):
         with self.assertRaises(HarnessError) as raised:
             self.engine(backend).resume(engine.run['id'])
         self.assertEqual((stops.of(raised.exception)['reason'], len(backend.calls)), ('task_attempts', calls))
-        self.config.data['runtime']['max_attempts'] = 2
-        self.assertEqual(self.first_call(engine, backend), [
+        limits = self.raise_resume_limits({"task_attempts.greet": 2})
+        self.assertEqual(self.first_call(engine, backend, **limits), [
             ('commander', 'decide', {'task_constraints': {'greet': row}}), ('worker', 'implement', {'task_constraint': row}),
             ('reviewer', 'review', {'task_constraint': row}), ('reviewer', 'final_review', {'task_constraints': {'greet': row}})])
 
@@ -940,7 +963,7 @@ class ConstrainCommandTests(HeldCase):
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):
             engine.start('Implement greet', scope=['src/**'])
-        self.refused(engine, backend, 'greet', 'unsettled')
+        self.refused(engine, backend, 'greet', 'plan_unpublished')
         self.assertNotIn('pending_directive', self.settle(engine, backend, scope=['hello.py']))
         result = self.constrain(engine, backend, 'greet')
         self.assertIs(result['voided_directive'], False)
@@ -961,7 +984,7 @@ class ConstrainCommandTests(HeldCase):
             engine.start('Implement greet', scope=['src/**'], pause_after_plan=True)
         after = self.settle(engine, backend, reject_request=rejection(self, request_of(saved_state(engine)), 'Plan inside src'))
         self.assertEqual(after['tasks'], [])
-        self.refused(engine, backend, 'greet', 'unknown_task')
+        self.refused(engine, backend, 'greet', 'plan_unpublished')
 
     def test_a_rejected_held_revision_leaves_the_task_to_constrain_before_the_decision_that_reads_both(self):
         engine, backend = self.held(implement_after_rejection())
@@ -971,7 +994,7 @@ class ConstrainCommandTests(HeldCase):
         calls = len(backend.calls)
         self.continued(engine, backend)
         decide = backend.calls[calls]
-        self.assertEqual((decide['role'], decide['packet']['rejected_revision']['request_id'], decide['packet']['task_constraints']),
+        self.assertEqual((decide['role'], decide['packet']['rejected_proposals'][0]['request_id'], decide['packet']['task_constraints']),
                          ('commander', request_id, {'greet': view(result['constraint'])}))
 
     # ---- 7.1 items 12-14: unsettled ledgers, reviews and acceptance -------------------------------
@@ -1133,11 +1156,11 @@ class ConstrainCommandTests(HeldCase):
         engine = self.engine(backend)
         with patch.object(Planner, 'decide', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.start('Implement greet')
-        self.refused(engine, backend, 'greet', 'unknown_task')
+        self.refused(engine, backend, 'greet', 'plan_unpublished')
         self.assertEqual(self.engine(backend).resume(engine.run['id'])['status'], 'completed')
         self.assertEqual(self.refused(engine, backend, 'greet', 'terminal')['data']['status'], 'completed')
         engine = self.engine(backend)
-        engine.start('Implement greet', plan(), pause_after_plan=True)
+        published_and_paused(engine, 'Implement greet', plan())
         self.refused(engine, backend, 'missing', 'unknown_task')
         self.engine(backend).abandon(engine.run['id'])
         self.assertEqual(self.refused(engine, backend, 'greet', 'terminal')['data']['status'], 'abandoned')
@@ -1169,17 +1192,17 @@ class ConstrainCliTests(RepoCase):
             path.write_bytes(value)
         return cli_call(self, backend, ['constrain', ident, str(path)])
 
-    def test_register_replace_withdraw_and_refuse_at_a_plan_awaiting_approval(self):
+    def test_register_replace_withdraw_and_refuse_after_first_plan_publication(self):
         backend = ScriptedBackend(write_other)
         engine = self.engine(backend)
-        ident = engine.start('Implement greet and other', two_tasks(), pause_after_plan=True)['id']
+        ident = published_and_paused(engine, 'Implement greet and other', two_tasks())['id']
         path, records = engine.directory / 'state.json', engine.directory / 'task-constraints'
         code, out, errors = self.constrain(backend, ident, {'task_id': 'other', 'summary': 'Touch only other.py.'})
         self.assertEqual(code, 0, errors)
         first = strict_json_loads(out)
         self.assertEqual(first, {'run_id': ident, 'task_id': 'other', 'changed': True,
                                  'constraint': read_json(path)['task_constraints'][0], 'voided_directive': False,
-                                 'status': 'awaiting_approval'})
+                                 'status': 'paused'})
         # The current value again, and a withdrawal for a task without one, write nothing.
         raw, files = path.read_bytes(), sorted(records.iterdir())
         for value, current in (({'task_id': 'other', 'summary': 'Touch only other.py.'}, first['constraint']),
@@ -1195,7 +1218,7 @@ class ConstrainCliTests(RepoCase):
         code, out, errors = self.constrain(backend, ident, {'task_id': 'missing', 'summary': 'x'})
         notice = cli_notice(errors)
         self.assertEqual((code, out, notice['kind'], notice['reason'], notice['data'], notice['source'], notice['exits']),
-                         (2, '', 'invalid_input', 'run_state', {'status': 'awaiting_approval', 'stage': 'unknown_task'},
+                         (2, '', 'invalid_input', 'run_state', {'status': 'paused', 'stage': 'unknown_task'},
                           {'task_id': 'missing'}, [f'status {ident}']))
         with held_lock(engine.directory / 'run.lock'):
             code, _, errors = self.constrain(backend, ident, {'task_id': 'other', 'summary': 'y'})
@@ -1206,7 +1229,7 @@ class ConstrainCliTests(RepoCase):
                           for e in events if e['event'] == 'task_constraint_registered'],
                          [('other', first['constraint']['id'], 1, False, False), ('other', replaced['id'], 2, False, False)])
         # A task that has not started yet: the approving decision carries it at once, and so does its first worker.
-        run = self.engine(backend).resume(ident, approve_plan=True)
+        run = approve_first_plan(self.engine(backend), ident)
         self.assertEqual(run['status'], 'completed')
         current = {'other': view(replaced)}
         self.assertEqual(carried(backend.calls[0]), {'task_constraints': current})

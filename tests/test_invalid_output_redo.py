@@ -8,13 +8,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git, stops
+from harness import dispatch, git, stops
 from harness.adapters import CLIBackend, DemoBackend, UndecodableOutput
 from harness.dispatch import Dispatcher
 from harness.memory import Memory
 from harness.util import HarnessError, read_json, write_json
+from test_dispatch_events import DISPATCH_EVENTS, events
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT, after_save, continues_without_stop, walk_exit
+from test_harness import RepoCase, ROOT, assert_stop, continues_without_stop, walk_exit
 from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, finding_key, set_review, trigger_kind, update
 from test_runtime_changes import revised as revised_
 from test_review_conflicts import accept_conflict
@@ -58,7 +59,7 @@ def exit_number(state, command):
 def budget_facts(run):
     """The saved task_attempts stop's key, limit and used work attempts."""
     data = run["stop"]["data"]
-    return data["config_key"], data["limit"], data["used"]
+    return data["limit_key"], data["limit"], data["used"]
 
 
 def capped(limit):
@@ -132,20 +133,23 @@ class ReviewRedoTests(RepoCase):
         backend = ScriptedBackend(change)
         backend.before_result = capped(12)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         first, second = entries(engine.run, "reviewer", "review")
-        self.assertIn(second["invalid_output"]["artifact"], str(caught.exception))
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "reviewer"}, source={"dispatch_id": second["id"], **second["invalid_output"]})
         self.assertNotIn("pending_acceptance", engine.run)
         self.assertEqual(engine.run["pending_task"]["stage"], "reviewing")
         self.assertNotIn(REVIEW_KEY, engine.run["review_receipts"])
         # The resumed call is a new request: no retry_of, the last invalid output as hint.
         state["bad"] = 1
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             state["bad"] = 2
             resumed.resume(engine.run["id"])
         reviews = entries(resumed.run, "reviewer", "review")
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "reviewer"}, source={"dispatch_id": reviews[-1]["id"]})
         self.assertEqual(len(reviews), 4)
         self.assertNotIn("retry_of", reviews[2])
         self.assertEqual(reviews[3]["retry_of"], reviews[2]["id"])
@@ -301,8 +305,10 @@ class FinalReviewRedoTests(RepoCase):
                 if bad == 1:
                     run = engine.start("Implement greet", plan())
                 else:
-                    with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+                    with self.assertRaises(HarnessError) as caught:
                         engine.start("Implement greet", plan())
+                    assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                                data={"role": "reviewer"}, source={"task_id": "final"})
                     record = engine.run["final_history"][-1]
                     self.assertEqual((record["status"], record["phase"]), ("running", "reviewing"))
                     run = self.engine(backend).resume(engine.run["id"])
@@ -334,10 +340,12 @@ class CommanderRedoTests(RepoCase):
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         update = self.repo / "environment-update.json"
         worker = entries(engine.run, "worker")[0]
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    data={"invalid_output": False}, source={"task_id": "greet", "dispatch_id": worker["id"]})
         write_json(update, {"schema_version": 1, "task_id": "greet", "blocker_dispatch_id": worker["id"],
                             "summary": "Docker restarted"})
         run = self.engine(backend).resume(engine.run["id"], environment_update=update)
@@ -368,7 +376,7 @@ class CommanderDecisionTests(RepoCase):
 
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=greet"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", plan())
                 asked = entries(engine.run, "commander", "decide")
                 self.assertEqual(len(asked), 1)
@@ -376,10 +384,14 @@ class CommanderDecisionTests(RepoCase):
                 self.assertTrue(asked[0]["error"])
                 requests = [r for r in engine.run["decision_requests"] if r["kind"] == "commander"]
                 self.assertEqual(len(requests), 1)
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"}, source={"task_id": "greet", "request_id": requests[0]["id"]})
                 self.assertEqual(requests[0]["source"]["dispatch_id"], asked[0]["id"])
                 before = len(backend.calls)
-                with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(backend).resume(engine.run["id"])
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"}, source={"task_id": "greet", "request_id": requests[0]["id"]})
                 self.assertEqual(len(backend.calls), before)
 
     def test_update_rewriting_a_description_is_invalid_and_redone(self):
@@ -417,7 +429,7 @@ class CommanderDecisionTests(RepoCase):
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, r'无法证明.*\{"prepare": \["support.txt"\]\}.*--scope=support.txt'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         saved = read_json(engine.directory / "state.json")
         first = entries(saved, "commander", "decide")
@@ -425,12 +437,18 @@ class CommanderDecisionTests(RepoCase):
         self.assertEqual(len(first), 1)
         self.assertEqual(first[0]["status"], "completed")
         self.assertNotIn("invalid_output", first[0])
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["support.txt"]}}, source={"dispatch_id": first[0]["id"]})
+        self.assertIn(f'resume {saved["id"]} --scope=support.txt',
+                      stops.project(stops.of(caught.exception), saved["id"])["exits"])
         self.assertEqual(saved["commander_receipts"]["commander:decide:run"]["dispatch_id"], first[0]["id"])
         self.assertEqual(saved["stop"]["data"]["gaps"], {"prepare": ["support.txt"]})
         # An ordinary resume replays the same original: the same stop, no model call, no redo.
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["support.txt"]}}, source={"dispatch_id": first[0]["id"]})
         self.assertEqual(len(backend.calls), calls)
         self.assertEqual(entries(read_json(engine.directory / "state.json"), "commander", "decide"), first)
         # The listed scope exit widens the boundary and the same original lands.
@@ -499,13 +517,17 @@ class WorkerInvalidOutputTests(RepoCase):
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "尝试次数上限"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         limit = self.config.data["runtime"]["max_attempts"]
+        assert_stop(self, caught.exception, "budget", "task_attempts",
+                    data={"limit_key": "task_attempts.greet", "used": limit, "limit": limit,
+                          "limit_value": limit + 1, "limit_basis": "next"},
+                    source={"task_id": "greet"})
         self.assertEqual(engine.run["attempts"], {"greet": limit})
         self.assertEqual(len(calls(backend, "worker")), limit)
         state, run_id = engine.directory / "state.json", engine.run["id"]
-        self.assertEqual(budget_facts(read_json(state)), ("runtime.max_attempts", limit, limit))
+        self.assertEqual(budget_facts(read_json(state)), ("task_attempts.greet", limit, limit))
         # Row task-attempts, exit status: it reads the run without a model call or a ledger write.
         before, called = state.read_bytes(), len(backend.calls)
         walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend,
@@ -513,10 +535,10 @@ class WorkerInvalidOutputTests(RepoCase):
         self.assertEqual((state.read_bytes(), len(backend.calls)), (before, called))
         # Exit resume: a raised max_attempts buys one new worker attempt
         # (still invalid here, so the same stop at the new limit).
-        self.config.data["runtime"]["max_attempts"] = limit + 1
         after = walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend, expect_code=3,
-                          choose=exit_number(state, f"resume {run_id}"), expect_status="blocked")
-        self.assertEqual((after["attempts"], budget_facts(after)), ({"greet": limit + 1}, ("runtime.max_attempts", limit + 1, limit + 1)))
+                          choose=exit_number(state, f"resume {run_id} --limit task_attempts.greet={limit + 1}"),
+                          expect_status="blocked")
+        self.assertEqual((after["attempts"], budget_facts(after)), ({"greet": limit + 1}, ("task_attempts.greet", limit + 1, limit + 1)))
         self.assertEqual(len(calls(backend, "worker")), limit + 1)
         # Exit abandon.
         walk_exit(self, engine.directory, ("budget", "task_attempts"), backend=backend,
@@ -532,7 +554,7 @@ class WorkerInvalidOutputTests(RepoCase):
 
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "环境受阻" if kind == "environment" else "等待操作者决定"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", plan())
                 worker = entries(engine.run, "worker")[0]
                 self.assertEqual(worker["status"], "invalid_blocked")
@@ -542,6 +564,8 @@ class WorkerInvalidOutputTests(RepoCase):
                 self.assertEqual(feedback["worker"]["blocker_kind"], kind)
                 self.assertIn("output_error", feedback)
                 if kind == "environment":
+                    assert_stop(self, caught.exception, "environment", "worker_blocked",
+                                data={"invalid_output": True}, source={"task_id": "greet", "dispatch_id": worker["id"]})
                     update = self.repo / "environment-update.json"
                     write_json(update, {"schema_version": 1, "task_id": "greet",
                                         "blocker_dispatch_id": worker["id"], "summary": "Restored"})
@@ -554,6 +578,8 @@ class WorkerInvalidOutputTests(RepoCase):
                 else:
                     self.assertEqual([r["kind"] for r in engine.run["decision_requests"]], ["worker"])
                     request = engine.run["decision_requests"][0]
+                    assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                                data={"request_kind": "worker"}, source={"task_id": "greet", "request_id": request["id"]})
                     answer = self.repo / "answer.json"
                     write_json(answer, {"schema_version": 1, "request_id": request["id"], "task_id": "greet",
                                         "decision": "continue", "summary": "Proceed"})
@@ -584,8 +610,10 @@ class WorkerInvalidOutputTests(RepoCase):
 
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=greet"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", plan())
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"}, source={"task_id": "greet"})
                 self.assertEqual(len(decides(backend)), 1)
                 trigger = decides(backend)[0]["packet"]["trigger"]["feedback"]
                 self.assertIn("output_error", trigger)
@@ -692,8 +720,11 @@ class UndecodableOutputTests(RepoCase):
                 state["dispatches"][0].update(change)
                 write_json(path, state)
                 original = path.read_bytes()
-                with self.assertRaisesRegex(HarnessError, reason):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(DemoBackend()).resume(run["id"])
+                assert_stop(self, caught.exception, "evidence", "load_integrity")
+                # These two invalid ledger links share a stop and have distinct untyped causes.
+                self.assertIn(reason, str(caught.exception.__cause__))
                 self.assertEqual(path.read_bytes(), original)
 
     def test_review_undecodable_output_is_redone_through_the_real_adapter(self):
@@ -748,8 +779,11 @@ class EvidenceDamageTests(RepoCase):
         artifact.write_text(json.dumps({**read_json(artifact), "summary": "tampered"}))
         before = len(backend.calls)
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "已改变"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": str(artifact), "dispatch_id": receipt["dispatch_id"],
+                            "artifact_digest": receipt["artifact_digest"]})
         self.assertEqual(len(backend.calls), before)
         self.assertIn(REVIEW_KEY, resumed.run["review_receipts"])
         self.assertNotEqual(entries(resumed.run, "reviewer", "review")[0]["status"], "invalid")
@@ -771,21 +805,29 @@ class EvidenceDamageTests(RepoCase):
             with self.assertRaises(KeyboardInterrupt):
                 engine.start("Implement greet", plan())
         first = entries(engine.run, "reviewer", "review")[0]
-        Path(first["invalid_output"]["artifact"]).write_text("{}")
+        artifact = Path(first["invalid_output"]["artifact"])
+        original_bytes = artifact.read_bytes()
+        artifact.write_text("{}")
         before = len(backend.calls)
         saved = read_json(engine.directory / "state.json")
-        dispatches, budget = len(saved["dispatches"]), saved["agent_dispatches"]
+        before_events = [e for e in events(engine) if e["event"] in DISPATCH_EVENTS]
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "无效输出原始结果已改变"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"dispatch_id": first["id"], **first["invalid_output"]})
         self.assertEqual(len(backend.calls), before)
-        # The one check runs after local preparation, before the call is accounted:
-        # the prepared entry is finished as failed and never invoked.
         after = read_json(engine.directory / "state.json")
-        self.assertEqual(len(after["dispatches"]), dispatches + 1)
-        last = after["dispatches"][-1]
-        self.assertEqual((last["role"], last["invoked"], last["status"]), ("reviewer", False, "failed"))
-        self.assertEqual(after["agent_dispatches"], budget)
+        self.assertEqual(after["dispatches"], saved["dispatches"])
+        self.assertEqual(after["agent_dispatches"], saved["agent_dispatches"])
+        self.assertEqual([e for e in events(engine) if e["event"] in DISPATCH_EVENTS], before_events)
+
+        artifact.write_bytes(original_bytes)
+        completed = self.engine(backend).resume(saved["id"])
+        self.assertEqual(completed["status"], "completed")
+        replayed, = entries(completed, "reviewer", "review")[1:]
+        self.assertIs(replayed["invoked"], True)
+        self.assertEqual(replayed["retry_of"], first["id"])
 
 
 class OptionalProductTests(RepoCase):
@@ -823,9 +865,11 @@ class OptionalProductTests(RepoCase):
 
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "环境受阻"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan())
         worker = entries(engine.run, "worker")[0]
+        assert_stop(self, caught.exception, "environment", "worker_blocked",
+                    data={"invalid_output": False}, source={"task_id": "greet", "dispatch_id": worker["id"]})
         self.assertIn("attempt_exemption", worker)
         update = self.repo / "environment-update.json"
         write_json(update, {"schema_version": 1, "task_id": "greet", "blocker_dispatch_id": worker["id"],
@@ -837,10 +881,13 @@ class OptionalProductTests(RepoCase):
 class AcceptancePreflightTests(RepoCase):
     def test_task_memory_record_failure_stops_before_commit(self):
         engine = self.engine(ScriptedBackend())
+        failure = HarnessError("too large")
         with patch("harness.git.build_commit", wraps=git.build_commit) as accept, \
-                patch.object(Memory, "validate_record", side_effect=HarnessError("too large")):
-            with self.assertRaisesRegex(HarnessError, "任务记忆记录不合格；未提交"):
+                patch.object(Memory, "validate_record", side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start("Implement greet", plan())
+            assert_stop(self, caught.exception, "runtime_failure", "invariant")
+            self.assertIs(caught.exception.__cause__, failure)
         accept.assert_not_called()
         self.assertEqual(git.head(engine.worktree), engine.run["base_commit"])
         self.assertIn("pending_acceptance", engine.run)
@@ -879,8 +926,9 @@ class LedgerLinkTests(RepoCase):
                 mutate(state, a, b)
                 write_json(path, state)
                 original = path.read_bytes()
-                with self.assertRaisesRegex(HarnessError, "运行台账恢复状态无效"):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(backend).resume(saved["id"])
+                assert_stop(self, caught.exception, "evidence", "load_integrity")
                 self.assertEqual(path.read_bytes(), original)
 
     def test_cli_rejects_the_removed_repair_option(self):
@@ -920,8 +968,10 @@ class RedoBoundaryTests(RepoCase):
                 # review: worker, review. dispatch: worker, selection.
                 self.config.data["runtime"]["max_agent_dispatches"] = 2
                 engine = self.engine(backend)
-                with self.assertRaisesRegex(HarnessError, "模型派发次数上限"):
+                with self.assertRaises(HarnessError) as caught:
                     engine.start("Implement greet", plan())
+                assert_stop(self, caught.exception, "budget", "agent_dispatches",
+                            data={"limit_key": "max_agent_dispatches", "used": 2, "limit": 2})
                 role = "reviewer" if kind == "review" else "commander"
                 invalid = entries(engine.run, role, kind)
                 self.assertEqual([entry["status"] for entry in invalid], ["invalid"])
@@ -930,8 +980,8 @@ class RedoBoundaryTests(RepoCase):
                 self.assertEqual(spent, 2)
                 self.assertNotIn(f"{role}:{kind}:" + ("greet" if kind == "review" else "run"),
                                  engine.run["review_receipts" if kind == "review" else "commander_receipts"])
-                self.config.data["runtime"]["max_agent_dispatches"] = 200
-                run = self.engine(backend).resume(engine.run["id"])
+                run = self.engine(backend).resume(engine.run["id"],
+                    **self.raise_resume_limits({"max_agent_dispatches": 200}))
                 self.assertEqual(run["status"], "completed")
                 redo = entries(run, role, kind)[1]
                 self.assertEqual(redo["retry_of"], invalid[0]["id"])
@@ -984,13 +1034,17 @@ class RedoBoundaryTests(RepoCase):
         with patch("harness.dispatch.group_alive", return_value=True), \
                 patch("harness.run_context.group_alive", return_value=True):
             # Neither the returning process nor a later resume may judge before exit is confirmed.
-            with self.assertRaisesRegex(HarnessError, "进程组仍存在"):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start("Implement greet", plan())
+            assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                        source={"dispatch_id": entries(engine.run, "reviewer", "review")[0]["id"]})
             path = engine.directory / "state.json"
             for attempt in range(2):
                 if attempt:
-                    with self.assertRaisesRegex(HarnessError, "进程组仍存在"):
+                    with self.assertRaises(HarnessError) as caught:
                         self.engine(backend).resume(engine.run["id"])
+                    assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                                source={"dispatch_id": entries(engine.run, "reviewer", "review")[0]["id"]})
                 saved = read_json(path)
                 self.assertIn(REVIEW_KEY, saved["review_receipts"])
                 review = entries(saved, "reviewer", "review")[0]
@@ -1159,26 +1213,25 @@ class ReviewFindingRegressionTests(RepoCase):
                 backend = ScriptedBackend(change)
                 engine = self.engine(backend)
 
-                def redo_prepared(run):
-                    last = run["dispatches"][-1] if run["dispatches"] else {}
-                    return (last.get("role") == "reviewer" and last.get("process_state") == "prepared"
-                            and any(d.get("status") == "invalid" for d in run["dispatches"]))
+                checked = []
+                validate_mcp = dispatch.validate_mcp
 
-                def damage_original(damage=damage):
+                def damage_original(config, *, roles):
+                    validate_mcp(config, roles=roles)
                     invalid = [d for d in engine.run["dispatches"] if d.get("status") == "invalid"]
-                    path = Path(invalid[-1]["invalid_output"]["artifact"])
-                    path.unlink() if damage == "delete" else path.write_text("{}")
-                change_during_preparation, state = after_save(engine, redo_prepared, damage_original)
-                with change_during_preparation:
-                    with self.assertRaisesRegex(HarnessError, "无效输出原始结果" + ("缺失" if damage == "delete" else "已改变")):
-                        engine.start("Implement greet", plan())
-                self.assertTrue(state["fired"])
+                    if roles == ("reviewer",) and invalid:
+                        checked.extend(invalid)
+                        path = Path(invalid[-1]["invalid_output"]["artifact"])
+                        path.unlink() if damage == "delete" else path.write_text("{}")
+
+                with patch.object(dispatch, "validate_mcp", damage_original), self.assertRaises(HarnessError) as caught:
+                    engine.start("Implement greet", plan())
+                self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                                 ("evidence", "runtime_integrity"))
+                self.assertEqual(len(checked), 1)
                 self.assertEqual(len(calls(backend, "reviewer", "review")), 1)
-                redo = entries(engine.run, "reviewer", "review")
-                self.assertEqual(len(redo), 1)
-                last = engine.run["dispatches"][-1]
-                self.assertEqual((last["role"], last["invoked"], last["status"]), ("reviewer", False, "failed"))
-                self.assertEqual(engine.run["agent_dispatches"], 2)  # the worker and the first review
+                self.assertEqual(entries(engine.run, "reviewer", "review"), checked)
+                self.assertEqual(engine.run["agent_dispatches"], 2)
 
     def test_overflowing_number_is_an_ordinary_invalid_delivery(self):
         from harness.util import dump, strict_json_loads
@@ -1250,9 +1303,11 @@ class InterruptionTests(RepoCase):
                 engine.start("Implement greet", plan())
         self.assertEqual(len(calls(backend, "reviewer", "review")), 1)
         resumed = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run["id"])
         first, second = entries(resumed.run, "reviewer", "review")
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "reviewer"}, source={"dispatch_id": second["id"], **second["invalid_output"]})
         self.assertEqual(second["retry_of"], first["id"])
         self.assertEqual(len(calls(backend, "reviewer", "review")), 2)
 

@@ -61,6 +61,21 @@ def capacity_report(required, projected, budget):
             "method": "required core lower bound + projected final review; not tokenizer count"}
 
 
+def shared_text_limit(lengths, budget):
+    """Return the largest common text length whose capped total fits, or None if no cut is needed."""
+    total = sum(lengths)
+    if total <= budget:
+        return None
+    low, high = 0, min(max(lengths), budget)
+    while low < high:
+        size = (low + high + 1) // 2
+        if sum(min(length, size) for length in lengths) <= budget:
+            low = size
+        else:
+            high = size - 1
+    return low
+
+
 def compact_checks(checks):
     """Keep command outcomes and log references with at most 500 output chars."""
     result = []
@@ -225,9 +240,8 @@ def compact_review(review, artifact, budget, *, digest):
     persisted decide triggers, and only the fields it still has are trimmed.
     ``digest`` is the original's review_digest, given, never taken of this copy
     (None: no original was authenticated, so only a review that needs none is
-    shown). A review that differs from its original carries it: projected
-    dispositions, an earlier entry compact_reviews reduced, an excerpt. The
-    budget is compared with the review as it is sent, that field included. A
+    shown). A review with projected dispositions or an excerpt carries the digest.
+    The budget is compared with the review as it is sent, that field included. A
     copy whose shape cannot be excerpted is damaged evidence.
     """
     review = review_view(review)
@@ -274,106 +288,38 @@ def compact_review(review, artifact, budget, *, digest):
 
 
 @stops.reads_evidence
-def compact_reviews(history):
-    """Retain review decisions, unique prior findings, and every evidence pointer.
-
-    Finding disappearance never proves resolution. Only identical findings are
-    deduplicated; changed severity, message or evidence keeps a distinct entry.
-    Prose shares a bounded budget, with complete text in the cited artifacts.
-    Only the latest record keeps its dispositions, which a packet projects to
-    identity rows and only then bounds (runtime_packet); every entry's are in
-    the packet's prior_dispositions_index. A value is cited once: an
-    earlier batch of the same verified candidate names the next record with
-    same_candidate_as instead of repeating its candidate references.
-    It reads the ledger's copies before any authentication: a copy it cannot
-    read is damaged evidence, and nothing it derives from one is trusted.
-    """
+def latest_review_view(record, item, batch_count, *, candidate):
+    """Keep one authenticated review and the evidence of the candidate it checked."""
+    omitted = {"snapshot", "candidate_size", "review_conflict", "approved_batches", "phase",
+               "verification_rounds", "snapshot_artifact", "accepted_tasks", "required_findings",
+               "diff_artifact", "verification", "worker_source", "head"}
     try:
-        return _compact_reviews(history)
+        result = {key: value for key, value in item.items() if key not in omitted}
+        source = result["review_source"]
+        for field in ("dispatch_id", "snapshot_digest"):
+            if field in result and result[field] == source.get(field):
+                result.pop(field)
+        if item is not record:
+            for field in ("attempt", "tree"):
+                if field in record:
+                    result[field] = record[field]
+            result.setdefault("artifact", source["artifact"])
+        if isinstance(result.get("verification_failures"), list):
+            result["verification_failures"] = compact_checks(result["verification_failures"])
+        return {**result, **candidate, "batch_count": batch_count}
     except (KeyError, TypeError, AttributeError) as error:
         raise HarnessError("审阅历史副本的形状无法整理；保留证据") from error
-
-
-def _compact_reviews(history):
-    history = [item for index, item in enumerate(history) if item not in history[index + 1:]]
-    result = []
-    seen_findings = []
-    review_budget = REVIEW_CONTEXT_CHARS // max(1, sum(bool(item.get("review")) for item in history))
-    for index in range(len(history) - 1, -1, -1):
-        item = deepcopy(history[index])
-        item.pop("snapshot", None)
-        # A candidate's size is for the commander and the operator; no role reads it from prior reviews.
-        item.pop("candidate_size", None)
-        # Dropped from prior reviews only: the commander and the next worker still get the owner's rejection of an
-        # approval and its reason from the current feedback.
-        item.pop("review_conflict", None)
-        # A whole-run attempt's approved batches carry nothing to rework; the ledger keeps them.
-        item.pop("approved_batches", None)
-        source = item.get("review_source")
-        for field in ("dispatch_id", "snapshot_digest"):
-            if isinstance(source, dict) and field in item and item[field] == source.get(field):
-                item.pop(field)
-        if index != len(history) - 1:
-            item.pop("required_findings", None)
-            older, newer = history[index], history[index + 1]
-            ident = (newer["review_source"].get("dispatch_id")
-                     if isinstance(newer.get("review_source"), dict) else None)
-            if isinstance(ident, str) and older.get("diff_artifact") and older["diff_artifact"] == newer.get("diff_artifact"):
-                for field in ("diff_artifact", "verification", "worker_source"):
-                    if field in older and older[field] == newer.get(field):
-                        item.pop(field)
-                item["same_candidate_as"] = ident
-        if item.get("artifact"):
-            # The cited record retains execution bookkeeping. Review context
-            # needs the decision, candidate, findings and evidence references,
-            # not the scheduler phase or every verification round directory.
-            for field in ("phase", "verification_rounds", "snapshot_artifact", "accepted_tasks"):
-                item.pop(field, None)
-        if isinstance(item.get("verification_failures"), list):
-            item["verification_failures"] = compact_checks(item["verification_failures"])
-        if isinstance(item.get("verification"), list):
-            item["verification"] = compact_checks(item["verification"])
-        review = item.get("review")
-        if review:
-            # A digest's length, not a digest: compaction measures the field; every packet binds the authenticated original's.
-            digest = "0" * 64
-            unique = []
-            repeated = []
-            for finding in review.get("findings", []):
-                if finding in seen_findings:
-                    repeated.append(finding["id"])
-                else:
-                    unique.append(finding)
-                    seen_findings.append(finding)
-            if index != len(history) - 1:
-                # Older reviews may lose their summary or repeated findings
-                # without exceeding the budget. Preserve the original identity
-                # even when compact_review needs no further prose reduction.
-                review["review_content_sha256"] = digest
-                review.pop("finding_dispositions", None)
-                review["findings"] = unique
-                if item.get("artifact"):
-                    review.pop("summary", None)
-                if repeated:
-                    item["repeated_finding_ids"] = repeated
-            if "finding_dispositions" not in review:
-                # A review with dispositions is bounded only as it is sent, projected, in a packet.
-                item["review"] = compact_review(review, item.get("artifact"), review_budget, digest=digest)
-        # A repeated record without additional metadata contributes nothing.
-        if item not in result:
-            result.append(item)
-    return list(reversed(result))
 
 
 @stops.reads_evidence
 def compact_feedback(feedback):
     """Bound worker and verification evidence recursively.
 
-    A review, whatever its shape, is passed on unread and uncopied: a packet
-    checks it, omits it when prior_reviews holds it, checks the shape of one it
-    keeps, projects it and only then bounds it (runtime_packet). The rest is
-    read from the ledger's copy before any authentication: a copy it cannot
-    read is damaged evidence.
+    A review body passes through unread and uncopied. Packet projection replaces
+    it with a reference if latest_prior_review holds the same dispatch. Otherwise
+    the packet checks its shape, projects its dispositions and bounds the result.
+    The remaining fields are read before authentication. An unreadable copy is
+    damaged evidence.
     """
     def worker_count(value):
         if isinstance(value, list):
@@ -413,19 +359,12 @@ def compact_feedback(feedback):
 
 
 def compact_held_reviews(packet, digests):
-    """Bound every past review a projected packet still holds (runtime_packet step 4), binding each digest from ``digests``.
-
-    ``digests`` maps a review dispatch to the digest authentication took of its original. prior_reviews entries share
-    the review budget as compact_reviews splits it; each review of the feedback or decide trigger has the whole budget.
-    """
+    """Bound each inline review independently, binding the authenticated original's digest."""
     from .input_projection import review_positions
     result = deepcopy(packet)
-    prior = [item for item in result.get("prior_reviews") or [] if isinstance(item, dict) and item.get("review")]
     for holder, ident in review_positions(result):
         if isinstance(holder.get("review"), dict):
-            budget = (REVIEW_CONTEXT_CHARS // len(prior) if any(holder is item for item in prior)
-                      else REVIEW_CONTEXT_CHARS)
-            holder["review"] = compact_review(holder["review"], holder.get("artifact"), budget,
+            holder["review"] = compact_review(holder["review"], holder.get("artifact"), REVIEW_CONTEXT_CHARS,
                                               digest=digests.get(ident) if isinstance(ident, str) else None)
     return result
 
@@ -436,10 +375,10 @@ class ContextCapacityError(HarnessError):
         from . import stops
         self.report = report
         super().__init__(f"任务必要上下文 {report['required_chars']} 字符超过预算 {report['budget_chars']}；"
-                         "提高 context_chars 后普通 resume；无法提高时保留现场后 abandon，用拆小任务的计划另开新 run",
+                         "无法提高时保留现场后 abandon，用拆小任务的计划另开新 run",
                          stop=stops.make("budget", "context_capacity", data={
-                             "config_key": "runtime.context_chars", "required_chars": report["required_chars"],
-                             "budget_chars": report["budget_chars"], "scope": "dispatch"}))
+                             **stops.limit_data("context_chars", report["budget_chars"], "required", report["required_chars"]),
+                             "required_chars": report["required_chars"], "scope": "dispatch"}))
 
 
 def field_size_report(value):

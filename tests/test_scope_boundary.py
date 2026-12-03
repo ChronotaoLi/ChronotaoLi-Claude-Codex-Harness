@@ -32,9 +32,11 @@ from harness.run_store import RunStore
 from harness.scope import proposal_request_id
 from harness.util import HarnessError, read_json, write_json
 from harness.verification_plan import candidate_preflight
-from test_harness import (ROOT, RepoCase, cli_notice, commit_recorder, crash_after_save, crash_point, decide_bound, refused_by_cli,
+from test_harness import (ROOT, RepoCase, assert_stop, cli_notice, commit_recorder, crash_after_save, crash_point, decide_bound, refused_by_cli,
                           run_cli, scratch, walk_exit, walk_notice_exit, write_project_config)
 from test_runtime_changes import ScriptedBackend, decided, revised, trigger_kind, update
+from test_harness import approve_first_plan, published_and_paused
+from test_harness import approve_first_plan_args
 
 DECIDE_KEY = "commander:decide:run"
 
@@ -135,7 +137,7 @@ def widen(*paths, commands=()):
 def implement_after_rejection(then=None):
     """Once a rejection reaches the commander, implement greet inside the boundary; else run ``then``."""
     def decide(backend, packet, result):
-        if "rejected_revision" in packet:
+        if "rejected_proposals" in packet:
             decided(result, "implement", selected_task="greet", instruction="Stay inside hello.py")
         else:
             (then or new_task)(backend, packet, result)
@@ -159,15 +161,19 @@ class HeldCase(RepoCase):
     def held(self, decide=new_task, scope=("hello.py",), plan_value=None, **kwargs):
         backend = blocked_then(decide, **kwargs)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan_value or plan(), scope=list(scope))
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         return engine, backend
 
     def asked(self, then, scope=("hello.py",)):
         backend = blocked_then(ask_then(then))
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), scope=list(scope))
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", data={"request_kind": "commander"},
+                    source={"task_id": "greet", "request_id": saved(engine)["decision_requests"][-1]["id"]})
         return engine, backend, answer(self, saved(engine)["decision_requests"][-1])
 
     def required_for(self, engine):
@@ -215,8 +221,11 @@ class HeldCase(RepoCase):
         with crash, wrapped, self.assertRaises(KeyboardInterrupt):
             resumed.resume(engine.run["id"], scope=["support.txt"])  # landable now: the file is written, then death
         self.tighten()  # now kept for capacity: the written file stays unregistered
-        with self.assertRaisesRegex(HarnessError, "提案保留"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "budget", "proposal_capacity",
+                    data={"limit_key": "context_chars", "limit": self.config.data["runtime"]["context_chars"]},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         return engine, backend, engine.directory / "plans" / "revision-1.json"
 
 
@@ -298,6 +307,37 @@ class InclusionTests(unittest.TestCase):
 
 # ---- T6-3: a revision missing only scope is held -------------------------------------------------
 class RevisionHoldTests(HeldCase):
+    def test_exhausted_attempts_stop_before_a_revision_receipt_can_be_created(self):
+        self.config.data["runtime"]["max_attempts"] = 1
+        backend = blocked_then(widen("hello.py", "support.txt"))
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError) as stopped:
+            engine.start("Implement greet", plan(), scope=["hello.py"])
+        self.assertEqual(stopped.exception.stop["reason"], "task_attempts")
+        run = saved(engine)
+        self.assertEqual((run["attempts"], run["commander_receipts"]), ({"greet": 1}, {}))
+        self.assertEqual([call["role"] for call in backend.calls], ["worker"])
+        with self.assertRaises(HarnessError) as stopped:
+            self.engine(backend).resume(run["id"], scope=["support.txt"])
+        self.assertEqual(stopped.exception.stop["reason"], "task_attempts")
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(saved(engine)["commander_receipts"], {})
+
+    def test_held_revision_settles_before_the_last_worker_attempt_is_spent(self):
+        self.config.data["runtime"]["max_attempts"] = 2
+        engine, backend = self.held(widen("hello.py", "support.txt"), blocked_workers=(1, 2))
+        run = saved(engine)
+        source = run["commander_receipts"][DECIDE_KEY]["dispatch_id"]
+        self.assertEqual(run["attempts"], {"greet": 1})
+        self.assertEqual([call["role"] for call in backend.calls], ["worker", "commander"])
+        with self.assertRaises(HarnessError) as stopped:
+            self.engine(backend).resume(run["id"], scope=["support.txt"])
+        self.assertEqual(stopped.exception.stop["reason"], "task_attempts")
+        after = saved(engine)
+        self.assertEqual(source_of(after, 1), source)
+        self.assertEqual((after["attempts"], after["commander_receipts"]), ({"greet": 2}, {}))
+        self.assertEqual([call["role"] for call in backend.calls], ["worker", "commander", "worker"])
+
     def test_hold_keeps_receipt_replays_without_model_and_scope_lands_same_original(self):
         engine, backend = self.held()
         run = saved(engine)
@@ -312,8 +352,11 @@ class RevisionHoldTests(HeldCase):
         self.assertEqual(run["stop"]["source"]["request_id"], request_of(run))
         calls = len(backend.calls)
         for _ in range(2):  # an ordinary resume replays the same original: same stop, same request, no model
-            with self.assertRaisesRegex(HarnessError, "无法证明"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "scope_extension", "revision",
+                        data={"gaps": {"prepare": ["support.txt"]}},
+                        source={"dispatch_id": source, "request_id": run["stop"]["source"]["request_id"]})
             again = saved(engine)
             self.assertEqual((len(backend.calls), again["stop"]["source"]["request_id"]),
                              (calls, run["stop"]["source"]["request_id"]))
@@ -329,25 +372,35 @@ class InitialPlanHoldTests(RepoCase):
     def test_model_first_plan_outside_scope_is_held_then_lands_and_pauses(self):
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "首版计划.*无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", scope=["src/**"], pause_after_plan=True)
+        assert_stop(self, caught.exception, "scope_extension", "initial_plan",
+                    data={"gaps": {"greet": ["hello.py"]}},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         run = saved(engine)
         self.assertEqual((run["stop"]["reason"], run["tasks"], run["stop"]["data"]["gaps"]),
                          ("initial_plan", [], {"greet": ["hello.py"]}))
         self.assertFalse((engine.directory / "plans").exists())
+        held = cli_status(self, run["id"])
+        self.assertEqual(held["pending_plan"]["request_id"], run["stop"]["source"]["request_id"])
+        self.assertEqual(held["scope"]["held"]["gaps"], {"greet": ["hello.py"]})
+        self.assertNotIn("scope_summary", held)
         raw, calls = (engine.directory / "state.json").read_bytes(), len(backend.calls)
-        notice = refused_by_cli(self, backend, ["resume", engine.run["id"], "--approve-plan"],
-                                ("invalid_input", "plan_unpublished"), 2)
+        notice = refused_by_cli(self, backend, ["resume", engine.run["id"], *approve_first_plan_args(self, engine.run["id"])],
+                                ("invalid_input", "plan_not_awaiting"), 2)
         self.assertEqual((engine.directory / "state.json").read_bytes(), raw)
-        walk_notice_exit(self, notice, ("invalid_input", "plan_unpublished"), backend=backend,
+        walk_notice_exit(self, notice, ("invalid_input", "plan_not_awaiting"), backend=backend,
                          directory=engine.directory, expect_status="blocked")
         after = walk_exit(self, engine.directory, ("scope_extension", "initial_plan"), backend=backend,
                           expect_status="awaiting_approval")
         self.assertEqual((len(backend.calls), after["scope"]), (calls, ["src/**", "hello.py"]))
-        from harness.cli import status_summary
-        summary = status_summary(after)["scope_summary"]
-        self.assertEqual(summary["tasks"][0]["groups"], {".": [{"pattern": "hello.py", "in_scope": True}]})
-        self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"], "--approve-plan"])[0], 0)
+        self.assertEqual(after["stop"]["source"]["request_id"], run["stop"]["source"]["request_id"])
+        self.assertEqual(after["tasks"], [])
+        awaiting = cli_status(self, run["id"])
+        self.assertEqual(awaiting["pending_plan"], held["pending_plan"])
+        self.assertEqual(awaiting["scope_summary"]["tasks"][0]["groups"],
+                         {".": [{"pattern": "hello.py", "in_scope": True}]})
+        self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"], *approve_first_plan_args(self, engine.run["id"])])[0], 0)
         self.assertEqual(saved(engine)["status"], "completed")
 
     def test_large_non_ascii_gaps_keep_the_typed_hold_and_its_exits(self):
@@ -359,8 +412,10 @@ class InitialPlanHoldTests(RepoCase):
                 result["new_tasks"][0]["allowed_paths"] = ["hello.py", *paths]
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "首版计划"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", scope=["hello.py"], pause_after_plan=True)
+        assert_stop(self, caught.exception, "scope_extension", "initial_plan",
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         run = saved(engine)
         stop = run["stop"]
         self.assertEqual((stop["kind"], stop["reason"]), ("scope_extension", "initial_plan"))
@@ -391,15 +446,17 @@ class InitialPlanHoldTests(RepoCase):
         self.assertEqual(cli_status(self, after["id"])["scope"]["held"]["gaps"], {"greet": paths[len(suggested):]})
         self.assertEqual(run_cli(self, backend, ["resume", run["id"], "--scope=docs/**"])[0], 0)
         published = saved(engine)
-        self.assertEqual((published["status"], source_of(published, 0), len(backend.calls)),
+        self.assertEqual((published["status"], published["stop"]["source"]["dispatch_id"], len(backend.calls)),
                          ("awaiting_approval", source, calls))
-        self.assertEqual(published["tasks"][0]["allowed_paths"], ["hello.py", *paths])
+        self.assertEqual(published["tasks"], [])
+        published = approve_first_plan(self.engine(backend), published["id"], no_dispatch=True)
+        self.assertEqual((source_of(published, 0), published["tasks"][0]["allowed_paths"], len(backend.calls)),
+                         (source, ["hello.py", *paths], calls))
 
     def test_undeclared_scope_does_not_constrain_first_plan(self):
         run = self.engine(ScriptedBackend()).start("Implement greet", pause_after_plan=True)
         self.assertEqual((run["status"], run["scope"]), ("awaiting_approval", []))
-        from harness.cli import status_summary
-        summary = status_summary(run)
+        summary = cli_status(self, run["id"])
         self.assertEqual((summary["scope"]["declared"], summary["scope_summary"]["declared"]), (False, False))
         self.assertIn("note", summary["scope"])
         self.assertIsNone(summary["scope_summary"]["tasks"][0]["groups"]["."][0]["in_scope"])
@@ -453,7 +510,7 @@ class RejectRequestTests(HeldCase):
         self.assertEqual((record["request_id"], record["kind"], record["reason"], record["gaps"]),
                          (request_id, "revision", "Keep hello.py only", {"prepare": ["support.txt"]}))
         packet = decides(backend)[-1]["packet"]
-        self.assertEqual((packet["rejected_revision"]["request_id"], packet["rejected_revision"]["dispatch_id"]),
+        self.assertEqual((packet["rejected_proposals"][0]["request_id"], packet["rejected_proposals"][0]["dispatch_id"]),
                          (request_id, source))
         self.assertEqual(len(after["plan_history"]), 1)  # the rejected original never landed
         # Widening the boundary afterwards revives nothing.
@@ -462,17 +519,34 @@ class RejectRequestTests(HeldCase):
 
     def test_reject_held_initial_plan_replans_with_reason(self):
         def change(backend, kwargs, packet, result):
-            if trigger_kind(kwargs, packet) == "plan" and "rejected_revision" in packet:
+            if trigger_kind(kwargs, packet) == "plan" and "rejected_proposals" in packet:
                 result["new_tasks"][0]["allowed_paths"] = ["src/**"]
+                result["reason"] = "Use the declared src subtree"
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "首版计划"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", scope=["src/**"], pause_after_plan=True)
-        run = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_of(saved(engine)),
-                                                                                         "Plan inside src"))
-        self.assertEqual((run["status"], run["tasks"][0]["allowed_paths"]), ("awaiting_approval", ["src/**"]))
-        rejected = decides(backend)[-1]["packet"]["rejected_revision"]
-        self.assertEqual((rejected["kind"], rejected["reason"]), ("initial_plan", "Plan inside src"))
+        assert_stop(self, caught.exception, "scope_extension", "initial_plan",
+                    data={"gaps": {"greet": ["hello.py"]}},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
+        old_request = request_of(saved(engine))
+        run = self.engine(backend).resume(engine.run["id"],
+                                          reject_request=rejection(self, old_request, "Plan inside src"))
+        self.assertEqual((run["status"], run["tasks"], run["plan_history"]), ("awaiting_approval", [], []))
+        rejected = decides(backend)[-1]["packet"]["rejected_proposals"][0]
+        self.assertEqual((rejected["request_id"], rejected["kind"], rejected["reason"]),
+                         (old_request, "initial_plan", "Plan inside src"))
+
+        pending = cli_status(self, run["id"])["pending_plan"]
+        new_request = run["stop"]["source"]["request_id"]
+        self.assertNotEqual(new_request, old_request)
+        self.assertEqual((pending["request_id"], pending["approved"], pending["reason"]),
+                         (new_request, False, "Use the declared src subtree"))
+        self.assertEqual(pending["tasks"][0]["allowed_paths"], ["src/**"])
+        published = self.engine(backend).resume(run["id"], approve_plan=new_request, no_dispatch=True)
+        self.assertEqual(published["tasks"], pending["tasks"])
+        self.assertEqual(published["plan_approvals"], [new_request])
+        self.assertNotIn("pending_plan", cli_status(self, run["id"]))
 
     def test_unlanded_in_scope_proposal_can_be_rejected_and_unknown_cannot(self):
         engine, backend = self.held(implement_after_rejection())
@@ -493,7 +567,7 @@ class RejectRequestTests(HeldCase):
         calls = len(backend.calls)
         after = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_id))
         self.assertEqual(after["status"], "completed")
-        self.assertEqual(decides(backend)[-1]["packet"]["rejected_revision"]["request_id"], request_id)
+        self.assertEqual(decides(backend)[-1]["packet"]["rejected_proposals"][0]["request_id"], request_id)
         self.assertGreater(len(backend.calls), calls)
         self.assertEqual(len(after["plan_history"]), 1)
         self.assertIn("proposal_rejection", next(d for d in after["dispatches"] if d["id"] == source))
@@ -588,15 +662,19 @@ class AppendFieldsTests(HeldCase):
         command = {"cwd": ".", "argv": ["python3", "-c", "print('support')"]}
         backend = blocked_then(widen("support.txt", commands=[command]))
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "所需命令尚未授权"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), scope=["hello.py", "support.txt"])
+        assert_stop(self, caught.exception, "missing_commands", "selected_task", data={"missing": {"greet": [command]}},
+                    source={"task_id": "greet"})
         run = saved(engine)
         self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("missing_commands", "selected_task"))
         self.assertEqual(read_json(Path(run["plan_history"][1]["artifact"]))["candidate"], "retain")
         self.assertEqual(run["tasks"][0]["allowed_paths"], ["hello.py", "support.txt"])
         attempts = copy.deepcopy(run["attempts"])
-        with self.assertRaisesRegex(HarnessError, "所需命令尚未授权"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "missing_commands", "selected_task", data={"missing": {"greet": [command]}},
+                    source={"task_id": "greet"})
         self.assertEqual(saved(engine)["attempts"], attempts)
         self.config.data["permissions"]["worker_commands"].append(command)
         self.assertEqual(self.engine(backend).resume(engine.run["id"])["status"], "completed")
@@ -623,14 +701,16 @@ class MoreGuaranteesTests(RepoCase):
                 (Path(kwargs["cwd"]) / "extra.py").write_text("x = 1\n")
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), scope=["**"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "extra.py"}, source={"task_id": "greet"})
         run = saved(engine)
         worker = next(d for d in run["dispatches"] if d["role"] == "worker")
         self.assertEqual(worker["worker_receipt_consumed"], "scope_rejected")
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "越界"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], scope=["extra.py"])
+        assert_stop(self, caught.exception, "scope_violation", "candidate_outside_scope", data={"path": "extra.py"}, source={"task_id": "greet"})
         after = saved(engine)
         self.assertEqual((after["stop"]["kind"], after["stop"]["reason"], len(backend.calls)),
                          ("scope_violation", "candidate_outside_scope", calls))
@@ -643,8 +723,9 @@ class MoreGuaranteesTests(RepoCase):
         tasks = plan()
         tasks["tasks"][0]["allowed_paths"] = ["**"]
         engine = self.engine(ScriptedBackend(change))
-        with self.assertRaisesRegex(HarnessError, "受保护路径"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", tasks, scope=["**"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": ".codex/x"}, source={"task_id": "greet"})
         run = saved(engine)
         self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("scope_violation", "protected_path"))
 
@@ -730,8 +811,10 @@ class ProtectedAliasTests(RepoCase):
     def test_revision_appending_an_alias_is_invalid_and_publishes_no_revision(self):
         backend = blocked_then(widen(".Claude/**"))
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), scope=["**"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "commander"},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"], "task_id": "run"})
         run = saved(engine)
         self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("invalid_output", "redo_exhausted"))
         replans = [d for d in run["dispatches"] if (d["role"], d["kind"]) == ("commander", "decide")]
@@ -754,8 +837,9 @@ class ProtectedAliasTests(RepoCase):
         head = git.head(self.repo)
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "受保护路径"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", tasks, scope=["**"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": target}, source={"task_id": "greet"})
         run = saved(engine)
         self.assertEqual((run["stop"]["kind"], run["stop"]["reason"], run["stop"]["data"]["path"]),
                          ("scope_violation", "protected_path", target))
@@ -763,8 +847,9 @@ class ProtectedAliasTests(RepoCase):
         worker = next(d for d in run["dispatches"] if d["role"] == "worker")
         self.assertEqual(worker["worker_receipt_consumed"], "scope_rejected")
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "受保护路径"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "scope_violation", "protected_path", data={"path": target}, source={"task_id": "greet"})
         self.assertEqual((len(backend.calls), saved(engine)["accepted"]), (calls, {}))
 
     def test_double_star_candidate_writing_an_alias_is_refused_by_name(self):
@@ -932,19 +1017,22 @@ class ProtectedLinkTests(RepoCase):
 class AnswerValidityTests(HeldCase):
     def test_answer_survives_hold_and_rejection(self):
         def then(backend, packet, result):
-            if "rejected_revision" in packet:
+            if "rejected_proposals" in packet:
                 decided(result, "implement", selected_task="greet", instruction="Do it within hello.py")
             else:
                 new_task(backend, packet, result)
         engine, backend, reply = self.asked(then)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], operator_decision=reply)
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["support.txt"]}},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         held = saved(engine)
         answered = decides(backend)[-1]["packet"]["operator_answer"]
         run = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_of(held)))
         self.assertEqual(run["status"], "completed")
         last = decides(backend)[-1]["packet"]
-        self.assertEqual((last["operator_answer"], last["rejected_revision"]["request_id"]), (answered, request_of(held)))
+        self.assertEqual((last["operator_answer"], last["rejected_proposals"][0]["request_id"]), (answered, request_of(held)))
 
     def test_answer_survives_hold_until_scope_lands(self):
         state = {"revised": False}
@@ -957,11 +1045,16 @@ class AnswerValidityTests(HeldCase):
                 decided(result, "implement", selected_task="greet", instruction="Finish")
         backend = blocked_then(ask_then(then), blocked_workers=(1, 2))
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), scope=["hello.py"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required", data={"request_kind": "commander"},
+                    source={"task_id": "greet", "request_id": saved(engine)["decision_requests"][-1]["id"]})
         reply = answer(self, saved(engine)["decision_requests"][-1])
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], operator_decision=reply)
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"greet": ["support.txt"]}},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         self.assertIn("operator_answer", decides(backend)[-1]["packet"])  # the held call carried it
         run = self.engine(backend).resume(engine.run["id"], scope=["support.txt"])
         self.assertEqual(run["status"], "completed")
@@ -982,15 +1075,17 @@ class CombinedCommitTests(HeldCase):
         listing = lambda: sorted(p.name for p in decisions.rglob("*")) if decisions.exists() else []
         files = listing()
 
-        def three(run):
+        limits = self.raise_resume_limits({"context_chars": 130000})
+
+        def published(run):
             return ("support.txt" in run["scope"], bool(run["operator_decisions"]),
-                    extra in run["config_snapshot"]["permissions"]["worker_commands"])
+                    extra in run["adopted_config"]["worker_commands"], bool(run["limit_raises"]))
         with self.subTest(window="I4: before the prewrite"):
             resumed = self.engine(backend)
             crash, die = crash_point(resumed)
             with crash, patch.object(resumed.services.decisions, "commit_resume_inputs", side_effect=lambda *a, **k: die()), \
                     self.assertRaises(KeyboardInterrupt):
-                resumed.resume(engine.run["id"], operator_decision=reply, scope=["support.txt"])
+                resumed.resume(engine.run["id"], operator_decision=reply, scope=["support.txt"], **limits)
             self.assertEqual(((engine.directory / "state.json").read_bytes(), listing()), (before, files))
         with self.subTest(window="I5: prewritten, the save fails"):
             failing = self.engine(backend)
@@ -1001,29 +1096,31 @@ class CombinedCommitTests(HeldCase):
                     raise OSError("disk full")
                 return original(store, *args, **kwargs)
             with patch.object(RunStore, "commit", fail), self.assertRaises(OSError):
-                failing.resume(engine.run["id"], operator_decision=reply, scope=["support.txt"])
+                failing.resume(engine.run["id"], operator_decision=reply, scope=["support.txt"], **limits)
             old = read_json(engine.directory / "state.json")
-            self.assertEqual(three(failing.run), (False, False, False))  # memory restored to the old values
+            self.assertEqual(published(failing.run), (False, False, False, False))  # memory restored to the old values
             self.assertEqual((engine.directory / "state.json").read_bytes(), before)
             self.assertNotEqual(listing(), files)  # the prewritten answer is an orphan file
-            self.assertEqual(three(old), (False, False, False))
-        with self.subTest(window="a failed save restores the three values in memory"):
+            self.assertEqual(published(old), (False, False, False, False))
+        with self.subTest(window="a failed save restores all values in memory"):
             probe = self.engine(backend)
             probe.load_run(engine.run["id"])
             values, records = probe.services.decisions.prepare_operator_decisions(reply)
-            old = {key: probe.run[key] for key in ("operator_decisions", "scope", "config_snapshot")}
+            old = {key: probe.run[key] for key in ("operator_decisions", "scope", "adopted_config", "limit_raises")}
             with patch.object(RunStore, "commit", side_effect=OSError("disk full")), self.assertRaises(OSError):
                 probe.services.decisions.commit_resume_inputs(records, scope_added=["support.txt"],
-                                                              relaxed_config=self.config.data)
+                                                              adopted=self.config.adopted(),
+                                                              limit_raise={"sequence": 1, "dispatch_count": len(probe.run["dispatches"]),
+                                                                           "changes": [{"key": "context_chars", "old": 120000, "new": 130000}]})
             self.assertEqual({key: probe.run[key] for key in old}, old)
             self.assertTrue(all(probe.run[key] is old[key] for key in old))
         recorder, commits = commit_recorder()
         with recorder:
-            run = self.engine(backend).resume(engine.run["id"], operator_decision=reply, scope=["support.txt"])
+            run = self.engine(backend).resume(engine.run["id"], operator_decision=reply, scope=["support.txt"], **limits)
         self.assertEqual(run["status"], "completed")
         self.assertTrue(commits)
         for ledger in commits:
-            self.assertIn(three(ledger), ((False, False, False), (True, True, True)))
+            self.assertIn(published(ledger), ((False, False, False, False), (True, True, True, True)))
 
 
 # ---- T6-22: the field shape (a directory boundary) ----------------------------------------------------
@@ -1065,7 +1162,7 @@ class ScopeSummaryTests(HeldCase):
     def test_summary_and_held_view_are_read_only_and_bounded(self):
         tasks = [{"id": f"t{i}", "allowed_paths": [f"d{i}/f{j}.py" for j in range(100)] + ["top.py", "lib/*.py"]}
                  for i in range(6)]
-        summary = boundary.summary({"scope": ["d0/**"], "tasks": tasks})
+        summary = boundary.summary({"scope": ["d0/**"]}, tasks)
         listed = sum(len(rows) for task in summary["tasks"] for rows in task["groups"].values())
         self.assertEqual((listed, summary["patterns_omitted"]), (512, 6 * 102 - 512))
         first = summary["tasks"][0]
@@ -1073,7 +1170,7 @@ class ScopeSummaryTests(HeldCase):
         self.assertEqual(sorted(first["groups"]), [".", "d0", "lib"])
         self.assertTrue(all(row["in_scope"] for row in first["groups"]["d0"]))
         self.assertFalse(first["groups"]["."][0]["in_scope"])
-        self.assertIsNone(boundary.summary({"scope": [], "tasks": tasks[:1]})["tasks"][0]["groups"]["."][0]["in_scope"])
+        self.assertIsNone(boundary.summary({"scope": []}, tasks[:1])["tasks"][0]["groups"]["."][0]["in_scope"])
         engine, _ = self.held(lambda b, p, r: new_task(b, p, r, path="tests/*.py"))
         before = files(engine.directory)
         held = cli_status(self, engine.run["id"])["scope"]["held"]
@@ -1250,14 +1347,18 @@ class HeldObservationTests(HeldCase):
             self.assertIn("held", detail()["scope"])
             self.assertEqual(reads, ["returned-result.json", "returned-result.json"])
             reads.clear()
-            for changes, field in (
-                ({"dispatches": None}, "尝试计数字段"),
-                ({"accepted": []}, " accepted 字段"),
-                ({"dispatches": None, "accepted": []}, " accepted 字段"),
+            write_json(path, {**run, "dispatches": None})
+            for summary in (self.cli_output("status", run_id), detail()):
+                self.assertIn("unavailable", summary["budgets"])
+                self.assertNotIn("held", summary["scope"])
+            self.assertEqual(reads, [])
+            for changes in (
+                {"accepted": []},
+                {"dispatches": None, "accepted": []},
             ):
                 with self.subTest(changes=changes):
                     write_json(path, {**run, **changes})
-                    expected = f"运行台账{field}无效；使用 status --full 查看原始内容"
+                    expected = "运行台账 accepted 字段无效；使用 status --full 查看原始内容"
                     code, errors = run_cli(self, None, ["status", run_id])
                     self.assertEqual(code, 1, errors)
                     self.assertIn(f"harness: {expected}", errors.splitlines())
@@ -1322,26 +1423,39 @@ class ClassificationTests(HeldCase):
         source = saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]
         self.tighten()
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])  # a replay checks the boundary before capacity
-        with self.assertRaisesRegex(HarnessError, "提案保留"):
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["support.txt"]}},
+                    source={"dispatch_id": source})
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], scope=["support.txt"])
+        assert_stop(self, caught.exception, "budget", "proposal_capacity",
+                    data={"limit_key": "context_chars", "limit": self.config.data["runtime"]["context_chars"]},
+                    source={"dispatch_id": source})
         run = saved(engine)
         self.assertEqual((run["stop"]["kind"], run["stop"]["reason"]), ("budget", "proposal_capacity"))
         self.assertEqual((len(backend.calls), run["commander_receipts"][DECIDE_KEY]["dispatch_id"]), (calls, source))
         self.assertEqual((receipt_entry(run)["status"], invalid_entries(run)), ("completed", []))
-        self.config.data["runtime"]["context_chars"] += 30000
-        after = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
-                          expect_status="completed")
+        landed = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend,
+                           expect_status="blocked", expect_code=3)
+        self.assertEqual((source_of(landed, 1), invalid_entries(landed)), (source, []))
+        self.assertEqual(landed["stop"]["data"]["scope"], "dispatch")
+        after = self.engine(backend).resume(run["id"], **self.raise_resume_limits(
+            {"context_chars": self.config.data["runtime"]["context_chars"] + 30000}))
+        self.assertEqual(after["status"], "completed")
         self.assertEqual((source_of(after, 1), invalid_entries(after)), (source, []))
 
     def test_replay_failure_does_not_demote_a_judged_original(self):
         engine, backend = self.held()
+        receipt = saved(engine)["commander_receipts"][DECIDE_KEY]
         hello = engine.worktree / "hello.py"
         before = hello.read_bytes() if hello.exists() else None
         hello.write_text("changed during hold\n")
-        with self.assertRaisesRegex(HarnessError, "修改了代码/HEAD"):
+        with self.assertRaises(HarnessError) as changed:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, changed.exception, "workspace_mismatch", "candidate_changed",
+                    source={"dispatch_id": receipt["dispatch_id"]})
         run = saved(engine)
         self.assertEqual((run["stop"]["reason"], receipt_entry(run)["status"]), ("candidate_changed", "completed"))
         self.assertIn("error", receipt_entry(run))
@@ -1352,10 +1466,11 @@ class ClassificationTests(HeldCase):
 
     def test_first_plan_prewritten_then_first_declaration_then_reject_then_new_plan(self):
         def change(backend, kwargs, packet, result):
-            if trigger_kind(kwargs, packet) == "plan" and "rejected_revision" in packet:
+            if trigger_kind(kwargs, packet) == "plan" and "rejected_proposals" in packet:
                 result["new_tasks"][0]["allowed_paths"] = ["src/**"]
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
+        pending = engine.start("Implement greet", pause_after_plan=True)
         crash, die = crash_point(engine)
         original = engine.services.planning.write_plan
 
@@ -1364,26 +1479,35 @@ class ClassificationTests(HeldCase):
             die()
         with crash, patch.object(engine.services.planning, "write_plan", side_effect=write_then_die), \
                 self.assertRaises(KeyboardInterrupt):
-            engine.start("Implement greet", pause_after_plan=True)
+            approve_first_plan(engine, pending["id"], no_dispatch=True)
         orphan = engine.directory / "plans" / "revision-0.json"
         prewritten = orphan.read_bytes()
         self.assertEqual(saved(engine)["tasks"], [])
-        with self.assertRaisesRegex(HarnessError, "首版计划.*无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], scope=["src/**"])
+        assert_stop(self, caught.exception, "scope_extension", "initial_plan",
+                    data={"gaps": {"greet": ["hello.py"]}},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         held = saved(engine)
         run = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_of(held), "Plan in src"))
-        self.assertEqual((run["status"], run["tasks"][0]["allowed_paths"]), ("awaiting_approval", ["src/**"]))
+        self.assertEqual((run["status"], run["tasks"]), ("awaiting_approval", []))
+        self.assertFalse(orphan.exists())
         archived = list((engine.directory / "plans" / "rejected").glob("*.json"))
         self.assertEqual([path.read_bytes() for path in archived], [prewritten])
-        self.assertNotEqual(source_of(run, 0), held["commander_receipts"][DECIDE_KEY]["dispatch_id"])
+        replanned = self.engine(backend).resume(
+            run["id"], approve_plan=run["stop"]["source"]["request_id"], no_dispatch=True)
+        self.assertEqual(replanned["tasks"][0]["allowed_paths"], ["src/**"])
+        self.assertNotEqual(source_of(replanned, 0), held["commander_receipts"][DECIDE_KEY]["dispatch_id"])
 
     def test_supplied_plan_recovery_rechecks_the_boundary(self):
         engine = self.engine()
         crash, fired = crash_after_save(engine, lambda run: bool(run["worktree_binding"]) and not run["tasks"])
         with crash, self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", plan())
-        with self.assertRaisesRegex(HarnessError, "供给的首版计划越出"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine().resume(engine.run["id"], scope=["src/**"])
+        assert_stop(self, caught.exception, "scope_extension", "supplied_plan",
+                    data={"gaps": {"greet": ["hello.py"]}})
         run = saved(engine)
         self.assertEqual((run["stop"]["reason"], run["tasks"], run["stop"]["data"]["suggested_scope"]),
                          ("supplied_plan", [], ["hello.py"]))
@@ -1417,15 +1541,18 @@ class ClassificationTests(HeldCase):
     def test_capacity_stopped_proposal_can_be_rejected(self):
         engine, backend = self.capacity_tight()
         self.tighten()
-        with self.assertRaisesRegex(HarnessError, "提案保留"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], scope=["support.txt"])
+        assert_stop(self, caught.exception, "budget", "proposal_capacity",
+                    data={"limit_key": "context_chars", "limit": self.config.data["runtime"]["context_chars"]},
+                    source={"dispatch_id": saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]})
         run = saved(engine)
         calls = len(backend.calls)
         after = walk_exit(self, engine.directory, ("budget", "proposal_capacity"), backend=backend, choose=1,
                           fill={"FILE": rejection(self, request_of(run), "Too large; split it")}, expect_status="completed")
         self.assertEqual(len([d for d in after["dispatches"] if "proposal_rejection" in d]), 1)
         later = [c for c in backend.calls[calls:] if c["role"] == "commander"]
-        self.assertEqual(later[0]["packet"]["rejected_revision"]["request_id"], request_of(run))
+        self.assertEqual(later[0]["packet"]["rejected_proposals"][0]["request_id"], request_of(run))
 
 
 # ---- T6-27, T6-28: suggested scope ------------------------------------------------------------------
@@ -1489,8 +1616,10 @@ class JudgmentWindowTests(HeldCase):
         self.assertNotEqual(receipt_entry(run)["status"], "completed")
         self.tighten()
         calls = len(decides(backend))
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "commander"},
+                    source={"dispatch_id": saved(engine)["dispatches"][-1]["id"], "task_id": "run"})
         after = saved(engine)
         first = next(d for d in after["dispatches"] if d["id"] == bound)
         redo = [d for d in after["dispatches"] if d.get("retry_of") == bound]
@@ -1564,18 +1693,26 @@ class CrashWindowTests(HeldCase):
         self.assertEqual((saved(engine)["tasks"], (engine.directory / "plans").exists()), ([], False))
         calls, request_id = len(backend.calls), request_of(saved(engine))
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "首版计划"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "scope_extension", "initial_plan",
+                        data={"gaps": {"greet": ["hello.py"]}},
+                        source={"request_id": request_id})
             run = saved(engine)
             self.assertEqual((run["stop"]["reason"], run["stop"]["source"]["request_id"], len(backend.calls)),
                              ("initial_plan", request_id, calls))
         raw = (engine.directory / "state.json").read_bytes()
-        with self.assertRaisesRegex(HarnessError, "首版计划尚未发布"):
-            self.engine(backend).resume(engine.run["id"], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(backend), engine.run["id"])
+        self.assertEqual((caught.exception.stop["kind"], caught.exception.stop["reason"]),
+                         ("invalid_input", "plan_not_awaiting"))
         self.assertEqual((engine.directory / "state.json").read_bytes(), raw)
         source = saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]
         run = self.engine(backend).resume(engine.run["id"], scope=["hello.py"])
-        self.assertEqual((run["status"], source_of(run, 0), len(backend.calls)), ("awaiting_approval", source, calls))
+        self.assertEqual((run["status"], run["stop"]["source"]["dispatch_id"], len(backend.calls)),
+                         ("awaiting_approval", source, calls))
+        published = approve_first_plan(self.engine(backend), run["id"], no_dispatch=True)
+        self.assertEqual((source_of(published, 0), len(backend.calls)), (source, calls))
 
     def test_i2_widened_then_crash_before_replay_lands_the_same_original(self):
         engine, backend = self.held()
@@ -1607,13 +1744,14 @@ class CrashWindowTests(HeldCase):
     def test_i3_first_plan_file_written_before_the_save_is_reused(self):
         backend = ScriptedBackend()
         engine = self.engine(backend)
+        pending = engine.start("Implement greet", scope=["hello.py"], pause_after_plan=True)
+        source = pending["commander_receipts"][DECIDE_KEY]["dispatch_id"]
         crash, wrapped = self.write_plan_then_die(engine, lambda revision: revision == 0)
         with crash, wrapped, self.assertRaises(KeyboardInterrupt):
-            engine.start("Implement greet", scope=["hello.py"], pause_after_plan=True)
-        source = saved(engine)["commander_receipts"][DECIDE_KEY]["dispatch_id"]
+            approve_first_plan(engine, pending["id"], no_dispatch=True)
         calls = len(backend.calls)
-        run = self.engine(backend).resume(engine.run["id"])
-        self.assertEqual((run["status"], source_of(run, 0), len(backend.calls)), ("awaiting_approval", source, calls))
+        run = self.engine(backend).resume(engine.run["id"], no_dispatch=True)
+        self.assertEqual((run["status"], source_of(run, 0), len(backend.calls)), ("paused", source, calls))
 
     def test_i6_answer_scope_and_relaxation_saved_then_crash_before_scheduling(self):
         """Code-6 review suggestion: die right after the one save of the three inputs; a plain resume goes on."""
@@ -1633,7 +1771,7 @@ class CrashWindowTests(HeldCase):
         self.assertTrue(fired["fired"])
         run = saved(engine)
         self.assertEqual(("support.txt" in run["scope"], len(run["operator_decisions"]),
-                          self.COMMAND in run["config_snapshot"]["permissions"]["worker_commands"]), (True, 1, True))
+                          self.COMMAND in run["adopted_config"]["worker_commands"]), (True, 1, True))
         self.assertEqual(len(decides(backend)), calls)  # nothing was scheduled before the death
         after = self.engine(backend).resume(engine.run["id"])
         self.assertEqual(after["status"], "completed")
@@ -1659,14 +1797,17 @@ class CrashWindowTests(HeldCase):
             resumed.resume(engine.run["id"], reject_request=rejection(self, request_id, "First reason"))
         self.assertEqual(len(list((engine.directory / "proposal-rejections").glob("*.json"))), 1)
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])  # still held, no model call
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["support.txt"]}},
+                    source={"request_id": request_id})
         self.assertEqual(len(backend.calls), calls)
         calls = len(decides(backend))
         run = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_id, "Second reason"))
         self.assertEqual(run["status"], "completed")
         self.assertEqual(len(list((engine.directory / "proposal-rejections").glob("*.json"))), 2)
-        self.assertEqual(decides(backend)[calls]["packet"]["rejected_revision"]["reason"], "Second reason")
+        self.assertEqual(decides(backend)[calls]["packet"]["rejected_proposals"][0]["reason"], "Second reason")
 
     def test_i7a_prewritten_plan_archived_then_crash(self):
         engine, backend, orphan = self.prewritten_and_kept()
@@ -1687,14 +1828,17 @@ class CrashWindowTests(HeldCase):
             resumed.resume(engine.run["id"], reject_request=rejection(self, request_id))
         self.assertFalse(orphan.exists())
         self.assertIn(DECIDE_KEY, saved(engine)["commander_receipts"])
-        with self.assertRaisesRegex(HarnessError, "提案保留"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])  # still kept
+        assert_stop(self, caught.exception, "budget", "proposal_capacity",
+                    data={"limit_key": "context_chars", "limit": self.config.data["runtime"]["context_chars"]},
+                    source={"dispatch_id": source, "request_id": request_id})
         calls = len(decides(backend))
         after = self.engine(backend).resume(engine.run["id"], reject_request=rejection(self, request_id))
         self.assertEqual(after["status"], "completed")
         self.assertEqual([p.read_bytes() for p in (engine.directory / "plans" / "rejected").glob("*.json")], [prewritten])
         self.assertIn("proposal_rejection", next(d for d in after["dispatches"] if d["id"] == source))
-        self.assertEqual(decides(backend)[calls]["packet"]["rejected_revision"]["request_id"], request_id)
+        self.assertEqual(decides(backend)[calls]["packet"]["rejected_proposals"][0]["request_id"], request_id)
         self.assertNotIn(source, sources(after))
 
     def test_i7_prime_rejection_saved_then_crash_never_revives(self):
@@ -1709,7 +1853,7 @@ class CrashWindowTests(HeldCase):
         calls = len(decides(backend))
         after = self.engine(backend).resume(engine.run["id"], scope=["support.txt"])
         self.assertEqual(after["status"], "completed")
-        self.assertEqual(decides(backend)[calls]["packet"]["rejected_revision"]["dispatch_id"], source)
+        self.assertEqual(decides(backend)[calls]["packet"]["rejected_proposals"][0]["dispatch_id"], source)
         self.assertNotIn(source, sources(after))
 
     def test_i8_partial_widening_keeps_the_rest_held(self):
@@ -1722,8 +1866,11 @@ class CrashWindowTests(HeldCase):
         request_id = request_of(saved(engine))
         self.assertEqual(saved(engine)["stop"]["data"]["gaps"], {"prepare": ["a.txt", "b.txt"]})
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "无法证明"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"], scope=["a.txt"])
+        assert_stop(self, caught.exception, "scope_extension", "revision",
+                    data={"gaps": {"prepare": ["b.txt"]}},
+                    source={"request_id": request_id})
         run = saved(engine)
         self.assertEqual((run["stop"]["data"]["gaps"], run["stop"]["source"]["request_id"], len(backend.calls)),
                          ({"prepare": ["b.txt"]}, request_id, calls))

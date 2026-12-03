@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -41,10 +41,12 @@ class CheckpointContextTests(RepoCase):
     def test_sixteen_checkpoints_across_three_attempts_fit_actual_prompts(self):
         backend = self.backend(16, blocked_attempts=2)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Implement greet', read_json(ROOT / 'examples' / 'plan.json'))
-        with self.assertRaisesRegex(HarnessError, '环境受阻'):
+        assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, 'environment', 'worker_blocked', source={'task_id': 'greet'})
         result = self.engine(backend).resume(engine.run['id'])
         self.assertEqual(result['status'], 'completed')
         workers = [c for c in backend.calls if c['role'] == 'worker']

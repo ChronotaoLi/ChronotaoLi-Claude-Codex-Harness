@@ -50,7 +50,7 @@ class DispatchProcessOutcomeTests(RepoCase):
 
     def test_cleanup_observation_failure_does_not_replace_timeout(self):
         backend, _ = self.backend()
-        self.config.data['runtime']['agent_timeout_seconds'] = .1
+        self.config.data['runtime']['agent_timeout_seconds'] = 1
         engine = self.engine(backend)
         original = os.killpg
         def denied(pgid, sig):

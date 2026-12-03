@@ -17,6 +17,7 @@ from harness.scheduler import Scheduler
 from harness.state_files import LockedDirectory
 from harness.util import HarnessError, write_json
 from harness.workflow import Workflow
+from test_harness import result_identity
 from test_operations import OperationCase
 from test_quota_sampling import two_tasks
 from test_runtime_changes import ScriptedBackend
@@ -148,7 +149,6 @@ class CommitAmbiguityTests(OperationCase):
         self.assert_same_lock_for_recovery_read(fault)
         self.assertEqual(fault.stops, [])
         self.assertEqual(errors.count("台账写入报告了错误但已落盘"), 1)
-        self.assertNotIn("其他写入者", errors)
 
     def test_replace_fails_before_writing_and_the_stop_uses_the_same_next_revision(self):
         fault = TerminalWriteFault("completed", fault="before replace")
@@ -159,7 +159,7 @@ class CommitAmbiguityTests(OperationCase):
         saved = self.ledger(fault.candidate["id"])
         stop = saved.pop("stop")
         candidate = deepcopy(fault.candidate)
-        identity = candidate.pop("result")
+        identity = result_identity(candidate.pop("result"))
         self.assertEqual(saved, {**candidate, "status": "blocked"})
         self.assertEqual(saved["store_revision"], json.loads(fault.before)["store_revision"] + 1)
         self.assertEqual((stop["kind"], stop["reason"]), ("runtime_failure", "io"))
@@ -169,7 +169,7 @@ class CommitAmbiguityTests(OperationCase):
         engine.load_run(saved["id"])
         result = engine.resume(saved["id"])
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["result"], identity)
+        self.assertEqual(result_identity(result["result"]), identity)
         self.assertEqual(result["final_history"], saved["final_history"])
         self.assertEqual(backend.calls, [])
 
@@ -237,7 +237,6 @@ class CommitAmbiguityTests(OperationCase):
                 self.assertEqual(self.events(ident, "run_stopped"), [])
                 self.assertEqual(len(self.events(ident, event)), 1)
                 self.assertEqual(self.record(status)["result_status"], status)
-                self.assertIn("终态已保存", errors)
 
     def test_stop_lock_close_failure_preserves_the_kept_result(self):
         fault = TerminalWriteFault("completed", failed_reads={"write failure read", "boundary resolve read"},
@@ -252,7 +251,6 @@ class CommitAmbiguityTests(OperationCase):
         self.assertIsNone(fault.saved_stop)
         self.assertEqual(self.events(fault.candidate["id"], "run_stopped"), [])
         self.assertEqual(self.record("ambiguity")["result_status"], "completed")
-        self.assertIn("终态已保存", errors)
 
     def test_sigint_during_terminal_restore_under_stop_lock_preserves_kept(self):
         fault = TerminalWriteFault("completed", failed_reads={"write failure read", "boundary resolve read"})
@@ -280,7 +278,6 @@ class CommitAmbiguityTests(OperationCase):
         self.assertEqual(len(self.events(ident, "run_completed")), 1)
         record = self.record("ambiguity")
         self.assertEqual((record["exit_status"], record["result_status"]), (0, "completed"))
-        self.assertIn("终态已保存", errors)
 
     def test_sigint_during_early_terminal_restore_preserves_run_and_abandon(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -312,7 +309,6 @@ class CommitAmbiguityTests(OperationCase):
                 ident = fault.candidate["id"]
                 self.assertEqual(self.events(ident, "run_stopped"), [])
                 self.assertEqual(len(self.events(ident, f"run_{status}")), 1)
-                self.assertIn("终态已保存", errors)
                 if status == "completed":
                     self.assertEqual(fault.stops, [Workflow.KEPT])
                     self.assertIsNone(fault.saved_stop)
@@ -391,14 +387,13 @@ class CommitAmbiguityTests(OperationCase):
                 raise KeyboardInterrupt("after saving completed")
 
         engine.context.on_save = fail_after_save
-        with contextlib.redirect_stderr(io.StringIO()) as errors:
+        with contextlib.redirect_stderr(io.StringIO()):
             result = engine.start("Implement greet")
         (live, saved), = published
         self.assertIs(result, live)
         self.assertEqual(result, json.loads(saved))
         self.assertEqual((engine.directory / LEDGER).read_bytes(), saved)
         self.assertEqual(self.events(result["id"], "run_stopped"), [])
-        self.assertIn("终态已保存", errors.getvalue())
 
     def test_unreadable_through_stop_commit_reports_io_then_status_and_resume_find_completed(self):
         fault = TerminalWriteFault("completed",

@@ -11,7 +11,7 @@ from harness.task_lifecycle import TaskLifecycle
 from harness.util import EvidenceError, HarnessError, read_json, write_json
 import test_review_batches as batches  # by module: its TestCases imported by name would be collected again here
 from test_engine_repairs import RecordingBackend
-from test_harness import RepoCase, ROOT, crash_after_save, review_bound, walk_exit
+from test_harness import RepoCase, ROOT, crash_after_save, review_bound, walk_exit, approve_first_plan, assert_stop
 from test_provider_failures import FifoWatchdog
 from test_runtime_changes import finding, invalid_rejection, revised, set_review, trigger_kind
 from test_review_conflicts import accept_conflict
@@ -87,7 +87,7 @@ class InvalidReviewRecoveryTests(RepoCase):
         self.assertEqual(sum(call["role"] == "worker" for call in backend.calls), 1)
         reviews = [call for call in backend.calls if call["kind"] == "review"]
         self.assertEqual(reviews[1]["packet"]["previous_invalid"]["dispatch_id"], invalid["id"])
-        self.assertEqual(reviews[1]["packet"]["prior_reviews"], [])
+        self.assertNotIn("latest_prior_review", reviews[1]["packet"])
         self.assertEqual(result["agent_dispatches"], len(backend.requests))
         self.assertEqual(engine.memory.search("unapproved"), [])
 
@@ -207,7 +207,7 @@ class InvalidReviewRecoveryTests(RepoCase):
         self.assertEqual(record["artifact_digest"], receipt["artifact_digest"])
         self.assertEqual(len(record["review"]["findings"]), 1)
         worker = [c for c in backend.calls if c["role"] == "worker"][1]
-        self.assertEqual(worker["packet"]["prior_reviews"][0]["review"]["findings"], record["review"]["findings"])
+        self.assertEqual(worker["packet"]["latest_prior_review"]["review"]["findings"], record["review"]["findings"])
         # The kept original fails the contract: its finding is evidence only, never a row to repair.
         self.assertEqual(worker["packet"].get("required_findings"), [])
 
@@ -218,8 +218,10 @@ class InvalidReviewRecoveryTests(RepoCase):
         with (engine.worktree / "hello.py").open("a") as output:
             output.write("# Candidate changed\n")
         calls = copy.deepcopy(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "审阅原始结果已改变"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"artifact": receipt["artifact"], "dispatch_id": receipt["dispatch_id"]})
         self.assertEqual(backend.calls, calls)
         self.assertEqual(git.head(engine.worktree), engine.run["expected_head"])
 
@@ -385,6 +387,7 @@ class InvalidReviewRecoveryTests(RepoCase):
         engine.start("Implement greet", self.plan(), pause_after_plan=True)
         engine.run["schema_version"] = 5
         engine.context.save()
-        with self.assertRaisesRegex(HarnessError, "台账版本 5 不支持"):
-            self.engine(backend).resume(engine.run["id"], approve_plan=True)
+        with self.assertRaises(HarnessError) as caught:
+            approve_first_plan(self.engine(backend), engine.run["id"])
+        assert_stop(self, caught.exception, "unsupported_ledger", "ledger_version", data={"schema_version": 5})
         self.assertEqual(backend.calls, [])

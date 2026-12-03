@@ -33,8 +33,8 @@ class PermissionDiagnosticsTests(unittest.TestCase):
         self.assertIn('Read', result['native_read_tools'])
         self.assertIn('harness.file_sha256', result['readonly_file_tools'])
         # Every broker tool a worker can be given is named, deletion included.
-        from harness.command_server import DELETE_TOOL, TOOLS
-        for tool in TOOLS + [DELETE_TOOL]:
+        from harness.command_server import DELETE_LINES_TOOL, DELETE_TOOL, TOOLS
+        for tool in TOOLS + [DELETE_TOOL, DELETE_LINES_TOOL]:
             self.assertIn('harness_commands.' + tool['name'], result['command_broker'])
         self.assertEqual(config.data, original)
         for other in (['python3'], ['python3', '-m', 'unittest', '-v'], ['sh', '-c', 'python3 -m unittest']):
@@ -229,7 +229,7 @@ class PermissionDiagnosticsCliTests(RepoCase):
         self.assertEqual([item['tool_id'] for item in report['provider_denials']], ['json_tool'])
 
     def test_other_ledger_versions_are_refused_before_any_evidence_is_read(self):
-        for version, shown in ((None, '缺失或无效'), (str(RUN_SCHEMA_VERSION), '缺失或无效'), (19, ' 19 '), (17, ' 17 ')):
+        for version in (None, str(RUN_SCHEMA_VERSION), 19, 17):
             with self.subTest(version=version):
                 shutil.rmtree(self.repo / '.harness', ignore_errors=True)
                 fields = {} if version is None else {'schema_version': version}
@@ -242,6 +242,10 @@ class PermissionDiagnosticsCliTests(RepoCase):
                     code = cli.main(['--config', str(ROOT / 'harness.toml'), '--repo', str(self.repo),
                                      'permission-diagnostics', self.RUN, self.DISPATCH])
                 self.assertEqual((code, output.getvalue()), (2, ''))  # an unsupported ledger is an input refusal
-                self.assertIn(f'台账版本{shown}', errors.getvalue())
-                self.assertIn(f'不支持（当前版本 {RUN_SCHEMA_VERSION}）', errors.getvalue())
+                stop = cli_notice(errors.getvalue())
+                data = {'supported': RUN_SCHEMA_VERSION}
+                if type(version) is int:
+                    data['schema_version'] = version
+                self.assertEqual((stop['kind'], stop['reason'], stop['data']),
+                                 ('unsupported_ledger', 'ledger_version', data))
                 self.assertEqual(path.read_bytes(), before)

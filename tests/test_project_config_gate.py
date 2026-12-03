@@ -24,7 +24,7 @@ from harness.adapters import DemoBackend
 from harness.config import Config
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase, cli_notice, scratch, write_project_config
+from test_harness import ROOT, RepoCase, cli_notice, scratch, write_project_config, approve_first_plan_args
 
 PLAN = ROOT / "examples" / "plan.json"
 OPERATOR = ROOT / "harness.toml"
@@ -142,7 +142,7 @@ class MissingProjectFileTests(GateCase):
         self.assertEqual((self.engines, self.backend.calls, self.quota_calls.all()), ([], calls, probes))
         # The refusal changed nothing a later resume depends on: with the file in place it continues.
         write_project_config(self.repo, self.config.data["verification"]["commands"])
-        code, _, errors = self.invoke("resume", run_id, "--approve-plan")
+        code, _, errors = self.invoke("resume", run_id, *approve_first_plan_args(self, run_id))
         self.assertEqual(code, 0, errors)
         self.assertEqual(read_json(ledger)["status"], "completed")
 

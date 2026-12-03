@@ -52,9 +52,7 @@ class RegistryGuard(unittest.TestCase):
         expected = {"evidence": 1, "workspace_mismatch": 1, "scope_violation": 1, "runtime_failure": 1,
                     "unclassified": 1, "interrupted": 130, "plan_approval": 0, "invalid_input": 2,
                     "config_mismatch": 2, "unsupported_ledger": 2}
-        # 53 from step 4, four provider types from step 5, six scope boundary types from step 6,
-        # one transport failure type, one configuration file type, one special file type
-        self.assertEqual(len(stops.REGISTRY), 67)
+        self.assertEqual(len(stops.REGISTRY), 72)
         for (kind, reason), entry in stops.REGISTRY.items():
             with self.subTest(row=(kind, reason)):
                 self.assertEqual(entry["exit_code"], expected.get(kind, 3))
@@ -69,7 +67,8 @@ class RegistryGuard(unittest.TestCase):
 
 # ---- G6: no runtime code reads the ledger's stop ------------------------------------------
 WRITERS = {("workflow.py", "stop"), ("scheduler.py", "_execute_until_terminal"), ("cli.py", "status_summary")}
-DELETERS = {("scheduler.py", "_execute_until_terminal"), ("run_lifecycle.py", "abandon_locked")}
+DELETERS = {("scheduler.py", "_execute_until_terminal"), ("run_lifecycle.py", "abandon_locked"),
+            ("planning.py", "record_plan"), ("planning.py", "record_proposal_rejection")}
 OUTPUT_KEYS = {("cli.py", "stop_notice"), ("operations.py", "create"), ("task_constraints.py", "publish")}
 READERS = {("observe.py", "_operation_summary")}  # projections and records only
 WRITTEN_LEAVE_ERROR_ASSIGNMENT = ast.dump(ast.parse("""
@@ -189,11 +188,17 @@ class StopLiteralGuard(unittest.TestCase):
                 self.assertTrue(stop_violations(stop_literals(module, text)), name)
 
         source = (ROOT / "harness" / "watch_cli.py").read_text(encoding="utf-8")
-        marker = "                encoded = "
+        loop = next(node for node in ast.walk(ast.parse(source))
+                    if isinstance(node, ast.FunctionDef) and node.name == "snapshot_loop")
+        snapshot = next(node for node in ast.walk(loop) if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == "snapshot" for target in node.targets))
+        lines = source.splitlines(keepends=True)
+        index = snapshot.lineno - 1
+        indent = lines[index][:snapshot.col_offset]
         for statement, role in (("run.get('stop')", "read"), ("run['stop'] = None", "write"),
                                 ("del run['stop']", "delete"), ("other = {'stop': None}", "output")):
             with self.subTest(statement=statement):
-                changed = source.replace(marker, f"                {statement}\n{marker}", 1)
+                changed = "".join([*lines[:index], f"{indent}{statement}\n", *lines[index:]])
                 self.assertEqual([(module, function, use) for module, function, use, _ in
                                   stop_violations(stop_literals("watch_cli.py", changed))],
                                  [("watch_cli.py", "snapshot_loop", role)])
@@ -236,10 +241,14 @@ class DegradedStops(unittest.TestCase):
                 if not required:
                     continue
                 with self.subTest(row=key, flags=data):
-                    value = stops.make(*key, data=dict(data), source={name: "not an id!" for name in required})
+                    source = {name: "d1" for name in required if name in entry["source"]}
+                    fields = dict(data)
+                    if "limit_key" in required:
+                        fields.update(stops.limit_data("max_agent_dispatches", 1, "next", 2))
+                    value = stops.make(*key, data=dict(data))
                     stops.validate(value)
                     self.assertEqual((value["kind"], value["data"]["error_type"]), ("unclassified", "IncompleteStop"))
-                    good = stops.make(*key, data=dict(data), source={name: "d1" for name in required})
+                    good = stops.make(*key, data=fields, source=source)
                     self.assertEqual((good["kind"], good["reason"]), key)
                     self.assertEqual(len(stops.project(good, "run_x")["exits"]),
                                      len(list(stops.active_exits(entry, good["data"]))))
@@ -308,7 +317,8 @@ class ProcessMatrix(unittest.TestCase):
     """The commander/reviewer call boundary; a worker's failure is typed by its judgment (spec-5 2.7)."""
     def kind(self, error, job=Path("/nonexistent/job")):
         value = invocation_stop(error, job=job, role="commander", provider="claude", dispatch_id="d1",
-                                task_id="t1", timeout=600)
+                                task_id="t1", call_limits={"agent_timeout_seconds": 600, "claude_max_turns": 20,
+                                                           "verify_timeout_seconds": 30})
         return value["kind"] + "/" + value["reason"]
 
     def test_each_cell(self):
@@ -981,8 +991,10 @@ class PreflightRefusals(RepoCase):
         write_json(stale, {"request_id": "proposal_" + "0" * 64, "reason": "Not this proposal."})
         write_json(current, {"request_id": proposal_request_id(held, held["commander_receipts"]["commander:decide:run"]),
                              "reason": "Not this proposal."})
-        self.check(backend, engine, ["--approve-plan"], ("invalid_input", "plan_unpublished"), 2)
-        self.check(backend, engine, ["--approve-plan", "--scope", "hello.py"], ("invalid_input", "plan_unpublished"), 2)
+        self.check(backend, engine, ["--approve-plan", held["stop"]["source"]["request_id"]],
+                   ("invalid_input", "plan_not_awaiting"), 2)
+        self.check(backend, engine, ["--approve-plan", held["stop"]["source"]["request_id"], "--scope", "hello.py"],
+                   ("invalid_input", "incompatible_options"), 2)
         self.check(backend, engine, ["--reject-request", str(stale)], ("invalid_input", "stale_request"), 2)
         (engine.worktree / "hello.py").write_text("changed while held\n")
         self.check(backend, engine, ["--reject-request", str(current)], ("workspace_mismatch", "candidate_changed"), 1)
@@ -1005,16 +1017,18 @@ class PreflightRefusals(RepoCase):
 # ---- G10 and the stop tripwire see the approval publication and prepare-run -------------------------
 class GuardCoverage(DecideCase):
     def test_g10_sees_a_plan_awaiting_approval_published_over_a_load_failure(self):
-        from harness.packets import PacketBuilder
+        from harness.planning import PlanApprovalHold, Planner
         script, engine = ApprovalPublicationIsSettled.asked_while_planning(self)
-        original = PacketBuilder.preflight_final_context
+        original = Planner.record_plan
 
-        def preflight_then_damage(builder, *args, **kwargs):
-            result = original(builder, *args, **kwargs)
-            ApprovalPublicationIsSettled.damage_the_registered_answer(builder.context)
-            return result
+        def publication_then_damage(planner, *args, **kwargs):
+            try:
+                return original(planner, *args, **kwargs)
+            except PlanApprovalHold:
+                ApprovalPublicationIsSettled.damage_the_registered_answer(planner.context)
+                raise
         # Settling switched off in the test: G10 alone must notice the listed approval exit is blocked.
-        with patch.object(PacketBuilder, "preflight_final_context", preflight_then_damage), \
+        with patch.object(Planner, "record_plan", publication_then_damage), \
                 patch.object(RunLifecycle, "settle_publication", lambda *args, **kwargs: None):
             result = self.engine(script).resume(engine.run["id"], operator_decision=self.answer(self.state(engine)))
         self.assertEqual(result["status"], "awaiting_approval")
@@ -1093,13 +1107,14 @@ class FileInputRefusals(RepoCase):
         with self.assertRaises(HarnessError):
             engine.start("Implement greet", plan())
         # A relaxed budget would be saved by this resume: the input must be refused before that write.
-        self.config.data["runtime"]["max_agent_dispatches"] = 50
+        limits = {"max_agent_dispatches": 50}
         state = engine.directory / "state.json"
         before = state.read_bytes()
         for option in ("--operator-decision", "--environment-update", "--reject-request"):
             for name, path in self.broken_files().items():
                 with self.subTest(option=option, file=name):
-                    notice = refused_by_cli(self, backend, ["resume", engine.run["id"], option, str(path)],
+                    argv = ["resume", engine.run["id"], option, str(path), *self.raise_resume_limits(limits, cli=True)]
+                    notice = refused_by_cli(self, backend, argv,
                                             ("invalid_input", "input_schema"), 2)
                     self.assertEqual((notice["data"]["option"], state.read_bytes()), (option, before))
         # The constrain command's file: the same refusal, before its Runtime exists.
@@ -1146,15 +1161,17 @@ class ApprovalPublicationIsSettled(DecideCase):
         Path(context.run["operator_decisions"][-1]["artifact"]).write_text("{}\n")  # a load-checked artifact
 
     def test_damage_before_the_approval_save_stops_the_run_instead(self):
-        from harness.packets import PacketBuilder
+        from harness.planning import PlanApprovalHold, Planner
         script, engine = self.asked_while_planning()
-        original = PacketBuilder.preflight_final_context
+        original = Planner.record_plan
 
-        def preflight_then_damage(builder, *args, **kwargs):
-            result = original(builder, *args, **kwargs)
-            self.damage_the_registered_answer(builder.context)  # after the capacity check, before the save
-            return result
-        with patch.object(PacketBuilder, "preflight_final_context", preflight_then_damage):
+        def publication_then_damage(planner, *args, **kwargs):
+            try:
+                return original(planner, *args, **kwargs)
+            except PlanApprovalHold:
+                self.damage_the_registered_answer(planner.context)
+                raise
+        with patch.object(Planner, "record_plan", publication_then_damage):
             notice = refused_by_cli(self, script, ["resume", engine.run["id"], "--operator-decision",
                                                    self.answer(self.state(engine))], ("evidence", "load_integrity"), 1)
         saved = self.state(engine)
@@ -1165,23 +1182,24 @@ class ApprovalPublicationIsSettled(DecideCase):
         self.assertTrue(refused(self, saved["id"]))
 
     def test_damage_before_the_approval_is_reported_again_is_a_load_failure(self):
-        from harness.planning import Planner
+        from harness.planning import PlanApprovalHold, Planner
         script, engine = self.asked_while_planning()
         code, errors = run_cli(self, script, ["resume", engine.run["id"], "--operator-decision",
                                               self.answer(self.state(engine))])
         self.assertEqual((code, self.state(engine)["status"]), (0, "awaiting_approval"), errors)
-        before = (engine.directory / "state.json").read_bytes()
-        original = Planner.report_command_requirements
+        original = Planner.record_plan
 
         def report_then_damage(planner, *args, **kwargs):
-            result = original(planner, *args, **kwargs)
-            self.damage_the_registered_answer(planner.context)  # after the locked load, before the report
-            return result
-        with patch.object(Planner, "report_command_requirements", report_then_damage):
+            try:
+                return original(planner, *args, **kwargs)
+            except PlanApprovalHold:
+                self.damage_the_registered_answer(planner.context)
+                raise
+        with patch.object(Planner, "record_plan", report_then_damage):
             notice = refused_by_cli(self, script, ["resume", engine.run["id"]], ("evidence", "load_integrity"), 1)
         self.assertEqual((notice["exits"], notice["data"]["superseded"]),
                          ([], {"kind": "plan_approval", "reason": "initial_plan"}))
-        self.assertEqual((engine.directory / "state.json").read_bytes(), before)  # a refusal: the run is not rewritten
+        self.assertEqual(self.state(engine)["stop"]["reason"], "load_integrity")
 
 
 # ---- G16: interrupted after the plan was registered, before the awaiting-approval save ------
@@ -1201,7 +1219,7 @@ class PlanRegisteredBeforeApprovalSave(RepoCase):
         with patch.object(RunStore, "commit", die_before_awaiting), self.assertRaises(KeyboardInterrupt):
             engine.start("Implement greet", plan(), pause_after_plan=True)
         saved = read_json(engine.directory / "state.json")
-        self.assertEqual((saved["status"], saved["plan_approved"], bool(saved["tasks"])), ("interrupted", False, True))
+        self.assertEqual((saved["status"], saved["plan_approvals"], bool(saved["tasks"])), ("interrupted", [], False))
         result = self.engine(backend).resume(saved["id"])
         self.assertEqual((result["status"], result["stop"]["kind"]), ("awaiting_approval", "plan_approval"))
         self.assertEqual(backend.calls, [])
@@ -1375,6 +1393,7 @@ class AnswerWithReverify(RepoCase):
             engine.start("Implement greet", plan())
         saved = read_json(engine.directory / "state.json")
         self.assertEqual((saved["stop"]["reason"], saved["stop"]["data"]["reverify_available"]), ("answer_required", False))
+        self.assertIs(saved["stop"]["data"]["findings_open"], True)
         self.assertNotIn("--reverify", " ".join(stops.project_ledger(saved)["exits"]))  # no combined exit after a rejection
         request = saved["decision_requests"][-1]
         reviews, decides = (sum(c["kind"] == kind for c in backend.calls) for kind in ("final_review", "decide"))

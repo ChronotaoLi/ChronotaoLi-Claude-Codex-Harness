@@ -70,13 +70,19 @@ class Runtime:
     def constrain(self, ident, value):
         return self.services.lifecycle.constrain(ident, value)
 
-    def resume(self, ident, *, step=False, approve_plan=False, reverify=False, confirm_exited=(),
+    def waive(self, ident, value):
+        return self.services.lifecycle.waive(ident, value)
+
+    def withdraw_waiver(self, ident, waiver_id):
+        return self.services.lifecycle.withdraw_waiver(ident, waiver_id)
+
+    def resume(self, ident, *, step=False, approve_plan=None, reverify=False, confirm_exited=(),
                scope=(), environment_update=None, operator_decision=None,
-               reject_request=None, accept_review=None, no_dispatch=False):
+               reject_request=None, accept_review=None, no_dispatch=False, limit=()):
         return self.services.lifecycle.resume(ident, step=step, approve_plan=approve_plan, reverify=reverify,
             confirm_exited=confirm_exited,
             scope=scope, environment_update=environment_update, operator_decision=operator_decision,
-            reject_request=reject_request, accept_review=accept_review, no_dispatch=no_dispatch)
+            reject_request=reject_request, accept_review=accept_review, no_dispatch=no_dispatch, limit=limit)
 
     def execute(self, supplied_plan=None, *, step=False):
         return self.services.scheduler.execute(supplied_plan, step=step)

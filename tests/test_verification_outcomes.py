@@ -13,9 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from harness import cli, git, state_files, stops
+from harness import cli, git, limits, state_files, stops
 from harness.adapters import DemoBackend
-from harness.config import Config
+from harness.config import Config, DEFAULTS
 from harness.process_runtime import ProcessOutcome
 from harness.run_context import RunContext
 from harness.run_store import RunStore
@@ -51,7 +51,8 @@ class VerificationOutcomeTests(unittest.TestCase):
     def fixture(self, root):
         directory = root / "runs" / "run_checks"
         context = SimpleNamespace(
-            state=root, directory=directory, run={"id": "run_checks", "dispatches": []}, config=SimpleNamespace(data={"runtime": {"verify_timeout_seconds": 1}}),
+            state=root, directory=directory, run={"id": "run_checks", "base_commit": "fixture-base", "dispatches": []},
+            limits=lambda: limits.Limits({"verify_timeout_seconds": 1}, {}),
             ensure_exited=lambda: None, save=lambda: None, save_fact=lambda *keys: True)
         return Verification(context), directory / "verification" / "checks"
 
@@ -274,7 +275,7 @@ class VerificationOutcomeTests(unittest.TestCase):
             with self.subTest(process=error_type.__name__, fact=fact, refusal=refusal), \
                     tempfile.TemporaryDirectory() as directory:
                 verification, folder = self.fixture(Path(directory))
-                run = verification.context.run = {"id": "run_save", "store_revision": 0, "dispatches": []}
+                run = verification.context.run = {**verification.context.run, "id": "run_save", "store_revision": 0}
                 store = RunStore(Path(directory))
                 store.attach(run)
                 store.commit()
@@ -794,8 +795,9 @@ class VerificationFeedbackCommitTests(unittest.TestCase):
         context = object.__new__(RunContext)
         context.state = root
         context.store = RunStore(root)
-        context.run = {"id": "run_feedback", "dispatches": list(dispatches), "status": "running"}
-        context.config = SimpleNamespace(data={"runtime": {"verify_timeout_seconds": 1}})
+        context.run = {"id": "run_feedback", "base_commit": "fixture-base", "dispatches": list(dispatches), "status": "running",
+                       "config_snapshot": {"runtime": {**DEFAULTS["runtime"], "verify_timeout_seconds": 1}},
+                       "limit_raises": []}
         context.on_save = None
         context.checkpoint = lambda: None
         context.event = lambda *args, **kwargs: None

@@ -15,7 +15,7 @@ from .contracts import validate_work_core
 from .worker_receipts import delivered_work_contract
 from .recovery import RECOVERY_BUSY_KEYS, bound_result, returned_result_files, run_files, snapshot_digest
 from .runtime_evidence import optional_bytes, read_or_write
-from .util import EvidenceError, HarnessError, dump, write_json
+from .util import EvidenceError, HarnessError, dump, same_json, write_json
 
 
 def _text(value, label, limit=4000):
@@ -155,7 +155,9 @@ class DecisionRecovery(RuntimeService):
             old = json.loads(raw)
         except (ValueError, UnicodeError) as error:
             raise HarnessError('unregistered decision artifact damaged') from error
-        if not isinstance(old, dict) or {k: v for k, v in old.items() if k != 'recorded_at'} != {k: v for k, v in record.items() if k != 'recorded_at'}:
+        if not isinstance(old, dict) or not same_json(
+                {k: v for k, v in old.items() if k != 'recorded_at'},
+                {k: v for k, v in record.items() if k != 'recorded_at'}):
             raise HarnessError('immutable decision artifact conflict', stop=stops.make("invalid_input", "conflicting_retry", data={"option": "--operator-decision"}))
         return old, raw
 
@@ -256,7 +258,7 @@ class DecisionRecovery(RuntimeService):
                 files = run_files(self.context).under('decisions', row['id'] + '.json')
                 record, _ = bound_result(files, row, 'operator decision ')
                 expected = {k: v for k, v in row.items() if k not in ('artifact', 'artifact_digest')}
-                if record != expected or type(record.get('sequence')) is not int or record.get('sequence') != sequence:
+                if not same_json(record, expected) or type(record.get('sequence')) is not int or record.get('sequence') != sequence:
                     raise HarnessError('decision artifact disagrees with ledger')
                 if category == 'request':
                     if record.get('run_id') != self.context.run['id'] or record['id'] != self._decision_identity(record):
@@ -339,11 +341,11 @@ class DecisionRecovery(RuntimeService):
                 records.append(record)
         return values, records
 
-    def commit_resume_inputs(self, records, *, scope_added=(), relaxed_config=None):
+    def commit_resume_inputs(self, records, *, scope_added=(), adopted=None, limit_raise=None, plan_approval=None):
         """Prewrite immutable answers and audit the boundary, then publish the answers, the
-        widened boundary and the adopted configuration relaxation in one ledger save.
+        widened boundary, configuration adoption, limit increase and plan approval in one ledger save.
 
-        All or nothing: every commit holds all three old or all three new values, and a
+        All or nothing: every commit holds all old or all new values, and a
         failed save restores them in memory. Orphan answer artifacts from an interrupted
         prewrite are harmless and are reused on retry. No model may run before this
         method has returned successfully.
@@ -374,14 +376,18 @@ class DecisionRecovery(RuntimeService):
         if added:
             # Audit first: an interruption must not leave an unaudited boundary.
             self.context.event('scope_extended', added=added, scope=[*run['scope'], *added])
-        if not rows and not added and relaxed_config is None:
+        if not rows and not added and adopted is None and limit_raise is None and plan_approval is None:
             return
-        old = {key: run[key] for key in ('operator_decisions', 'scope', 'config_snapshot') if key in run}
+        old = {key: run[key] for key in ('operator_decisions', 'scope', 'adopted_config', 'limit_raises', 'plan_approvals') if key in run}
         run['operator_decisions'] = [*run.get('operator_decisions', []), *rows]
         if added:
             run['scope'] = [*run['scope'], *added]
-        if relaxed_config is not None:
-            run['config_snapshot'] = deepcopy(relaxed_config)
+        if adopted is not None:
+            run['adopted_config'] = adopted
+        if limit_raise is not None:
+            run['limit_raises'] = [*run['limit_raises'], limit_raise]
+        if plan_approval is not None:
+            run['plan_approvals'] = [*run['plan_approvals'], plan_approval]
         try:
             self.context.save()
         except BaseException:

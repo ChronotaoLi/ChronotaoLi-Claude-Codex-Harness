@@ -256,7 +256,7 @@ class LedgerStageBatchTests(RepoCase):
                          [stage("dispatch", "greet", 5, "reviewer", "review", dispatch, "starting")])
 
     def test_a_whole_run_batch_after_an_approved_one_is_still_that_attempts_review(self):
-        self.config.data["runtime"]["max_attempts"] = 10
+        self.config.data["runtime"].update(max_attempts=10, max_final_rejections=4)
         backend = switch.three_rejections()             # the fourth attempt lacks 66: batches of 60 and 6
         engine = self.engine(backend)
         window, seen = timeline(engine, backend)

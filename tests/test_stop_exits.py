@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from harness import stops
-from harness.budgets import work_attempts
+from harness.budgets import final_rejections_used, work_attempts
 from harness.process_runtime import ProcessOutcome
 from harness.runtime import Runtime
 from harness.util import HarnessError, read_json, write_json
@@ -30,6 +30,7 @@ from test_decide import DecideCase, Script, ask, block_first, blocked_by_task, i
 from test_harness import (ROOT, RepoCase, cli_notice, continues_without_stop, no_command_exit, refused_by_cli, scratch,
                           run_cli, walk_exit, walk_notice_exit, write_operator_config, write_project_config)
 from test_runtime_changes import READ_ONLY, ScriptedBackend, finding, revised, set_review, trigger_kind, update
+import test_review_batches as waiver_batches
 
 
 def plan():
@@ -46,16 +47,20 @@ RUN, OPERATION = "run", "operation"
 ROW_COVERAGE = {
     "plan-file": Row(("invalid_input", "input_schema"), OPERATION, "test_stop_exits.PlanRowTests.test_plan_file"),
     "plan-approval": Row(("plan_approval", "initial_plan"), RUN,
-                         "test_cli_controls.CLIControlsTests.test_plan_gate_requires_explicit_cli_approval"),
-    "plan-unpublished": Row(("invalid_input", "plan_unpublished"), OPERATION,
+                         "test_initial_plan_rejection.InitialPlanRejectionTests."
+                         "test_three_model_plans_keep_reasons_in_order_until_publication"),
+    "supplied-plan-approval": Row(("plan_approval", "supplied_plan"), RUN,
+                                  "test_plan_approval.PlanApprovalTests.test_supplied_waits_then_publishes_via_listed_exit"),
+    "plan-not-awaiting": Row(("invalid_input", "plan_not_awaiting"), OPERATION,
                             "test_scope_boundary.InitialPlanHoldTests."
                             "test_model_first_plan_outside_scope_is_held_then_lands_and_pauses"),
     "plan-outside-scope": Row(("invalid_input", "plan_outside_scope"), OPERATION,
                               "test_scope_boundary.StartBoundaryTests.test_supplied_plan_outside_scope_creates_nothing"),
     "scope-pattern": Row(("invalid_input", "scope_pattern"), OPERATION,
                          "test_scope_boundary.StartBoundaryTests.test_scope_pattern_forms_rejected_before_anything"),
-    "plan-approval-after-capacity": Row(("budget", "context_capacity"), RUN,
-                                        "test_stop_exits.PlanRowTests.test_plan_approval_after_capacity"),
+    "context-plan-lower-bound": Row(("budget", "context_capacity"), RUN,
+                                    "test_review_context_bounds.RegisteredPlanCapacityTests."
+                                    "test_empty_plan_lower_bound_prevents_planning_until_raised"),
     "commands-all-ready": Row(("missing_commands", "all_ready_tasks"), RUN,
                               "test_command_requirements.CommandRequirementsTests."
                               "test_blocked_resumes_spend_no_budgets_and_append_grant_recovers"),
@@ -76,6 +81,8 @@ ROW_COVERAGE = {
                            "test_decide.AskTests.test_answered_question_reaches_the_next_decide_including_its_redo"),
     "operator-answer-reverify": Row(("operator_decision", "answer_required"), RUN,
                                     "test_stop_exits.AnswerRowTests.test_operator_answer_reverify"),
+    "operator-answer-waive": Row(("operator_decision", "answer_required"), RUN,
+                                 "test_stop_exits.AnswerRowTests.test_operator_answer_waive"),
     "ask-head-changed": Row(("workspace_mismatch", "head_changed"), RUN,
                             "test_stop_exits.AskHeadChangedRowTests.test_ask_head_changed"),
     "decision-conflict": Row(("invalid_input", "conflicting_retry"), OPERATION,
@@ -90,14 +97,18 @@ ROW_COVERAGE = {
                               "test_model_first_plan_outside_scope_is_held_then_lands_and_pauses"),
     "scope-supplied-plan": Row(("scope_extension", "supplied_plan"), RUN,
                                "test_scope_boundary.ClassificationTests.test_supplied_plan_recovery_rechecks_the_boundary"),
+    "plan-evidence-ignored": Row(("plan_evidence", "ignored_paths"), RUN,
+                                 "test_plan_evidence_admission.PlanAdmissionTests.test_supplied_plan_exits"),
     "task-attempts": Row(("budget", "task_attempts"), RUN,
-                         "test_invalid_output_redo.WorkerInvalidOutputTests.test_always_invalid_worker_stops_at_the_attempt_limit"),
+                         "test_stop_exits.ExitRowTests.test_budget_waiver_exits_reopen_the_same_candidate_for_review"),
+    "final-rejections": Row(("budget", "final_rejections"), RUN,
+                            "test_stop_exits.ExitRowTests.test_budget_waiver_exits_reopen_the_same_candidate_for_review"),
     "dispatch-limit": Row(("budget", "agent_dispatches"), RUN, "test_stop_exits.ExitRowTests.test_dispatch_limit"),
     "context-dispatch": Row(("budget", "context_capacity"), RUN,
                             "test_context_projection_lifecycle.ContextProjectionLifecycleTests."
                             "test_decide_overflow_keeps_budgets_and_the_derived_decision_after_more_context"),
     "agent-timeout": Row(("budget", "agent_timeout"), RUN, "test_worker_return_recovery.WorkerReturnRecoveryTests."
-                                                            "test_worker_timeout_with_empty_output_is_retried_by_plain_resume"),
+                                                            "test_worker_timeout_with_empty_output_is_retried_with_the_listed_limit"),
     "agent-turns": Row(("budget", "agent_turns"), RUN, "test_role_turn_limits.RoleTurnLimitRecoveryTests."
                                                         "test_exhaustion_then_role_increase_keeps_counts_evidence_and_fresh_dispatch"),
     "final-timeout": Row(("verification", "final_timeout"), RUN,
@@ -159,7 +170,7 @@ ROW_COVERAGE = {
                                   "test_changed_candidate_does_not_reuse_continuation"),
     "context-final": Row(("budget", "context_capacity"), RUN,
                          "test_context_capacity.FinalContextCapacityTests."
-                         "test_required_overflow_saves_plan_before_workers_and_resumes_with_larger_budget"),
+                         "test_required_overflow_stops_before_plan_publication_and_resumes_with_larger_budget"),
     "proposal-capacity": Row(("budget", "proposal_capacity"), RUN,
                              "test_scope_boundary.ClassificationTests.test_capacity_flip_on_replay_keeps_the_judged_original"),
     "plan-file-damaged": Row(("evidence", "runtime_integrity"), OPERATION,
@@ -206,6 +217,10 @@ ROW_COVERAGE = {
                    "test_stop_exits.RefusalRowTests.test_incompatible_options"),
     "stale-request": Row(("invalid_input", "stale_request"), OPERATION, "test_stop_exits.InputRowTests.test_stale_request"),
     "run-state": Row(("invalid_input", "run_state"), OPERATION, "test_stop_exits.RefusalRowTests.test_run_state"),
+    "finding-waiver": Row(("invalid_input", "finding_waiver"), OPERATION,
+                          "test_finding_waivers.WaiverRegistrationTests.test_bad_identity_exits_to_status"),
+    "waiver-bound": Row(("invalid_input", "waiver_bound"), OPERATION,
+                        "test_finding_waivers.WaiverRegistrationTests.test_first_committed_binding_exits_to_status"),
     "config-file": Row(("invalid_input", "config_file"), OPERATION, "test_stop_exits.InputRowTests.test_config_file"),
 }
 
@@ -237,25 +252,6 @@ class PlanRowTests(RepoCase):
         self.assertEqual(code, 0, errors)
         run_id = json.loads(next(line for line in errors.splitlines() if '"run_created"' in line).split(" ", 1)[1])["run_id"]
         self.assertEqual(saved(self.repo / ".harness" / "runs" / run_id)["status"], "completed")
-
-    def test_plan_approval_after_capacity(self):
-        big = plan()
-        big["tasks"][0]["description"] = "Detailed acceptance context " * 4000
-        backend = ScriptedBackend()
-        engine = self.engine(backend)
-        with self.assertRaises(HarnessError):
-            engine.start("Implement greet", big, pause_after_plan=True)
-        state = saved(engine.directory)
-        self.assertEqual((state["stop"]["data"]["scope"], state["plan_approved"]), ("final_review", False))
-        # Unchanged budget: the same stop again (3), nothing approved, no model call.
-        again = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
-                          expect_code=3, expect_status="blocked")
-        self.assertEqual((again["stop"]["kind"], again["stop"]["data"]["scope"]), ("budget", "final_review"))
-        self.config.data["runtime"]["context_chars"] = state["context_capacity"]["projected_chars"] + 20000
-        after = walk_exit(self, engine.directory, ("budget", "context_capacity"), backend=backend,
-                          expect_status="awaiting_approval")
-        self.assertEqual((after["stop"]["kind"], after["plan_approved"]), ("plan_approval", False))
-        self.assertEqual(backend.calls, [])
 
     def test_commands_selected(self):
         command = {"cwd": ".", "argv": [sys.executable, "-c", "print('prerequisite tool')"]}
@@ -302,6 +298,91 @@ class ExitRowTests(RepoCase):
             engine.start("Implement greet", plan())
         return backend, engine
 
+    def test_final_rejections(self):
+        from test_review_transitions import final_rejections
+
+        backend = final_rejections(4, 1)
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", plan())
+        state = saved(engine.directory)
+        history = state["final_history"]
+        self.assertEqual([record["status"] for record in history], ["rejected"] * 3)
+        self.assertEqual(state["feedback"]["final_review"]["attempt"], 3)
+        self.assertEqual({key: value for key, value in state["stop"]["data"].items() if key != "detail"},
+                         {"used": 3, "attempt": 3, "limit": 3, "limit_value": 4,
+                          "limit_key": "final_rejections", "limit_basis": "next"})
+        source = history[-1]["review_source"]
+        self.assertEqual(state["stop"]["source"],
+                         {key: source[key] for key in ("dispatch_id", "artifact", "artifact_digest")})
+        self.assertIn(f"resume {state['id']} --limit final_rejections=4", stops.project_ledger(state)["exits"])
+        calls = len(backend.calls)
+        self.assertEqual(sum(call["role"] == "commander" for call in backend.calls), 2)
+        for options in ({}, {"no_dispatch": True}):
+            with self.assertRaises(HarnessError):
+                self.engine(backend).resume(state["id"], **options)
+            blocked = saved(engine.directory)
+            self.assertEqual(blocked["stop"], state["stop"])
+            self.assertEqual(blocked["dispatches"], state["dispatches"])
+            self.assertEqual(len(backend.calls), calls)
+        after = walk_exit(self, engine.directory, ("budget", "final_rejections"), backend=backend, choose=1,
+                          expect_status="blocked", expect_code=3)
+        self.assertEqual((final_rejections_used(after), after["stop"]["data"]["used"],
+                          after["stop"]["data"]["limit_value"]), (4, 4, 5))
+        [decide] = [call for call in backend.calls[calls:] if call["role"] == "commander"]
+        self.assertEqual(decide["packet"]["rework"]["final_rejections"], {"used": 3, "limit": 4, "remaining": 1})
+        self.assertNotIn("work_attempts", decide["packet"]["rework"])
+
+    def test_budget_waiver_exits_reopen_the_same_candidate_for_review(self):
+        def reject_final_once(backend, kwargs, packet, result):
+            if kwargs["kind"] == "final_review" and len(waiver_batches.calls(backend, kind="final_review")) == 1:
+                set_review(result, [finding()])
+
+        self.config.data["runtime"].update(max_attempts=1, max_final_rejections=1)
+        for scope, backend in (("greet", waiver_batches.scripted((1,))),
+                               ("final", ScriptedBackend(reject_final_once))):
+            with self.subTest(scope=scope):
+                engine = self.engine(backend)
+                with self.assertRaises(HarnessError):
+                    engine.start("Implement greet", plan())
+                before = saved(engine.directory)
+                history = before["final_history"] if scope == "final" else before["review_history"][scope]
+                review = history[-1].get("review_source", history[-1])
+                waiver_file = scratch(self) / "budget-waiver.json"
+                write_json(waiver_file, {"scope": scope, "reason": "Owner accepts the identified defect.",
+                                         "findings": [{"review_dispatch_id": review["dispatch_id"], "finding_index": 0}]})
+                number = len(backend.calls)
+                if scope == "final":
+                    registered = walk_exit(self, engine.directory, ("budget", "final_rejections"),
+                                           backend=backend, choose=2, fill={"FILE": waiver_file}, expect_status="blocked")
+                else:
+                    registered = walk_exit(self, engine.directory, ("budget", "task_attempts"),
+                                           backend=backend, choose=3, fill={"FILE": waiver_file}, expect_status="blocked")
+                waiver, = registered["finding_waivers"]
+                self.assertEqual(registered["stop"], before["stop"])
+                self.assertEqual(registered["dispatches"], before["dispatches"])
+                self.assertEqual(len(backend.calls), number)
+
+                code, errors = run_cli(self, backend, ["resume", before["id"]])
+                self.assertEqual(code, 0, errors)
+                completed = saved(engine.directory)
+                self.assertEqual(completed["status"], "completed")
+                self.assertEqual(completed["attempts"], before["attempts"])
+                self.assertEqual(completed["limit_raises"], before["limit_raises"])
+                self.assertEqual(final_rejections_used(completed), final_rejections_used(before))
+                if scope == "final":
+                    expected_kinds = ["final_review"]
+                    rereview = completed["final_history"][-1]
+                else:
+                    expected_kinds = ["review", "final_review"]
+                    rereview = completed["review_history"][scope][-1]
+                calls = backend.calls[number:]
+                self.assertEqual([call["kind"] for call in calls], expected_kinds)
+                self.assertEqual(rereview["snapshot_digest"], history[-1]["snapshot_digest"])
+                self.assertNotEqual(rereview.get("review_source", rereview)["dispatch_id"], review["dispatch_id"])
+                self.assertEqual([row["id"] for row in calls[0]["packet"]["finding_waivers"]], [waiver["id"]])
+                self.assertEqual(completed["result"]["finding_waivers"], [waiver["id"]])
+
     def test_dispatch_limit(self):
         from test_dispatch_events import two_tasks
         self.config.data["runtime"]["max_agent_dispatches"] = 1
@@ -312,11 +393,38 @@ class ExitRowTests(RepoCase):
         state = saved(engine.directory)
         data = state["stop"]["data"]
         self.assertEqual((data["used"], data["limit"], state["agent_dispatches"]), (1, 1, 1))
-        # Raise the limit by exactly the reported lower bound; with every call passing first time it suffices.
-        self.config.data["runtime"]["max_agent_dispatches"] = data["used"] + data["minimum_remaining_calls"]
+        self.assertEqual((data["limit_key"], data["limit_basis"], data["limit_value"]),
+                         ("max_agent_dispatches", "lower_bound", data["used"] + data["minimum_remaining_calls"]))
+        # For this fixture every call passes on its first attempt.
         after = walk_exit(self, engine.directory, ("budget", "agent_dispatches"), backend=backend,
                           expect_status="completed")
         self.assertEqual(after["agent_dispatches"], data["used"] + data["minimum_remaining_calls"])
+
+    def test_dispatch_limit_cap_can_fund_one_call_then_hides_saturated_exit(self):
+        from test_dispatch_events import two_tasks
+        self.config.data["runtime"]["max_agent_dispatches"] = 1
+        backend = ScriptedBackend()
+        engine = self.engine(backend)
+        # Scale down only the CLI ceiling. The real dispatch-admission gate and resume CLI still run.
+        with patch("harness.limits.VALUE_LIMIT", 2):
+            with self.assertRaises(HarnessError):
+                engine.start("Implement greet twice", two_tasks())
+            first = stops.project_ledger(saved(engine.directory))
+            self.assertEqual(first["data"]["limit_value"], 2)
+            self.assertGreater(first["data"]["minimum_remaining_calls"], 1)
+            self.assertIn("剩余额度低于已知下界", first["detail"])
+            after = walk_exit(self, engine.directory, ("budget", "agent_dispatches"), backend=backend,
+                              expect_status="blocked", expect_code=3)
+            self.assertEqual(after["agent_dispatches"], 2)
+            final = stops.project_ledger(after)
+            self.assertEqual(final["exits"], [f"abandon {after['id']}"])
+            self.assertEqual(final["data"]["limit_value"], 2)
+            self.assertIn("最大值", final["detail"])
+            code, errors = run_cli(self, backend, ["resume", after["id"]])
+            self.assertEqual(code, 3, errors)
+            self.assertIn("最大值", errors)
+            self.assertEqual(cli_notice(errors)["exits"], final["exits"])
+            self.assertEqual(saved(engine.directory)["agent_dispatches"], 2)
 
     def blocked_by_environment(self):
         def blocked_once(backend, kwargs, packet, result):
@@ -490,7 +598,6 @@ class EvidenceRowTests(RepoCase):
         engine = self.engine(backend)
         with self.assertRaises(HarnessError):
             engine.start("Implement greet", plan_value or plan())
-        self.config.data["runtime"]["max_agent_dispatches"] = 50
         return backend, engine
 
     def test_unsealed_unknown(self):
@@ -569,7 +676,7 @@ class EvidenceRowTests(RepoCase):
                     continue
                 path.write_bytes(raw)
                 walk_notice_exit(self, notice, ("evidence", "runtime_integrity"), backend=backend,
-                                 directory=engine.directory, expect_status="completed")
+                                 directory=engine.directory, expect_status="completed", limits={"max_agent_dispatches": 50})
 
     def test_load_integrity(self):
         """Three ways to meet it: the load_run boundary, a run stop settled by Workflow.stop, the operation boundary."""
@@ -585,12 +692,12 @@ class EvidenceRowTests(RepoCase):
                 refused_by_cli(self, backend, [command, engine.run["id"]], ("evidence", "load_integrity"), 1)
             self.assertEqual(state_file.read_bytes(), before)
             packet.write_bytes(raw)  # the documented way on: restore the original bytes
-            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"]])[0], 0)
+            limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"], *limits])[0], 0)
             self.assertEqual(saved(engine.directory)["status"], "completed")
         with self.subTest(where="run stop, settled"):
             self.setUp()
             backend, engine = self.blocked_at_limit()
-            self.config.data["runtime"]["max_agent_dispatches"] = 2  # one more call: the review, then the limit
             packet = Path(next(d for d in engine.run["dispatches"] if d.get("worker_receipt"))["worker_receipt"]["packet_artifact"])
             raw = packet.read_bytes()
 
@@ -599,14 +706,16 @@ class EvidenceRowTests(RepoCase):
                     packet.write_text("{}\n")  # a load-checked artifact changes while the run continues
             backend.change = damage_during_review
             with self.assertRaises(HarnessError):
-                self.engine(backend).resume(engine.run["id"])
+                # Permit the review, then stop at the dispatch limit.
+                self.engine(backend).resume(engine.run["id"],
+                    **self.raise_resume_limits({"max_agent_dispatches": 2}))
             state = saved(engine.directory)
             value = no_command_exit(self, stops.project_ledger(state), ("evidence", "load_integrity"))
             self.assertEqual(value["data"]["superseded"], {"kind": "budget", "reason": "agent_dispatches"})
             self.assertTrue(refused(self, backend, engine))
             packet.write_bytes(raw)
-            self.config.data["runtime"]["max_agent_dispatches"] = 50
-            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"]])[0], 0)
+            limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"], *limits])[0], 0)
             self.assertEqual(saved(engine.directory)["status"], "completed")
         with self.subTest(where="operation boundary, settled"):
             self.setUp()
@@ -625,7 +734,8 @@ class EvidenceRowTests(RepoCase):
             self.assertEqual((notice["exits"], state_file.read_bytes()), ([], before))
             self.assertIn("superseded", notice["data"])
             packet.write_bytes(raw)
-            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"]])[0], 0)
+            limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+            self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"], *limits])[0], 0)
 
 
 class WorkspaceRowTests(RepoCase):
@@ -657,7 +767,7 @@ class WorkspaceRowTests(RepoCase):
                     continue
                 git.git(engine.worktree, "reset", "--soft", engine.run["expected_head"])
                 walk_notice_exit(self, notice, ("workspace_mismatch", "head_changed"), backend=backend,
-                                 directory=engine.directory, expect_status="completed")
+                                 directory=engine.directory, expect_status="completed", limits={"max_agent_dispatches": 50})
 
     def test_revision_head(self):
         from harness import git
@@ -834,18 +944,20 @@ class OperationRowTests(RepoCase):
         self.assertEqual((state_file.read_bytes(), backend.calls[-1]["kind"] != "decide"), (before, True))
         rules.write_bytes(raw)  # restore the original assets
         walk_notice_exit(self, notice, ("config_mismatch", "shared_assets"), backend=backend,
-                         directory=engine.directory, expect_status="completed")
+                         directory=engine.directory, expect_status="completed", limits={"max_agent_dispatches": 50})
 
     def test_busy(self):
         backend, engine = self.blocked_at_limit()
         state_file = engine.directory / "state.json"
         before = state_file.read_bytes()
+        limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+        resume = ["resume", engine.run["id"], *limits]
         with held_lock(engine.directory / "run.lock"):
-            notice = refused_by_cli(self, backend, ["resume", engine.run["id"]], ("busy", "run_lock"), 3)
+            notice = refused_by_cli(self, backend, resume, ("busy", "run_lock"), 3)
             no_command_exit(self, notice, ("busy", "run_lock"))
             self.assertEqual(state_file.read_bytes(), before)
         # The other holder finished: the same command again goes on.
-        code, errors = run_cli(self, backend, ["resume", engine.run["id"]])
+        code, errors = run_cli(self, backend, resume)
         self.assertEqual((code, saved(engine.directory)["status"]), (0, "completed"), errors)
 
     def test_unsupported(self):
@@ -874,11 +986,13 @@ class OperationRowTests(RepoCase):
         database.write_bytes(b"not a database" * 512)
         state_file = engine.directory / "state.json"
         before = state_file.read_bytes()
-        notice = refused_by_cli(self, backend, ["resume", engine.run["id"]], ("runtime_failure", "database"), 1)
+        limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
+        resume = ["resume", engine.run["id"], *limits]
+        notice = refused_by_cli(self, backend, resume, ("runtime_failure", "database"), 1)
         no_command_exit(self, notice, ("runtime_failure", "database"))
         self.assertEqual(state_file.read_bytes(), before)
         database.write_bytes(raw)  # the database is repaired; the same command goes on
-        self.assertEqual(run_cli(self, backend, ["resume", engine.run["id"]])[0], 0)
+        self.assertEqual(run_cli(self, backend, resume)[0], 0)
 
     def test_runtime_invariant(self):
         from harness.run_store import RunStore
@@ -893,8 +1007,9 @@ class OperationRowTests(RepoCase):
                 ledger = read_json(store._path)
                 store._path.write_text(json.dumps(ledger, indent=1) + "\n")
             return result
+        limits = self.raise_resume_limits({"max_agent_dispatches": 50}, cli=True)
         with patch.object(RunStore, "commit", another_writer_after_the_first_commit):
-            notice = refused_by_cli(self, backend, ["resume", engine.run["id"]], ("runtime_failure", "invariant"), 1)
+            notice = refused_by_cli(self, backend, ["resume", engine.run["id"], *limits], ("runtime_failure", "invariant"), 1)
         no_command_exit(self, notice, ("runtime_failure", "invariant"))
         # Nothing overwrote the other writer's ledger; it still loads.
         Runtime(self.config, self.repo, backend=backend).load_run(engine.run["id"])
@@ -1018,6 +1133,49 @@ def final_answer(case, request, decision="continue"):
 
 
 class AnswerRowTests(RepoCase):
+    def test_operator_answer_waive(self):
+        def blocked_repair(backend, kwargs, packet, result):
+            if kwargs["kind"] == "review" and len(waiver_batches.calls(backend, kind="review")) == 1:
+                set_review(result, [finding()])
+            elif kwargs["role"] == "worker":
+                if len(waiver_batches.calls(backend, role="worker")) == 2:
+                    result.update(status="blocked", blocker_kind="operator",
+                                  blockers=["The requested repair conflicts with the accepted greeting contract."])
+                else:
+                    waiver_batches.touch(kwargs, backend)
+
+        backend = ScriptedBackend(blocked_repair)
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError):
+            engine.start("Implement greet", plan())
+        run = saved(engine.directory)
+        run_id = run["id"]
+        request = run["decision_requests"][-1]
+        self.assertIs(run["stop"]["data"]["findings_open"], True)
+        source, = run["review_history"]["greet"]
+        waiver = scratch(self) / "waive.json"
+        write_json(waiver, {"scope": "greet", "reason": "The identified repair conflicts with the greeting contract.",
+                            "findings": [{"review_dispatch_id": source["dispatch_id"], "finding_index": 0}]})
+        number = len(backend.calls)
+        row = ("operator_decision", "answer_required")
+        after = walk_exit(self, engine.directory, ("operator_decision", "answer_required"), backend=backend, choose=1,
+                          fill={"FILE": waiver}, expect_status="blocked")
+        self.assertEqual(len(after["finding_waivers"]), 1)
+        self.assertEqual(after["stop"], run["stop"])
+        self.assertEqual(len(backend.calls), number)
+        with self.assertRaises(HarnessError) as caught:
+            engine.resume(run_id)
+        self.assertIs(stops.of(caught.exception)["data"]["findings_open"], False)
+        self.assertEqual(len(stops.project_ledger(saved(engine.directory))["exits"]), 1)
+        self.assertNotIn("pending_task", saved(engine.directory))
+        answer = scratch(self) / "answer.json"
+        write_json(answer, {"schema_version": 1, "request_id": request["id"], "task_id": "greet",
+                            "decision": "continue", "summary": "Continue without the identified repair."})
+        finished = walk_exit(self, engine.directory, row, backend=backend, fill={"FILE": answer},
+                             expect_status="completed")
+        self.assertEqual([call["kind"] for call in backend.calls[number:]], ["decide", "implement", "review", "final_review"])
+        self.assertEqual(finished["attempts"]["greet"], 3)
+
     def test_operator_answer_reverify(self):
         backend, engine, request = final_failure_scenario(self)
         decides = sum(c["kind"] == "decide" for c in backend.calls)

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from harness.process_runtime import ProcessOutcome
 from harness.util import HarnessError, read_json, run_process
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_runtime_changes import READ_ONLY, ScriptedBackend, decided, finding, revised, trigger_kind, update
 
 
@@ -14,7 +14,8 @@ class ReviewRecoveryRegressionTests(RepoCase):
         return read_json(ROOT / "examples" / "plan.json")
 
     def assert_blocker_decides_after_budget_increase(self, limit, initial):
-        self.config.data["runtime"][limit] = initial
+        config_key = "max_attempts" if limit == "task_attempts.greet" else limit
+        self.config.data["runtime"][config_key] = initial
 
         def blocked(backend, kwargs, packet, result):
             if kwargs["role"] == "worker":
@@ -36,11 +37,12 @@ class ReviewRecoveryRegressionTests(RepoCase):
             self.engine(backend).resume(saved["id"])
         self.assertEqual(backend.calls, calls)
 
-        self.config.data["runtime"][limit] = initial + 1
         resumed = self.engine(backend)
         # The demo commander's question makes the first resumed operation observable.
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
-            resumed.resume(saved["id"])
+        with self.assertRaises(HarnessError) as caught:
+            resumed.resume(saved["id"], **self.raise_resume_limits({limit: initial + 1}))
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"}, source={"task_id": "greet"})
         self.assertEqual([(call["role"], call["kind"]) for call in backend.calls[len(calls):]],
                          [("commander", "decide")])
         seen = backend.calls[len(calls)]["packet"]["trigger"]["feedback"]["worker"]
@@ -49,7 +51,7 @@ class ReviewRecoveryRegressionTests(RepoCase):
         self.assertEqual(resumed.run["decision_requests"][-1]["kind"], "commander")
 
     def test_last_task_attempt_preserves_the_derived_decision(self):
-        self.assert_blocker_decides_after_budget_increase("max_attempts", 1)
+        self.assert_blocker_decides_after_budget_increase("task_attempts.greet", 1)
 
     def test_exhausted_dispatches_preserve_the_derived_decision(self):
         self.assert_blocker_decides_after_budget_increase("max_agent_dispatches", 1)
@@ -61,16 +63,18 @@ class ReviewRecoveryRegressionTests(RepoCase):
 
         backend = ScriptedBackend(long_summary)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "reviewer"}, source={"task_id": "greet"})
         self.assertEqual(sum(call["kind"] == "review" for call in backend.calls), 2)
         saved = read_json(engine.directory / "state.json")
         reviews = [d for d in saved["dispatches"] if d.get("kind") == "review"]
         self.assertEqual([d["status"] for d in reviews], ["invalid", "invalid"])
         self.assertEqual(reviews[1]["retry_of"], reviews[0]["id"])
         # A resume is a new request (no retry_of), then its own single redo.
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(saved["id"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted", data={"role": "reviewer"}, source={"task_id": "greet"})
         after = read_json(engine.directory / "state.json")
         reviews = [d for d in after["dispatches"] if d.get("kind") == "review"]
         self.assertEqual([d.get("retry_of") for d in reviews], [None, reviews[0]["id"], None, reviews[2]["id"]])
@@ -90,8 +94,10 @@ class ReviewRecoveryRegressionTests(RepoCase):
 
         backend = ScriptedBackend(ask_once)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=greet"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"}, source={"task_id": "greet"})
         saved = read_json(engine.directory / "state.json")
         asked = next(d for d in saved["dispatches"] if d.get("kind") == "decide")
         # An ask is a veto even with a blank question; the request carries a bounded notice.
@@ -102,8 +108,10 @@ class ReviewRecoveryRegressionTests(RepoCase):
         evidence = Path(request["source"]["artifact"]).read_bytes()
         calls = copy.deepcopy(backend.calls)
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(saved["id"])
+            assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                        data={"request_kind": "commander"}, source={"task_id": "greet"})
             self.assertEqual(backend.calls, calls)
         answer = self.repo / "answer.json"
         answer.write_text(json.dumps({"schema_version": 1, "request_id": request["id"], "task_id": "greet",

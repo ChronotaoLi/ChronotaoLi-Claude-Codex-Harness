@@ -11,7 +11,7 @@ from harness.progress import CheckpointDeclarationError, ProgressRecovery, valid
 from harness.run_context import RunContext
 from harness.util import HarnessError, write_json
 from harness.versions import RUN_SCHEMA_VERSION
-from test_harness import add_worker_dispatch
+from test_harness import add_worker_dispatch, assert_stop
 
 
 def sha(raw):
@@ -165,8 +165,9 @@ class ProgressTests(unittest.TestCase):
         manifest = json.loads(artifact.read_bytes())
         manifest['checkpoint']['summary'] = 'changed after publication'
         write_json(artifact, manifest)
-        with self.assertRaisesRegex(HarnessError, 'recovery artifact conflict') as error:
+        with self.assertRaises(HarnessError) as error:
             rt.record_checkpoints('task', 'worker1', result, source)
+        assert_stop(self, error.exception, 'evidence', 'runtime_integrity', source={'artifact': str(artifact)})
         self.assertNotIsInstance(error.exception, CheckpointDeclarationError)
         self.assertEqual((rt.context.run['task_checkpoints'], rt.context.run['checkpoint_batches']), ([], []))
         self.assertFalse((rt.context.directory / 'checkpoints' / 'batches' / 'worker1.json').exists())
@@ -177,8 +178,11 @@ class ProgressTests(unittest.TestCase):
                 'freshness': 'content', 'max_age_seconds': 0}
         validate_checkpoints([item, dict(item, id='build2')])
         for other in ('Build', 'build', 'BUILD.'):
-            with self.subTest(other=other), self.assertRaisesRegex(HarnessError, 'duplicate'):
-                validate_checkpoints([item, dict(item, id=other)])
+            with self.subTest(other=other):
+                equivalent = dict(item, id=other)
+                validate_checkpoints([equivalent])
+                with self.assertRaises(HarnessError):
+                    validate_checkpoints([item, equivalent])
 
     def test_source_result_tampering_fails_closed(self):
         _, source = self.record()
@@ -296,8 +300,9 @@ class ProgressTests(unittest.TestCase):
 
     def test_historical_schema_cannot_register_new_checkpoint_evidence(self):
         self.runtime.context.run['schema_version'] = 9
-        with self.assertRaisesRegex(HarnessError, 'checkpoint ledger schema'):
+        with self.assertRaises(HarnessError) as caught:
             self.record()
+        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity')
         self.assertEqual(self.runtime.context.run['schema_version'], 9)
         self.assertEqual(self.runtime.context.run['task_checkpoints'], [])
         self.assertEqual(self.runtime.context.run['checkpoint_batches'], [])

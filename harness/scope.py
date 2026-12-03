@@ -70,9 +70,13 @@ def gaps(new_patterns, reusable):
     return result
 
 
-def proposal_request_id(run, receipt):
+def supplied_plan_request_id(run, tasks):
+    return "plan_" + hashlib.sha256(dump({"run_id": run["id"], "original_tasks": tasks}).encode()).hexdigest()
+
+
+def proposal_request_id(run, receipt, *, initial=False):
     """Identity of a returned decide proposal; independent of the boundary."""
-    history = run["plan_history"]
+    history = [] if initial else run["plan_history"]
     value = {"run_id": run["id"], "dispatch_id": receipt["dispatch_id"],
              "artifact_digest": receipt["artifact_digest"],
              "base_revision": len(history) - 1,
@@ -84,11 +88,11 @@ def proposal_request_id(run, receipt):
 SUMMARY_PATTERN_LIMIT = 512
 
 
-def summary(run):
+def summary(run, pending_tasks):
     """Read-only projection for status while the first plan awaits approval."""
     scope = run.get("scope", [])
     tasks, listed, omitted = [], 0, 0
-    for task in run.get("tasks", []):
+    for task in pending_tasks:
         patterns = task.get("allowed_paths", [])
         groups = {}
         for pattern in patterns:
@@ -141,10 +145,84 @@ def proposal_gaps(run, result):
     return missing
 
 
-def held_view(run, reader, *, run_id):
-    """Project the judged proposal from the original in this observer's held root."""
+def _read_proposal_original(run, receipt, reader, *, run_id):
     from . import observe, provider_failures
 
+    dispatch_id = receipt.get("dispatch_id")
+    if not observe.canonical_uuid(dispatch_id):
+        raise HarnessError("台账记录的指挥派发 ID 无效")
+    observe.validate_run_id(run_id)
+    if run.get("id") != run_id:
+        raise HarnessError("运行台账 ID 与观察目录不符")
+    components = ("runs", run_id, "dispatches", dispatch_id, "returned-result.json")
+    artifact = receipt.get("artifact")
+    if not isinstance(artifact, str) or tuple(artifact.rsplit("/", 5)[-5:]) != components:
+        raise HarnessError("台账记录的原件路径不在该 run 的派发目录")
+    original = reader.read(components, limit=provider_failures.LIMIT)
+    if original["too_large"]:
+        raise HarnessError("指挥原始结果超过 16 MiB")
+    raw = original["data"]
+    if hashlib.sha256(raw).hexdigest() != receipt["artifact_digest"]:
+        raise HarnessError("指挥原始结果摘要与台账不符")
+    result = strict_json_loads(raw)
+    if not isinstance(result, dict):
+        raise HarnessError("指挥原始结果不是 JSON 对象")
+    return result
+
+
+def pending_plan_view(run, reader, *, run_id):
+    """Project the supplied task table or a judged, unlanded first-plan original."""
+    from . import observe
+
+    if run.get("plan_history") or run.get("tasks") or run.get("status") == "abandoned":
+        return None
+    awaiting = run.get("status") == "awaiting_approval"
+    try:
+        from .contracts import validate_plan
+
+        observe.validate_run_id(run_id)
+        if run.get("id") != run_id:
+            raise HarnessError("运行台账 ID 与观察目录不符")
+        supplied = run.get("original_tasks")
+        if supplied:
+            tasks = validate_plan({"tasks": supplied})
+            view = {"kind": "supplied", "request_id": supplied_plan_request_id(run, tasks),
+                    "reason": "Initial plan"}
+        else:
+            receipts = run.get("commander_receipts")
+            receipt = receipts.get("commander:decide:run") if isinstance(receipts, dict) else None
+            dispatches = run.get("dispatches")
+            entries = []
+            if isinstance(receipt, dict) and isinstance(dispatches, list):
+                entries = [entry for entry in dispatches if isinstance(entry, dict)
+                           and entry.get("id") == receipt.get("dispatch_id")]
+            if (len(entries) != 1
+                    or (entries[0].get("role"), entries[0].get("kind"), entries[0].get("status"))
+                    != ("commander", "decide", "completed") or "proposal_rejection" in entries[0]):
+                if awaiting:
+                    raise HarnessError("未找到待批准的首版计划")
+                return None
+            result = _read_proposal_original(run, receipt, reader, run_id=run_id)
+            if result.get("action") != "revise":
+                if awaiting:
+                    raise HarnessError("待批准的首版原件不是修订决定")
+                return None
+            tasks = validate_plan({"tasks": result.get("new_tasks")})
+            if not isinstance(result.get("reason"), str):
+                raise HarnessError("待定首版计划的理由无效")
+            view = {key: receipt[key] for key in ("dispatch_id", "artifact", "artifact_digest")}
+            view.update(kind="model", request_id=proposal_request_id(run, receipt, initial=True),
+                        reason=result["reason"])
+        approvals = run.get("plan_approvals")
+        if not isinstance(approvals, list) or any(not isinstance(value, str) for value in approvals):
+            raise HarnessError("首版计划批准记录无效")
+        return {**view, "approved": view["request_id"] in approvals, "tasks": tasks}
+    except (HarnessError, observe.ObserveError, KeyError, ValueError, RecursionError) as error:
+        return {"error": str(error)[:500]}
+
+
+def held_view(run, reader, *, run_id):
+    """Project the judged proposal from the original in this observer's held root."""
     if not isinstance(run.get("scope"), list):
         return None
     receipts = run.get("commander_receipts")
@@ -152,29 +230,15 @@ def held_view(run, reader, *, run_id):
     if not isinstance(receipt, dict) or "artifact_digest" not in receipt:
         return None
     dispatch_id = receipt.get("dispatch_id")
-    entry = next((d for d in run.get("dispatches", []) if isinstance(d, dict) and d.get("id") == dispatch_id), None)
+    dispatches = run.get("dispatches")
+    if not isinstance(dispatches, list):
+        return None
+    entry = next((d for d in dispatches if isinstance(d, dict) and d.get("id") == dispatch_id), None)
     if (not entry or (entry.get("role"), entry.get("kind"), entry.get("status")) != ("commander", "decide", "completed")
             or "proposal_rejection" in entry):
         return None
     try:
-        if not observe.canonical_uuid(dispatch_id):
-            raise HarnessError("台账记录的指挥派发 ID 无效")
-        observe.validate_run_id(run_id)
-        if run.get("id") != run_id:
-            raise HarnessError("运行台账 ID 与观察目录不符")
-        components = ("runs", run_id, "dispatches", dispatch_id, "returned-result.json")
-        artifact = receipt.get("artifact")
-        if not isinstance(artifact, str) or tuple(artifact.rsplit("/", 5)[-5:]) != components:
-            raise HarnessError("台账记录的原件路径不在该 run 的派发目录")
-        original = reader.read(components, limit=provider_failures.LIMIT)
-        if original["too_large"]:
-            raise HarnessError("指挥原始结果超过 16 MiB")
-        raw = original["data"]
-        if hashlib.sha256(raw).hexdigest() != receipt["artifact_digest"]:
-            raise HarnessError("指挥原始结果摘要与台账不符")
-        result = strict_json_loads(raw)
-        if not isinstance(result, dict):
-            raise HarnessError("指挥原始结果不是 JSON 对象")
+        result = _read_proposal_original(run, receipt, reader, run_id=run_id)
         if result.get("action") != "revise":
             return None
         missing = proposal_gaps(run, result)
@@ -183,6 +247,7 @@ def held_view(run, reader, *, run_id):
                 "dispatch_id": receipt["dispatch_id"], "gaps": missing, "suggested_scope": entries, "widened": widened}
     except Exception as error:
         return {"error": str(error)[:500]}
+
 
 def declared(patterns):
     """One ``--scope`` batch: operator entries in order without duplicates; refused whole, naming each refused entry."""

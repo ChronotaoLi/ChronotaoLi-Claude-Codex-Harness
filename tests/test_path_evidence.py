@@ -9,9 +9,10 @@ from unittest.mock import patch
 from harness import git
 from harness.contracts import review_approved
 from harness.path_evidence import project_paths, validate_indexes
-from harness.util import HarnessError, dump, read_json
-from test_harness import RepoCase, ROOT, after_save
-from test_runtime_changes import ScriptedBackend, finding, set_review
+from harness.util import EvidenceError, HarnessError, dump, read_json
+from git_isolation import fixture_git
+from test_harness import RepoCase, ROOT, after_save, assert_stop
+from test_runtime_changes import READ_ONLY, ScriptedBackend, finding, revised, set_review, update
 
 
 def resolved(packet, value):
@@ -71,14 +72,51 @@ class PathEvidenceTests(unittest.TestCase):
         self.assertEqual(project_paths(packet, self.directory), packet)
         self.assertFalse((self.directory / 'path-indexes').exists())
 
+    def test_nested_recovery_and_current_paths_share_one_inline_budget(self):
+        recovery = ["older/" + "x" * 2500]
+        current = ["current/" + "x" * 2000]
+        packet = {"changed_files": current, "feedback": {"trigger": {"recovery": {"changed_files": recovery}}}}
+        projected = project_paths(packet, self.directory)
+        self.assertEqual(projected["changed_files"], current)
+        slot = projected["feedback"]["trigger"]["recovery"]["changed_files"]
+        self.assertEqual(set(slot), {"path_index"})
+        self.assertEqual(resolved(projected, slot), recovery)
+
+    def test_malformed_values_and_unresolved_references_are_classified_at_known_slots(self):
+        for value in (None, [False], {"path_index": []}, {"path_index": "a" * 64}):
+            for packet in ({"changed_files": value}, {"instruction_file_changes": {"paths": value}},
+                           {"recovery": {"changed_files": value}},
+                           {"trigger": {"feedback": {"trigger": {"recovery": {"changed_files": value}}}}},
+                           {"feedback": {"trigger": {"feedback": {"recovery": {"changed_files": value}}}}}):
+                with self.subTest(packet=packet):
+                    with self.assertRaises(EvidenceError) as raised:
+                        project_paths(packet, self.directory)
+                    assert_stop(self, raised.exception, "evidence", "runtime_integrity")
+        self.assertFalse((self.directory / "path-indexes").exists())
+
+    def test_task_keyed_maps_and_fields_outside_the_alternating_spine_stay_verbatim(self):
+        paths = self.paths()
+        packet = {
+            "attempts": {"changed_files": 2, "f1": 1},
+            "accepted": {"changed_files": {"commit": "accepted"}},
+            "task_constraints": {"changed_files": {"reason": "message"}},
+            "dependencies": {"changed_files": {"artifact": "candidate"}},
+            "task": {"instruction_file_changes": {"paths": paths}},
+            "feedback": {"feedback": {"recovery": {"changed_files": paths}}},
+            "trigger": {"trigger": {"recovery": {"changed_files": {"path_index": "unrelated"}}}},
+        }
+        self.assertEqual(project_paths(packet, self.directory), packet)
+        self.assertFalse((self.directory / "path-indexes").exists())
+
     def test_existing_corrupt_index_is_never_overwritten(self):
         packet = {"changed_files": self.paths()}
         projected = project_paths(packet, self.directory)
         ref = next(iter(projected["path_evidence_indexes"].values()))
         artifact = Path(ref['artifact'])
         artifact.write_bytes(b'{}')
-        with self.assertRaisesRegex(HarnessError, 'index changed') as raised:
+        with self.assertRaises(HarnessError) as raised:
             project_paths(packet, self.directory)
+        assert_stop(self, raised.exception, "evidence", "runtime_integrity")
         self.assertIn(ascii(str(artifact)), str(raised.exception))
         self.assertEqual(artifact.read_bytes(), b'{}')
         with self.assertRaises(HarnessError):
@@ -151,6 +189,104 @@ class PathEvidenceTests(unittest.TestCase):
 
 
 class PathEvidenceLifecycleTests(RepoCase):
+    def test_task_ids_remain_map_keys_through_recovery_revision_and_final_review(self):
+        instruction_paths = [f"legacy/{i:02}-" + "x" * 100 + "/AGENTS.md" for i in range(40)]
+        for name in instruction_paths:
+            path = self.repo / name
+            path.parent.mkdir(parents=True)
+            path.write_text("Historical instructions\n")
+        fixture_git(self.repo, "add", "legacy")
+        fixture_git(self.repo, "commit", "-m", "Add legacy instructions")
+        self.names = instruction_paths
+        plan = read_json(ROOT / "examples" / "plan.json")
+        task = plan["tasks"][0]
+        task.update(id="changed_files", allowed_paths=["hello.py", "legacy/**"])
+        for tid, depends_on in (("f1", []), ("b", ["changed_files"])):
+            plan["tasks"].append({**task, "id": tid, "depends_on": depends_on, "allowed_paths": [tid + ".txt"]})
+        recovered_positions = set()
+        rejected = False
+        interruption = HarnessError("simulated provider interruption after edits")
+
+        def paths_at(packet, value, expected):
+            self.assertEqual(set(value), {"path_index"})
+            self.assertEqual(resolved(packet, value), sorted(expected))
+
+        def before_result(backend, kwargs, packet):
+            call = backend.calls[-1]
+            if (call["role"] == "worker" and call["task_id"] == "changed_files"
+                    and engine.run["attempts"]["changed_files"] == 2):
+                (kwargs["cwd"] / "hello.py").write_text("# interrupted implementation\n")
+                raise interruption
+
+        def exercise(backend, kwargs, packet, result):
+            nonlocal rejected
+            call = backend.calls[-1]
+            tid, role, kind = call["task_id"], call["role"], call["kind"]
+            run = engine.run
+            accepted = engine.services.packets.accepted_context()
+            if "accepted" in packet:
+                self.assertEqual(packet["accepted"], accepted)
+            if role == "commander":
+                self.assertEqual(packet["attempts"], run["attempts"])
+                self.assertNotIn("work_attempts", packet)
+                trigger = packet["trigger"]
+                if trigger.get("recovery"):
+                    paths_at(packet, trigger["recovery"]["changed_files"], [*instruction_paths, "hello.py"])
+                    recovered_positions.add("trigger.recovery")
+                if trigger.get("recovery") and "review" in (trigger.get("feedback") or {}):
+                    revised(result, packet, "Retain and repair the rejected candidate",
+                            updates=[update(task, commands=[READ_ONLY])])
+            if packet.get("recovery"):
+                paths_at(packet, packet["recovery"]["changed_files"], [*instruction_paths, "hello.py"])
+                self.assertIsInstance(run["worker_recovery"]["changed_files"]["changed_files"], list)
+                recovered_positions.add(role + ".recovery")
+            if (packet.get("feedback") or {}).get("revision"):
+                recovery = packet["feedback"]["trigger"]["recovery"]
+                paths_at(packet, recovery["changed_files"], [*instruction_paths, "hello.py"])
+                recovered_positions.add("feedback.trigger.recovery")
+            if role == "worker":
+                depends_on = next(task["depends_on"] for task in run["tasks"] if task["id"] == tid)
+                self.assertEqual(packet["dependencies"], {key: accepted[key] for key in depends_on})
+                if tid == "changed_files":
+                    self.remove_legacy(kwargs["cwd"])
+                    if rejected:
+                        (kwargs["cwd"] / "legacy").mkdir(exist_ok=True)
+                        (kwargs["cwd"] / "legacy" / "fix.note").write_text("Reviewed repair\n")
+                else:
+                    (kwargs["cwd"] / (tid + ".txt")).write_text("Task output\n")
+            if kind == "review" and tid == "changed_files":
+                expected = [*instruction_paths, "hello.py"]
+                if rejected:
+                    expected.append("legacy/fix.note")
+                paths_at(packet, packet["changed_files"], expected)
+                paths_at(packet, packet["instruction_file_changes"]["paths"], instruction_paths)
+                if not rejected:
+                    set_review(result, [finding()])
+                    rejected = True
+            if kind == "final_review":
+                paths_at(packet, packet["changed_files"], [*instruction_paths, "hello.py", "legacy/fix.note",
+                                                         "f1.txt", "b.txt"])
+                paths_at(packet, packet["instruction_file_changes"]["paths"], instruction_paths)
+
+        backend = ScriptedBackend(exercise)
+        backend.before_result = before_result
+        engine = self.engine(backend)
+        with self.assertRaises(HarnessError) as caught:
+            engine.start("Remove legacy instructions and implement the three tasks", plan)
+        self.assertIs(caught.exception, interruption)
+        self.assertTrue(rejected)
+        ident = engine.run["id"]
+        engine = self.engine(backend)
+        run = engine.resume(ident)
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["attempts"], {"changed_files": 3, "f1": 1, "b": 1})
+        self.assertEqual(set(run["accepted"]), set(run["attempts"]))
+        self.assertEqual(len(run["plan_history"]), 2)
+        self.assertEqual([review_approved(row["review"]) for row in run["review_history"]["changed_files"]],
+                         [False, True])
+        self.assertEqual(recovered_positions, {"trigger.recovery", "worker.recovery", "reviewer.recovery",
+                                               "feedback.trigger.recovery"})
+
     def fixture(self):
         folder = self.repo / 'legacy'
         folder.mkdir()
@@ -172,6 +308,7 @@ class PathEvidenceLifecycleTests(RepoCase):
     def test_large_deletion_worker_failure_rejection_rework_and_final_acceptance(self):
         plan = self.fixture()
         sizes, models, diffs = [], [], []
+        interruption = HarnessError('simulated provider interruption after edits')
 
         def exercise(backend, kwargs, packet, result):
             sizes.append(len(kwargs['prompt']))
@@ -184,7 +321,7 @@ class PathEvidenceLifecycleTests(RepoCase):
                 number = sum(c['role'] == 'worker' for c in backend.calls)
                 self.remove_legacy(kwargs['cwd'])
                 if number == 1:
-                    raise HarnessError('simulated provider interruption after edits')
+                    raise interruption
                 if number == 3:
                     with (kwargs['cwd'] / 'hello.py').open('a') as stream:
                         stream.write('# independently reviewed rework\n')
@@ -207,8 +344,12 @@ class PathEvidenceLifecycleTests(RepoCase):
                 exercise(backend, kwargs, packet, {})
         backend.before_result = before_result
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, 'provider interruption'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Replace legacy docs and implement greet', plan)
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "worker", "provider": "claude", "attempt_charged": True},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"], "task_id": "greet"})
+        self.assertIs(caught.exception, interruption)
         worker = next(d for d in engine.run['dispatches'] if d['role'] == 'worker')
         self.assertFalse((engine.directory / 'dispatches' / worker['id'] / 'response.json').exists())
         ident = engine.run['id']
@@ -218,9 +359,8 @@ class PathEvidenceLifecycleTests(RepoCase):
         self.assertEqual(result['attempts'], {'greet': 3})
         self.assertEqual([review_approved(r['review']) for r in result['review_history']['greet']], [False, True])
         self.assertNotEqual(diffs[0], diffs[1])
-        # The largest prompt stays small: the thousand paths stay in their index. Measured on the merged tree with a
-        # 116- and a 215-character temporary directory: 33.8K and 35.1K.
-        self.assertLess(max(sizes), 36500)
+        # The merged review inputs add prose and metadata, while the thousand paths stay in their index.
+        self.assertLess(max(sizes), 38000)
         self.assertTrue(all(model == self.config.role(role, 'astra') for role, model in models))
         ids = [d['id'] for d in result['dispatches']]
         self.assertEqual(len(ids), len(set(ids)))
@@ -229,6 +369,7 @@ class PathEvidenceLifecycleTests(RepoCase):
     def test_missing_or_changed_index_blocks_resume_without_repeating_work(self):
         plan = self.fixture()
         saved = {}
+        interruption = HarnessError('review service unavailable')
 
         def unavailable(backend, kwargs, packet, result):
             if kwargs['role'] == 'worker':
@@ -236,12 +377,16 @@ class PathEvidenceLifecycleTests(RepoCase):
             elif kwargs['kind'] == 'review' and not saved:
                 ref = next(iter(packet['path_evidence_indexes'].values()))
                 saved.update(path=Path(ref['artifact']), raw=Path(ref['artifact']).read_bytes())
-                raise HarnessError('review service unavailable')
+                raise interruption
 
         backend = ScriptedBackend(unavailable)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, 'review service'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Replace legacy docs', plan)
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    data={"role": "reviewer", "provider": "codex"},
+                    source={"dispatch_id": engine.run["dispatches"][-1]["id"], "task_id": "greet"})
+        self.assertIs(caught.exception, interruption)
         checks = [d['id'] for d in engine.run['dispatches'] if d['role'] == 'verification']
         calls = len(backend.calls)
         for mutation in ('missing', 'changed'):
@@ -249,8 +394,9 @@ class PathEvidenceLifecycleTests(RepoCase):
                 saved['path'].unlink()
             else:
                 saved['path'].write_bytes(b'{}')
-            with self.assertRaisesRegex(HarnessError, 'path evidence index') as raised:
+            with self.assertRaises(HarnessError) as raised:
                 self.engine(backend).resume(engine.run['id'])
+            assert_stop(self, raised.exception, "evidence", "runtime_integrity")
             self.assertIn(ascii(str(saved['path'])), str(raised.exception))
             self.assertEqual(len(backend.calls), calls)
             saved['path'].write_bytes(saved['raw'])
@@ -273,8 +419,9 @@ class PathEvidenceLifecycleTests(RepoCase):
 
         backend = ScriptedBackend(corrupt)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, 'path evidence index changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.start('Replace legacy docs', plan)
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         self.assertEqual(engine.run['accepted'], {})
         self.assertEqual(engine.run['pending_task']['stage'], 'reviewing')
         saved['path'].write_bytes(saved['raw'])
@@ -292,9 +439,12 @@ class PathEvidenceLifecycleTests(RepoCase):
 
         backend = ScriptedBackend(delete)
         engine = self.engine(backend)
-        with patch('harness.path_evidence.write_json', side_effect=OSError('disk unavailable')):
-            with self.assertRaisesRegex(HarnessError, 'path evidence index'):
+        failure = OSError('disk unavailable')
+        with patch('harness.path_evidence.write_json', side_effect=failure):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start('Replace legacy docs', plan)
+            assert_stop(self, caught.exception, "runtime_failure", "io", data={"error_type": "OSError"})
+            self.assertIs(caught.exception.__cause__, failure)
         self.assertEqual(engine.run['pending_task']['stage'], 'reviewing')
         self.assertEqual(engine.run['agent_dispatches'], 1)
         result = self.engine(backend).resume(engine.run['id'])
@@ -321,8 +471,9 @@ class PathEvidenceLifecycleTests(RepoCase):
 
         damage, state = after_save(engine, lambda run: 'pending_acceptance' in run, corrupt)
         with damage:
-            with self.assertRaisesRegex(HarnessError, 'path evidence index changed'):
+            with self.assertRaises(HarnessError) as caught:
                 engine.start('Replace legacy docs', plan)
+            assert_stop(self, caught.exception, "evidence", "runtime_integrity")
         self.assertTrue(state['fired'])
         self.assertEqual(engine.run['accepted'], {})
         self.assertIn('pending_acceptance', engine.run)

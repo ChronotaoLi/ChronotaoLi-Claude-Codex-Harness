@@ -19,7 +19,7 @@ from .worker_receipts import delivered_work_contract
 from .commands import available_through, validate_command
 from .recovery import RECOVERY_BUSY_KEYS, bound_result, evidence_path, returned_result_files, run_files, snapshot_digest
 from .runtime_evidence import optional_bytes, read_or_write
-from .util import EvidenceError, HarnessError, dump, write_json
+from .util import EvidenceError, HarnessError, dump, same_json, write_json
 
 
 def _text(value, label, limit):
@@ -279,7 +279,7 @@ class EnvironmentRecovery(RuntimeService):
         result = self.environment_source(task_id, dispatch_id, source)
         stored = {k: v for k, v in result.items() if k not in ("task_id", "dispatch_id")}
         supplied = {k: v for k, v in feedback["worker"].items() if k not in ("task_id", "dispatch_id")}
-        if stored != supplied:
+        if not same_json(stored, supplied):
             raise EvidenceError("当前环境反馈与原始 worker 证据不一致", stop=stops.make("evidence", "runtime_integrity"))
         task = next(t for t in self.context.run["tasks"] if t["id"] == task_id)
         self.services.tasks.check_task_scope(task)
@@ -306,9 +306,11 @@ class EnvironmentRecovery(RuntimeService):
                 existing = json.loads(raw)
             except (ValueError, UnicodeError) as error:
                 raise HarnessError("未登记环境更新产物损坏；保留证据") from error
-            if not isinstance(existing, dict) or {k: v for k, v in existing.items() if k != "recorded_at"} != {
-                    k: v for k, v in record.items() if k != "recorded_at"}:
-                raise HarnessError("未登记环境更新产物冲突；保留证据")
+            if not isinstance(existing, dict) or not same_json(
+                    {k: v for k, v in existing.items() if k != "recorded_at"},
+                    {k: v for k, v in record.items() if k != "recorded_at"}):
+                raise EvidenceError("未登记环境更新产物冲突；保留证据",
+                                    stop=stops.make("evidence", "runtime_integrity", source=source))
             record = existing
         else:
             write_json(artifact, record)

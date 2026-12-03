@@ -11,7 +11,7 @@ from unittest.mock import patch
 from harness.adapters import CLIBackend
 from harness.contracts import review_approved
 from harness.util import HarnessError, group_alive, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_runtime_changes import ScriptedBackend, finding, set_review
 
 
@@ -77,8 +77,10 @@ class TerminalCaptureRecoveryTests(RepoCase):
 
     def start_failed(self, backend, *, plan=True, **options):
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "Process evidence incomplete"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json") if plan else None, **options)
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                    source={"dispatch_id": backend.jobs[0].name})
         return engine
 
     def test_short_descendant_drain_preserves_rejection_and_requires_rework(self):
@@ -122,8 +124,10 @@ class TerminalCaptureRecoveryTests(RepoCase):
         receipt = engine.run["review_receipts"]["reviewer:review:greet"]
         self.assertFalse(review_approved(read_json(Path(receipt["artifact"]))))
         self.assertIn("terminal_capture_digest", receipt)
-        with self.assertRaisesRegex(HarnessError, "进程组仍存在"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "process_unconfirmed", "dispatch_exit",
+                    source={"dispatch_id": receipt["dispatch_id"]})
         self.assertEqual(len(backend.calls), calls)
         backend.release()
         result = self.engine(backend).resume(engine.run["id"])
@@ -222,15 +226,24 @@ class TerminalCaptureRecoveryTests(RepoCase):
                         target.write_bytes(original)
                         path.symlink_to(target)
                     try:
-                        with self.assertRaisesRegex(HarnessError, "终端结果"):
+                        with self.assertRaises(HarnessError) as caught:
                             self.engine(backend).resume(engine.run["id"])
+                        source = {"dispatch_id": job.name}
+                        if (filename, mutation) == ("terminal-capture.json", "missing"):
+                            assert_stop(self, caught.exception, "evidence", "process_incomplete",
+                                        source=source, data={"exit_unconfirmed": False})
+                        else:
+                            rejected = job / "terminal-capture.json" if mutation == "changed" else path
+                            assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                                        source={**source, "artifact": str(rejected)})
                         self.assertEqual(len(backend.calls), calls)
                     finally:
                         path.unlink(missing_ok=True)
                         path.write_bytes(original)
         (engine.worktree / "hello.py").write_text("# changed candidate\n")
-        with self.assertRaisesRegex(HarnessError, "代码快照已变化"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "workspace_mismatch", "candidate_changed")
         self.assertEqual(len(backend.calls), calls)
 
     def test_malformed_terminal_and_nonzero_exit_never_become_approval(self):
@@ -240,9 +253,12 @@ class TerminalCaptureRecoveryTests(RepoCase):
                 engine = self.start_failed(backend)
                 backend.release()
                 calls = len(backend.calls)
+                job, = backend.jobs
                 for _ in range(2):
-                    with self.assertRaisesRegex(HarnessError, "终端结果"):
+                    with self.assertRaises(HarnessError) as caught:
                         self.engine(backend).resume(engine.run["id"])
+                    assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                                source={"dispatch_id": job.name, "artifact": str(job / "terminal-capture.json")})
                     self.assertEqual(len(backend.calls), calls)
                 self.assertFalse(engine.run["accepted"])
 
@@ -257,8 +273,11 @@ class TerminalCaptureRecoveryTests(RepoCase):
             engine = self.start_failed(backend)
         backend.release()
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "终端结果"):
+        job, = backend.jobs
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={"dispatch_id": job.name, "artifact": str(job / "returned-result.json")})
         self.assertEqual(len(backend.calls), calls)
 
     def test_complete_terminal_before_timeout_blocks_reroll(self):
@@ -279,8 +298,10 @@ class TerminalCaptureRecoveryTests(RepoCase):
                 # terminal into a retryable call with no terminal.
                 (backend.jobs[0] / "terminal-capture.json").unlink()
                 (backend.jobs[0] / "process.stdout").unlink()
-            with self.assertRaisesRegex(HarnessError, "终端结果"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "evidence", "process_incomplete",
+                        source={"dispatch_id": entry["id"]}, data={"exit_unconfirmed": False})
             self.assertEqual(len(backend.calls), calls)
         self.assertFalse(engine.run["accepted"])
 
@@ -302,14 +323,20 @@ class TerminalCaptureRecoveryTests(RepoCase):
     def test_nonzero_after_terminal_without_live_descendants_never_rerolls(self):
         backend = self.backend(duration=.01, leader_delay=.15, exit_code=7, change=self.reject)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "CLI exit=7"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json"))
         entry = engine.run["dispatches"][-1]
+        assert_stop(self, caught.exception, "provider_failure", "unknown",
+                    source={"dispatch_id": entry["id"], "task_id": "greet"},
+                    data={"provider": "claude", "role": "reviewer"})
+        self.assertEqual(entry["process_outcome"]["exit_code"], 7)
         self.assertTrue(entry["exit_confirmed"])
         self.assertTrue(entry["evidence_complete"])
         calls = len(backend.calls)
         for _ in range(2):
-            with self.assertRaisesRegex(HarnessError, "终端结果"):
+            with self.assertRaises(HarnessError) as caught:
                 self.engine(backend).resume(engine.run["id"])
+            assert_stop(self, caught.exception, "evidence", "process_incomplete",
+                        source={"dispatch_id": entry["id"]}, data={"exit_unconfirmed": False})
             self.assertEqual(len(backend.calls), calls)
         self.assertFalse(engine.run["accepted"])

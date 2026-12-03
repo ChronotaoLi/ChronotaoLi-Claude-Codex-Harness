@@ -3,11 +3,11 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import git
+from harness import git, stops
 from harness.cleanup import cleanup_run
 from harness.process_runtime import ProcessOutcome
 from harness.util import HarnessError, read_json, run_process, write_json
-from test_harness import ROOT, RepoCase, crash_after_save, decide_bound, walk_exit
+from test_harness import ROOT, RepoCase, assert_stop, crash_after_save, decide_bound, walk_exit, approve_first_plan
 from test_runtime_changes import READ_ONLY, ScriptedBackend, finding, revised, set_review, trigger_kind, update
 
 
@@ -34,14 +34,21 @@ class StoppedRecoveryTests(RepoCase):
     def test_question_survives_plain_resume_and_answer_leads_to_one_decide(self):
         backend = self.stopped_backend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=greet"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        request = engine.run["decision_requests"][-1]
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"}, source={"task_id": "greet", "request_id": request["id"]})
         calls = copy.deepcopy(backend.calls)
         budget = (sum(engine.run["attempts"].values()), engine.run["agent_dispatches"], len(engine.run["plan_history"]))
         for _ in range(2):
             resumed = self.engine(backend)
-            with self.assertRaisesRegex(HarnessError, "--operator-decision"):
+            with self.assertRaises(HarnessError) as caught:
                 resumed.resume(engine.run["id"])
+            assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                        source={"task_id": "greet", "request_id": request["id"]})
+            exits = stops.project(stops.of(caught.exception), engine.run["id"])["exits"]
+            self.assertIn(f'resume {engine.run["id"]} --operator-decision FILE', exits)
             self.assertEqual(backend.calls, calls)
             self.assertEqual((sum(resumed.run["attempts"].values()), resumed.run["agent_dispatches"],
                               len(resumed.run["plan_history"])), budget)
@@ -93,21 +100,31 @@ class StoppedRecoveryTests(RepoCase):
                 events_before = events_path.read_bytes()
                 calls_before = copy.deepcopy(backend.calls)
 
-                with self.assertRaisesRegex(HarnessError, "--reverify 不能用于已返回、尚未处理的指挥决定"):
+                with self.assertRaises(HarnessError) as caught:
                     self.engine(backend).resume(engine.run["id"], reverify=True, confirm_exited=[dispatch["id"]])
+                assert_stop(self, caught.exception, "invalid_input", "run_state",
+                            data={"status": engine.run["status"]})
                 self.assertEqual(state_path.read_bytes(), state_before)
                 self.assertEqual(events_path.read_bytes(), events_before)
                 self.assertEqual(backend.calls, calls_before)
 
                 resumed = self.engine(backend)
                 with patch("harness.verification.run_process", side_effect=fail_final), \
-                        self.assertRaisesRegex(HarnessError, f"等待操作者决定：task_id={target}"):
+                        self.assertRaises(HarnessError) as caught:
                     resumed.resume(engine.run["id"], confirm_exited=[dispatch["id"]])
+                request = resumed.run["decision_requests"][-1]
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"},
+                            source={"task_id": target, "request_id": request["id"]})
                 self.assertEqual(backend.calls, calls_before)
                 self.assertIn("operator_exit_confirmation", resumed.run["dispatches"][0])
                 with patch("harness.verification.run_process", side_effect=fail_final), \
-                        self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+                        self.assertRaises(HarnessError) as caught:
                     resumed.resume(engine.run["id"], operator_decision=self.answer_stop(engine))
+                next_request = resumed.run["decision_requests"][-1]
+                assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                            data={"request_kind": "commander"},
+                            source={"task_id": target, "request_id": next_request["id"]})
                 self.assertEqual(len(backend.calls), len(calls_before) + 1)
                 self.assertEqual(backend.calls[-1]["kind"], "decide")
                 self.assertIn("operator_answer", backend.calls[-1]["packet"])
@@ -147,15 +164,21 @@ class StoppedRecoveryTests(RepoCase):
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
         # Without a valid structure the rejection cannot veto: it is redone once.
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
         finals = [d for d in engine.run["dispatches"] if d.get("kind") == "final_review"]
         self.assertEqual([d["status"] for d in finals], ["invalid", "invalid"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "reviewer"}, source={"dispatch_id": finals[-1]["id"], "task_id": "final"})
         self.assertEqual(engine.run["final_history"][-1]["status"], "running")
         self.assertEqual(engine.run["decision_requests"], [])
         calls = copy.deepcopy(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "连续两次无效"):
-            self.engine(backend).resume(engine.run["id"])
+        resumed = self.engine(backend)
+        with self.assertRaises(HarnessError) as caught:
+            resumed.resume(engine.run["id"])
+        assert_stop(self, caught.exception, "invalid_output", "redo_exhausted",
+                    data={"role": "reviewer"},
+                    source={"dispatch_id": resumed.run["dispatches"][-1]["id"], "task_id": "final"})
         self.assertEqual([c["kind"] for c in backend.calls[len(calls):]], ["final_review", "final_review"])
 
     def test_final_question_answer_revises_before_a_new_snapshot_can_be_reviewed(self):
@@ -171,11 +194,16 @@ class StoppedRecoveryTests(RepoCase):
                     output.write("# Reviewed correction\n")
         backend = ScriptedBackend(change)
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定：task_id=final"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        request = engine.run["decision_requests"][-1]
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    data={"request_kind": "commander"}, source={"task_id": "final", "request_id": request["id"]})
         calls = len(backend.calls)
-        with self.assertRaisesRegex(HarnessError, "等待操作者决定"):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run["id"])
+        assert_stop(self, caught.exception, "operator_decision", "answer_required",
+                    source={"task_id": "final", "request_id": request["id"]})
         self.assertEqual(len(backend.calls), calls)
         result = self.engine(backend).resume(engine.run["id"], operator_decision=self.answer_stop(engine))
         self.assertEqual(backend.calls[calls]["kind"], "decide")
@@ -191,8 +219,12 @@ class StoppedRecoveryTests(RepoCase):
         self.config.data["verification"]["commands"] = [{"cwd": ".", "argv": [sys.executable, "-c", script]}]
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "info/exclude"):
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", self.plan())
+        assert_stop(self, caught.exception, "verification", "checks_modified_files",
+                    data={"scope": "task", "phase": "checks"},
+                    source={"task_id": "final", "artifact": engine.run["feedback"]["verification_changes"]["artifact"]})
+        self.assertEqual(engine.run["feedback"]["verification_changes"]["added"], ["report.tmp"])
         with (self.repo / ".git" / "info" / "exclude").open("a") as output:
             output.write("\n/report.tmp\n")
         # Row checks-modified: the listed plain resume after the exact local exclusion.
@@ -235,12 +267,17 @@ class StoppedRecoveryTests(RepoCase):
     def test_abandon_refuses_live_process_or_ignored_unsaved_file(self):
         engine = self.engine()
         engine.start("Implement greet", self.plan(), pause_after_plan=True)
-        engine.run["dispatches"].append({"pgid": 123456, "exit_confirmed": False})
+        engine.run["dispatches"].append({"id": "dispatch_live", "role": "commander", "kind": "decide",
+                                         "task_id": "run", "invoked": True, "status": "running",
+                                         "pgid": 123456, "exit_confirmed": False,
+                                         "call_limits": {"agent_timeout_seconds": 60, "claude_max_turns": None,
+                                                         "verify_timeout_seconds": 30}})
         engine.context.save()
-        reason = "The hand-made live dispatch has no ID to put in the dispatch-exit refusal."
-        with patch.object(self, "allow_unclassified", reason, create=True), \
-                patch("harness.run_context.group_alive", return_value=True), self.assertRaises(HarnessError):
+        with patch("harness.run_context.group_alive", return_value=True), self.assertRaises(HarnessError) as caught:
             self.engine().abandon(engine.run["id"])
+        stop = stops.of(caught.exception)
+        self.assertEqual((stop["kind"], stop["reason"], stop["source"]["dispatch_id"]),
+                         ("process_unconfirmed", "dispatch_exit", "dispatch_live"))
         engine.run["dispatches"].clear()
         engine.context.save()
         cache = engine.worktree / "__pycache__"
@@ -266,7 +303,8 @@ class StoppedRecoveryTests(RepoCase):
                 self.engine().abandon(ident)
 
         with patch.object(resumed.services.lifecycle, "load_run", side_effect=abandon_between_load_and_lock):
-            with self.assertRaisesRegex(HarnessError, "放弃"):
-                resumed.resume(engine.run["id"], approve_plan=True)
+            with self.assertRaises(HarnessError) as caught:
+                approve_first_plan(resumed, engine.run["id"])
+        assert_stop(self, caught.exception, "invalid_input", "run_state", data={"status": "abandoned"})
         self.assertEqual(backend.calls, [])
         self.assertEqual(read_json(engine.directory / "state.json")["status"], "abandoned")

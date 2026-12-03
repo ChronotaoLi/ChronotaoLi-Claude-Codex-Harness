@@ -11,7 +11,7 @@ from unittest.mock import patch
 from harness.adapters import claude_error_summary, cli_error_summary
 from harness.budgets import work_attempts
 from harness.util import HarnessError, read_json
-from test_harness import ROOT, RepoCase
+from test_harness import ROOT, RepoCase, assert_stop
 from test_provider_usage import FIXTURE_PROCESS, FixtureCLIBackend
 
 
@@ -158,14 +158,18 @@ class ProviderErrorRecoveryTests(RepoCase):
         backend = DiagnosticFixtureBackend(self.config, self.repo / ".harness", {
             "worker": {"envelope": usage_limit_envelope()}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "usage_limit_reached") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json"))
+        assert_stop(self, caught.exception, "provider_quota", "usage_limit",
+                    data={"api_error": "usage_limit_reached", "http_status": 429, "attempt_charged": False})
         self.assertNotIn("MODEL_PRIVATE_BODY", str(caught.exception))
         self.assertEqual((engine.run["stop"]["kind"], engine.run["stop"]["reason"]), ("provider_quota", "usage_limit"))
         self.assertEqual(engine.run["accepted"], {})
         # The call happened and counts as a dispatch; the quota failure spares the work attempt.
         self.assertEqual((engine.run["attempts"], work_attempts(engine.run)), ({"greet": 1}, {"greet": 0}))
         self.assertEqual(engine.run["dispatches"][-1]["status"], "failed")
+        job = engine.directory / "dispatches" / engine.run["dispatches"][-1]["id"]
+        self.assertEqual(read_json(job / "process.outcome.json")["exit_code"], 0)
         self.assertEqual(engine.run["dispatches"][-1]["attempt_exemption"]["code"], "usage_limit")
         self.assertEqual(len(backend.calls), 1)
 
@@ -175,12 +179,15 @@ class ProviderErrorRecoveryTests(RepoCase):
         backend = DiagnosticFixtureBackend(self.config, self.repo / ".harness", {
             "worker": {"exit_code": 1, "envelope": usage_limit_envelope()}})
         engine = self.engine(backend)
-        with self.assertRaisesRegex(HarnessError, "worker CLI exit=1") as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json"))
-        self.assertIn("usage_limit_reached", str(caught.exception))
+        assert_stop(self, caught.exception, "provider_quota", "usage_limit",
+                    data={"api_error": "usage_limit_reached", "http_status": 429, "attempt_charged": False})
         self.assertNotIn("MODEL_PRIVATE_BODY", str(caught.exception))
         failed = engine.run["dispatches"][-1]
-        artifact = engine.directory / "dispatches" / failed["id"] / "process.stdout"
+        job = engine.directory / "dispatches" / failed["id"]
+        self.assertEqual(read_json(job / "process.outcome.json")["exit_code"], 1)
+        artifact = job / "process.stdout"
         original = artifact.read_bytes()
         self.assertEqual(failed["provider_usage"]["reported_cost_usd"], 0.25)
         self.assertEqual((engine.run["attempts"], work_attempts(engine.run)), ({"greet": 1}, {"greet": 0}))

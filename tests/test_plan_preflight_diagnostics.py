@@ -7,7 +7,10 @@ from unittest.mock import patch
 from harness import git
 from harness.cleanup import cleanup_run
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, cli_notice, run_cli, scratch
+from test_harness import (
+    ROOT, RepoCase, cli_notice, run_cli, scratch,
+    approve_first_plan, approve_first_plan_args, published_and_paused,
+)
 from test_runtime_changes import READ_ONLY, ScriptedBackend, current_tasks, revised as revised_, trigger_kind, update
 
 
@@ -71,8 +74,8 @@ class PlanPreflightDiagnosticsTests(RepoCase):
         backend = ScriptedBackend()
         engine = self.engine(backend)
         with patch("harness.contracts.fold_name", str), patch("harness.run_lifecycle.fold_name", str, create=True):
-            paused = engine.start("Implement greet", plan, pause_after_plan=True)
-        self.assertEqual((paused["status"], [t["id"] for t in paused["tasks"]]), ("awaiting_approval", ["greet", "GREET"]))
+            paused = published_and_paused(engine, "Implement greet", plan)
+        self.assertEqual((paused["status"], [t["id"] for t in paused["tasks"]]), ("paused", ["greet", "GREET"]))
         state_file = engine.directory / "state.json"
         folded = state_file.read_bytes()
         exact = read_json(state_file)
@@ -81,7 +84,7 @@ class PlanPreflightDiagnosticsTests(RepoCase):
         refusals = {}
         for name, raw in (("exact", state_file.read_bytes()), ("folded", folded)):
             state_file.write_bytes(raw)
-            for argv in (["resume", paused["id"], "--approve-plan"], ["resume", paused["id"]], ["abandon", paused["id"]]):
+            for argv in (["resume", paused["id"], *approve_first_plan_args(self, paused["id"])], ["resume", paused["id"]], ["abandon", paused["id"]]):
                 with self.subTest(ledger=name, argv=argv):
                     code, errors = run_cli(self, backend, argv)
                     notice = cli_notice(errors)
@@ -101,8 +104,8 @@ class PlanPreflightDiagnosticsTests(RepoCase):
         engine = self.engine(backend)
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
-            result = engine.start("Implement greet", plan, pause_after_plan=True)
-        self.assertEqual(result["status"], "awaiting_approval")
+            result = published_and_paused(engine, "Implement greet", plan)
+        self.assertEqual(result["status"], "paused")
         self.assertEqual(backend.calls, [])
         events = [json.loads(line) for line in (engine.directory / "events.jsonl").read_text().splitlines()]
         warnings = [event for event in events if event["event"] == "broad_scope_warning"]
@@ -117,7 +120,7 @@ class PlanPreflightDiagnosticsTests(RepoCase):
             git.check_scope(engine.worktree, ["**"], binding=engine.run["worktree_binding"])
         protected.unlink()
         protected.parent.rmdir()
-        completed = self.engine(backend).resume(result["id"], approve_plan=True)
+        completed = approve_first_plan(self.engine(backend), result["id"])
         self.assertEqual(completed["status"], "completed")
         events = [json.loads(line) for line in (engine.directory / "events.jsonl").read_text().splitlines()]
         self.assertEqual(sum(event["event"] == "broad_scope_warning" for event in events), 1)
@@ -170,7 +173,7 @@ class PlanPreflightDiagnosticsTests(RepoCase):
 
     def test_removal_diagnostic_lists_bounded_paths_and_preserves_all_files(self):
         engine = self.engine()
-        engine.start("Implement greet", self.plan(), pause_after_plan=True)
+        published_and_paused(engine, "Implement greet", self.plan())
         folder = engine.worktree / "evidence"
         folder.mkdir()
         names = [f"evidence-{index:02}.pyc" for index in range(12)]

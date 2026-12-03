@@ -10,9 +10,10 @@ import tomllib
 from unittest.mock import patch
 
 from harness import git, state_files, versions, workspace_input_names, workspace_inputs
+from harness.memory import MemoryRecordError
 from harness.util import HarnessError, read_json, write_json
 from test_dashboard import tree_snapshot
-from test_harness import ROOT, cli_notice, crash_after_save, write_project_config
+from test_harness import ROOT, assert_stop, cli_notice, crash_after_save, write_project_config, approve_first_plan_args
 from test_memory_pipeline import ProposedKnowledge
 from test_project_config_gate import GateCase
 from test_provider_failures import FifoWatchdog
@@ -146,9 +147,10 @@ class EntryPrecheckTests(GateCase):
         engine = self.engine(self.memory_backend(invalid))
         with self.assertRaises(HarnessError) as raised:
             engine.start("Implement greet", read_json(ROOT / "examples/plan.json"))
-        stop = raised.exception.stop
-        self.assertEqual((stop["kind"], stop["reason"]), ("runtime_failure", "invariant"))
-        self.assertIn("无法编码为 UTF-8", str(raised.exception))
+        assert_stop(self, raised.exception, "runtime_failure", "invariant")
+        cause = raised.exception.__cause__
+        self.assertIsInstance(cause, MemoryRecordError)
+        self.assertIsInstance(cause.__cause__, UnicodeEncodeError)
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(git.head(engine.worktree), saved["base_commit"])
         self.assertEqual(saved["accepted"], {})
@@ -277,14 +279,12 @@ class EntryPrecheckTests(GateCase):
                 ident = json.loads(output)["id"]
                 calls = self.backend.calls.copy()
                 operation = f"bad-resume-mcp-{field}"
-                result = self.invoke("resume", ident, "--approve-plan", "--operation-id", operation, config=config)
+                result = self.invoke("resume", ident, *approve_first_plan_args(self, ident), "--operation-id", operation, config=config)
                 self.assert_mcp_refusal(result, operation, field)
                 saved = read_json(self.state / "runs" / ident / "state.json")
                 self.assertEqual(saved["agent_dispatches"], 1)
                 self.assertEqual(saved["attempts"], {"greet": 1})
-                dispatch = saved["dispatches"][-1]
-                self.assertEqual((dispatch["role"], dispatch["status"], dispatch["invoked"]),
-                                 ("reviewer", "failed", False))
+                self.assertFalse(any(entry["role"] == "reviewer" for entry in saved["dispatches"]))
                 self.assertEqual(self.backend.calls, calls + ["worker"])
 
     def make_ledger(self):

@@ -97,6 +97,15 @@ def escape_json_controls(text: str) -> str:
     return text.translate(_STDERR_JSON_ESCAPES)
 
 
+def canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def same_json(a, b) -> bool:
+    """Compare JSON values with numeric and boolean types preserved."""
+    return canonical_json(a) == canonical_json(b)
+
+
 def dump(value) -> str:
     try:
         # Never write what strict_json_loads would refuse to read back.

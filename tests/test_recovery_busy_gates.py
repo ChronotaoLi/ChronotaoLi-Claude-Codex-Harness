@@ -3,7 +3,7 @@ import copy
 import unittest
 
 import test_environment_updates as environments
-from test_harness import RepoCase
+from test_harness import assert_stop, RepoCase
 from harness.util import HarnessError
 
 
@@ -15,8 +15,9 @@ class RecoveryBusyGateTests(RepoCase):
         before = copy.deepcopy(engine.run)
         files = {str(p): p.read_bytes() for p in engine.directory.rglob('*') if p.is_file()}
         if blocked:
-            with self.assertRaisesRegex(HarnessError, "pending lifecycle gates|已有待处理阶段"):
+            with self.assertRaises(HarnessError) as caught:
                 prepare()
+            assert_stop(self, caught.exception, "invalid_input", "run_state")
         else:
             self.assertIsNotNone(prepare())
         self.assertEqual(engine.run, before)

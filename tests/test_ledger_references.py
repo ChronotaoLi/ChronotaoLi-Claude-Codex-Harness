@@ -16,7 +16,7 @@ from harness import git
 from harness.recovery import snapshot_digest
 from harness.util import HarnessError, read_json, write_json
 import harness.worker_receipts as receipts_module
-from test_harness import RepoCase, ROOT
+from test_harness import RepoCase, ROOT, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 VENDOR_FILES = 400
@@ -385,8 +385,9 @@ class LedgerReferenceTests(RepoCase):
                         raise OSError(28, 'No space left on device')
                     return original(path, value)
                 with patch.object(receipts_module, 'write_json', failing):
-                    with self.assertRaisesRegex(HarnessError, 'no budget was charged'):
+                    with self.assertRaises(HarnessError) as caught:
                         engine.start('Implement greet', self.plan())
+                assert_stop(self, caught.exception, 'runtime_failure', 'io', data={'error_type': 'OSError'})
                 saved = read_json(engine.directory / 'state.json')
                 self.assertEqual(saved['attempts'].get('greet', 0), 0)
                 self.assertEqual(sum(saved['attempts'].values()), 0)
@@ -455,8 +456,10 @@ class LedgerReferenceTests(RepoCase):
         self.assertEqual(durable['worker_receipts']['worker:implement:greet'], {**entry['worker_receipt']})
         self.assert_referenced_intent(engine.directory, entry, entry['worker_receipt'])
         self.assertFalse(backend.calls)
-        with self.assertRaisesRegex(HarnessError, '无法确认'):
+        with self.assertRaises(HarnessError) as caught:
             self.engine(backend).resume(engine.run['id'])
+        assert_stop(self, caught.exception, 'process_unconfirmed', 'dispatch_exit',
+                    data={'returned_unsealed': False}, source={'dispatch_id': entry['id']})
         run = self.engine(backend).resume(engine.run['id'], confirm_exited=[entry['id']])
         self.assertEqual(run['status'], 'completed')
         first = next(item for item in run['dispatches'] if item['id'] == entry['id'])
@@ -500,13 +503,17 @@ class LedgerReferenceTests(RepoCase):
                 cli = CLIBackend(self.config, self.repo / '.harness')
                 cli.command = lambda *args, **kwargs: [sys.executable, '-c', program]
                 call = dict(role='worker', model=self.config.role('worker'), cwd=self.repo, job=job, schema=schema,
-                            prompt='offline', run_path=None, on_start=lambda pgid: None)
+                            prompt='offline', run_path=None,
+                            call_limits={'agent_timeout_seconds': 30, 'verify_timeout_seconds': 10, 'claude_max_turns': 5},
+                            on_start=lambda pgid: None)
                 with patch.dict(os.environ, {'PATH': str(stubs) + os.pathsep + os.environ['PATH']}):
                     if mode == 'exact':
                         self.assertEqual(cli.invoke(**call), value)
                     else:
-                        with self.assertRaisesRegex(HarnessError, '契约文件'):
+                        with self.assertRaises(HarnessError) as caught:
                             cli.invoke(**call)
+                        assert_stop(self, caught.exception, 'evidence', 'runtime_integrity',
+                                    source={'artifact': str(contract), 'dispatch_id': job.name})
                         self.assertFalse((job / 'process.stdout').exists())
                 if before is not None:
                     self.assertEqual(contract.read_bytes(), before)

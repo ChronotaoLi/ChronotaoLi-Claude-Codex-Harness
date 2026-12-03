@@ -18,10 +18,10 @@ from unittest.mock import patch
 from harness import stops
 from harness.config import Config
 from harness.contracts import task_revision_error
-from harness.packets import PacketBuilder
+from harness.run_lifecycle import RunLifecycle
 from harness.scheduler import Scheduler
 from harness.util import EvidenceError, HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase, crash_after_save, write_project_config
+from test_harness import ROOT, RepoCase, crash_after_save, write_project_config, published_and_paused
 from test_runtime_changes import ScriptedBackend, current_tasks, finding, revised, set_review, trigger_kind
 
 ARGV = [sys.executable, "-m", "unittest", "-v"]
@@ -197,6 +197,7 @@ class CommandLoadCheckTests(RepoCase):
         super().setUp()
         # The target repository's project file holds the verification command and the grant (AGENTS.md).
         self.config = Config.load(ROOT / "harness.toml", write_project_config(self.repo, [UNIT], [GRANT]))
+        self.config.data["runtime"]["max_final_rejections"] = 4
 
     def three_versions(self):
         """A run stopped at an operator question with three published plan versions.
@@ -236,6 +237,7 @@ class CommandLoadCheckTests(RepoCase):
         repo = folder / "repo"
         shutil.copytree(self.repo, repo, symlinks=True)   # this test's new repository and project file, before any run
         self.repo, self.config = repo, Config.load(ROOT / "harness.toml", repo / ".harness" / "project.toml")
+        self.config.data["runtime"]["max_final_rejections"] = 4
         backend = corrective(3)
         engine = self.engine(backend)
         with self.assertRaises(HarnessError) as caught:
@@ -638,33 +640,31 @@ class CommandLoadCheckTests(RepoCase):
         # A raised stop's settling (settle_stop) meets one in the scheduling cases that change the first or last version.
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        preflight = PacketBuilder.preflight_final_context
+        publish = RunLifecycle.settle_publication
 
-        def preflight_then_changed(builder, *args, **kwargs):
-            result = preflight(builder, *args, **kwargs)
-            rewrite(builder.context.directory, 0, column(0, "self_checks", BAD["parent cwd"]))(builder.context.run)
-            builder.context.save()  # The bad command is in a complete candidate, so it survives stop rebasing.
-            return result
-        with patch.object(PacketBuilder, "preflight_final_context", preflight_then_changed), \
+        def damage_before_publication(lifecycle, *args, **kwargs):
+            column(0, "self_checks", BAD["parent cwd"])({"tasks": lifecycle.context.run["original_tasks"]})
+            lifecycle.context.save()  # The bad command is in a complete candidate, so it survives stop rebasing.
+            return publish(lifecycle, *args, **kwargs)
+        with patch.object(RunLifecycle, "settle_publication", damage_before_publication), \
                 self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), pause_after_plan=True)
         self.assert_stop(caught.exception, "load_integrity")
         run = read_json(engine.directory / "state.json")
         self.assertEqual((run["status"], run["stop"]["kind"], run["stop"]["reason"], run["stop"]["data"]["superseded"],
                           backend.calls), ("blocked", "evidence", "load_integrity",
-                                           {"kind": "plan_approval", "reason": "initial_plan"}, []))
+                                           {"kind": "plan_approval", "reason": "supplied_plan"}, []))
         self.assertNotIn('"plan_awaiting_approval"', (engine.directory / "events.jsonl").read_text())
 
 
     def test_settling_a_published_stop_rechecks_the_rebased_candidate(self):
         backend = ScriptedBackend()
         engine = self.engine(backend)
-        preflight = PacketBuilder.preflight_final_context
+        publish = RunLifecycle.settle_publication
 
-        def preflight_then_changed(builder, *args, **kwargs):
-            result = preflight(builder, *args, **kwargs)
-            column(0, "self_checks", BAD["parent cwd"])(builder.context.run)
-            return result
+        def damage_before_publication(lifecycle, *args, **kwargs):
+            column(0, "self_checks", BAD["parent cwd"])({"tasks": lifecycle.context.run["original_tasks"]})
+            return publish(lifecycle, *args, **kwargs)
 
         lifecycle = engine.services.lifecycle
         settle = lifecycle.settle_stop
@@ -674,7 +674,7 @@ class CommandLoadCheckTests(RepoCase):
             leaving.append((error, error.__cause__, error.__context__))
             return settle(error)
 
-        with patch.object(PacketBuilder, "preflight_final_context", preflight_then_changed), \
+        with patch.object(RunLifecycle, "settle_publication", damage_before_publication), \
                 patch.object(lifecycle, "settle_stop", side_effect=settle_recorded), \
                 self.assertRaises(HarnessError) as caught:
             engine.start("Implement greet", plan(), pause_after_plan=True)
@@ -686,7 +686,7 @@ class CommandLoadCheckTests(RepoCase):
         self.assert_stop(error, "runtime_integrity")
         run = read_json(engine.directory / "state.json")
         self.assertEqual((run["status"], run["tasks"], run["stop"], backend.calls),
-                         ("blocked", plan()["tasks"], stops.of(caught.exception), []))
+                         ("blocked", [], stops.of(caught.exception), []))
         events = (engine.directory / "events.jsonl").read_text()
         self.assertNotIn('"plan_awaiting_approval"', events)
         self.assertEqual(events.count('"run_stopped"'), 1)

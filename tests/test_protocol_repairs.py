@@ -2,7 +2,7 @@ import copy
 import json
 import unittest
 
-from harness.context import (compact_checks, compact_feedback, compact_held_reviews, compact_reviews, compose,
+from harness.context import (compact_checks, compact_feedback, compact_held_reviews, latest_review_view, compose,
                              review_digest, review_view)
 from harness.contracts import (DECIDE, PLAN, WORK, ScopeExtensionRequired, apply_revision,
                                envelope, output_constraints, validate, validate_decision,
@@ -185,37 +185,25 @@ class ContextCompactionTests(unittest.TestCase):
         self.assertEqual(checks, original)
         self.assertGreater(len(dump(checks)), 32000)
 
-    def test_reviews_keep_all_distinct_evidence_and_the_complete_latest_review(self):
-        first, changed = finding(), finding(evidence="A new repro still fails")
-        history = [{"attempt": 1, "review": review([first]), "artifact": "review-1.json"},
-                   {"attempt": 2, "review": review([first]), "artifact": "review-2.json"},
-                   {"attempt": 3, "review": review([changed]), "artifact": "review-3.json"},
-                   {"attempt": 4, "review": review(), "artifact": "review-4.json"}]
-        original = copy.deepcopy(history)
-        compacted = compact_reviews(history)
-        self.assertEqual(compacted[-1], {**history[-1], "review": review_view(history[-1]["review"])})
-        findings = [finding for item in compacted for finding in item["review"]["findings"]]
-        self.assertCountEqual(findings, [first, changed])
-        self.assertEqual([item["artifact"] for item in compacted], [item["artifact"] for item in history])
-        self.assertEqual(history, original)
-        self.assertEqual(compact_reviews([history[0], history[0]]),
-                         [{**history[0], "review": review_view(history[0]["review"])}])
-
     def test_feedback_deduplicates_only_reviews_already_in_the_packet(self):
         result = review([finding()])
-        history = [{"review": result, "artifact": "review.json", "review_source": {"dispatch_id": "R1"}}]
+        record = {"review": result, "artifact": "review.json", "review_source": {"dispatch_id": "R1"},
+                  "head": "LEDGER_HEAD", "diff_artifact": "ledger.diff", "verification": "ledger-results.json",
+                  "worker_source": {"dispatch_id": "W1"}}
+        latest = latest_review_view(record, record, 1, candidate={})
+        self.assertTrue({"head", "diff_artifact", "verification", "worker_source"}.isdisjoint(latest))
         feedback = {"task_id": "implement", "review": result, "artifact": "review.json", "review_dispatch_id": "R1",
                     "trigger": {"verification": [{"command": {"cwd": ".", "argv": ["check"]}, "exit_code": 1,
                                  "stdout": "x" * 8000, "stderr": "", "log": "check"}]}}
         original = copy.deepcopy(feedback)
 
         def shown(value):
-            # A packet omits a feedback review its prior_reviews holds, once its reviews are checked, then bounds the rest.
-            projected = project_dispositions({"prior_reviews": compact_reviews(history), "feedback": compact_feedback(value)}, {})
+            # Projection replaces the duplicate body once its dispatch has been checked.
+            projected = project_dispositions({"latest_prior_review": latest, "feedback": compact_feedback(value)}, {})
             return compact_held_reviews(projected, {"R1": review_digest(result), "R2": review_digest(result)})["feedback"]
         compacted = shown(feedback)
         self.assertNotIn("review", compacted)
-        self.assertTrue(compacted["review_in_prior_reviews"])
+        self.assertEqual(compacted["review_ref"], {"dispatch_id": "R1"})
         self.assertEqual(compacted["artifact"], "review.json")
         self.assertLessEqual(len(compacted["trigger"]["verification"][0]["stdout"]), 500)
         # Feedback compaction copies a review unread; only a packet bounds it, after deduplication.

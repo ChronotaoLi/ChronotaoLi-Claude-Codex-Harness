@@ -149,9 +149,9 @@ class TransitionCommitTests(transitions.TransitionCase):
             self.assertEqual(saved["pending_acceptance"], attempted["pending_acceptance"])
             self.assertEqual(saved["store_revision"], disk["before stop"]["store_revision"] + 1)
         if write_error or cut == "body error":
-            self.assert_stop(saved, "runtime_failure", "io")
+            self.assert_ledger_stop(saved, "runtime_failure", "io")
         else:
-            self.assert_stop(saved, "interrupted", "signal")
+            self.assert_ledger_stop(saved, "interrupted", "signal")
         self.assertEqual(transitions.signature(backend), before_calls)
         fresh = self.engine(backend)
         completed = fresh.resume(engine.run["id"])

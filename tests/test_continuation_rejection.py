@@ -14,7 +14,7 @@ from harness.cli import status_summary
 from harness.recovery import snapshot_digest
 from harness.util import HarnessError, read_json, write_json
 import harness.worker_receipts as worker_receipts_module
-from test_harness import RepoCase, ROOT, add_worker_dispatch, after_save, stopped, walk_exit
+from test_harness import RepoCase, ROOT, add_worker_dispatch, after_role_input, stopped, walk_exit, assert_stop
 from test_runtime_changes import ScriptedBackend
 
 
@@ -257,8 +257,9 @@ class RejectionLifecycleTests(RepoCase):
                 raise OSError(28, 'No space left on device')
             return original(target, value)
         with patch.object(worker_receipts_module, 'write_json', fail), \
-                self.assertRaisesRegex(HarnessError, 'no budget was charged'):
+                self.assertRaises(HarnessError) as caught:
             resumed.resume(engine.run['id'], reject_request=path)
+        assert_stop(self, caught.exception, 'runtime_failure', 'io', data={'error_type': 'OSError'})
         saved = read_json(engine.directory / 'state.json')
         self.assertIsNone(saved['pending_continuation'])
         self.assertEqual(len(saved['continuation_rejections']), 1)
@@ -275,19 +276,15 @@ class RejectionLifecycleTests(RepoCase):
         resumed = self.engine(backend)
         original = (engine.worktree / 'hello.py').read_bytes()
 
-        def worker_prepared(run):
-            last = run['dispatches'][-1] if run['dispatches'] else {}
-            return last.get('role') == 'worker' and last.get('process_state') == 'prepared'
-
         def mutate():
             (engine.worktree / 'hello.py').write_text('# changed during preparation\n')
-        change, state = after_save(resumed, worker_prepared, mutate)
+        change, state = after_role_input(resumed, "worker", mutate)
         with change, self.assertRaises(HarnessError):
             resumed.resume(engine.run['id'], reject_request=path)
         self.assertTrue(state['fired'])
         saved = read_json(engine.directory / 'state.json')
         self.assertEqual(len(backend.calls), 1)
-        for key in ('attempts', 'agent_dispatches'):
+        for key in ('attempts', 'agent_dispatches', 'dispatches'):
             self.assertEqual(saved[key], engine.run[key])
         self.assertFalse(any(d.get('continuation_rejection_id') and d.get('invoked') for d in saved['dispatches']))
         with self.assertRaises(HarnessError):
@@ -326,8 +323,7 @@ class RejectionLifecycleTests(RepoCase):
         self.assertEqual(len(backend.calls), 1)
         self.assertIsNone(saved['pending_continuation'])
         self.assertEqual(len(saved['continuation_rejections']), 1)
-        self.config.data['runtime']['max_attempts'] = 2
-        self.assertEqual(self.engine(backend).resume(engine.run['id'])['status'], 'completed')
+        self.assertEqual(self.engine(backend).resume(engine.run['id'], **self.raise_resume_limits({'task_attempts.greet': 2}))['status'], 'completed')
 
     def test_resume_mutual_exclusions_do_not_register_rejection_or_dispatch(self):
         engine, backend, path, _, _ = self.waiting()

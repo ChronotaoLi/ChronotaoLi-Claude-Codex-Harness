@@ -5,8 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from harness import stops
 from harness.util import HarnessError, read_json, write_json
-from test_harness import ROOT, RepoCase
+from test_harness import assert_stop, ROOT, RepoCase
 from test_operator_decisions import Fixture
 from test_runtime_changes import ScriptedBackend
 
@@ -111,8 +112,10 @@ class DecisionIndexTests(unittest.TestCase):
         engine = self.engine
         ref = engine.decision_packet({}, task_id='one')['operator_decision_index']
         Path(ref['artifact']).write_text('{}')
-        with self.assertRaisesRegex(HarnessError, 'decision index changed'):
+        with self.assertRaises(HarnessError) as caught:
             engine.decision_packet({}, task_id='one')
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={'artifact': ref['artifact']})
         self.assertEqual(Path(ref['artifact']).read_text(), '{}')
 
     def test_index_symlink_is_rejected_without_touching_target(self):
@@ -124,11 +127,10 @@ class DecisionIndexTests(unittest.TestCase):
         artifact.unlink()
         artifact.symlink_to(target)
         original = target.read_bytes()
-        with self.assertRaisesRegex(HarnessError, 'decision index changed') as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine.decision_packet({}, task_id='one')
-        self.assertEqual((caught.exception.stop['kind'], caught.exception.stop['reason']),
-                         ('evidence', 'runtime_integrity'))
-        self.assertEqual(caught.exception.stop['source']['artifact'], str(artifact))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity",
+                    source={'artifact': str(artifact)})
         self.assertEqual(target.read_bytes(), original)
 
     def test_run_directory_symlink_cannot_redirect_index_writes(self):
@@ -136,8 +138,9 @@ class DecisionIndexTests(unittest.TestCase):
         alias = engine.context.directory / 'run-alias'
         alias.symlink_to(engine.context.directory, target_is_directory=True)
         engine.context.directory = alias
-        with self.assertRaisesRegex(HarnessError, 'decision index directory is a symlink') as caught:
+        with self.assertRaises(HarnessError) as caught:
             engine._decision_index([])
-        self.assertEqual((caught.exception.stop['kind'], caught.exception.stop['reason']),
-                         ('evidence', 'runtime_integrity'))
+        assert_stop(self, caught.exception, "evidence", "runtime_integrity")
+        artifact = Path(stops.of(caught.exception)['source']['artifact'])
+        self.assertEqual(artifact.parent, alias / 'decisions' / 'indexes')
         self.assertFalse((alias / 'decisions' / 'indexes').exists())

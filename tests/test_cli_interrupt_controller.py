@@ -180,7 +180,10 @@ class CLIInterruptControllerTests(RepoCase):
         shim.write_text(
             '#!/bin/sh\ncase " $* " in\n'
             '  *" --work-tree="*" ls-files --stage -z ")\n'
-            f"    if [ ! -e {shlex.quote(str(marker))} ]; then\n      {slow_git}\n    fi;;\n"
+            f"    if [ ! -e {shlex.quote(str(marker))} ]; then\n"
+            f"      for report in {shlex.quote(str(self.repo / '.harness' / 'runs'))}/*/dispatches/*/context-report.json; do\n"
+            f"        if [ -f \"$report\" ]; then\n          {slow_git}\n        fi\n"
+            "      done\n    fi;;\n"
             'esac\n'
             f'exec {shlex.quote(real_git)} "$@"\n',
             encoding="utf-8",
@@ -228,8 +231,8 @@ class CLIInterruptControllerTests(RepoCase):
         saved = read_json(path)
         self.assertEqual((saved["status"], saved["stop"]["kind"], saved["stop"]["reason"]),
                          ("interrupted", "interrupted", "signal"))
-        prepared, = saved["dispatches"]
-        self.assertEqual((prepared["role"], prepared["invoked"], prepared["status"]), ("worker", False, "failed"))
+        self.assertEqual(saved["dispatches"], [])
+        self.assertTrue(list(path.parent.glob("dispatches/*/context-report.json")))
         self.assertEqual(saved["agent_dispatches"], 0)
         self.assertEqual(saved["attempts"], {})
         # Wall-clock watchdog for the entire recovery, including all roles.

@@ -4,6 +4,7 @@ import copy
 import ctypes
 import errno
 import gc
+import inspect
 import io
 import json
 import os
@@ -31,12 +32,16 @@ from harness.operations import OperationRecord
 from harness.receipts import SuppliedPlanHold
 from harness.run_lifecycle import RunLifecycle
 from harness.run_store import RunStore
+from harness.runtime import Runtime
 from harness.scheduler import Scheduler
 from harness.scope import operator_entries
 from harness.state_files import LockedDirectory
 from harness.util import EvidenceError, HarnessError, ProcessStartError, read_json, write_json
 from harness.workflow import Workflow
-from test_harness import ROOT, RepoCase, crash_after_save, run_cli, scratch
+from test_harness import (
+    ROOT, RepoCase, crash_after_save, run_cli, scratch,
+    approve_first_plan, approve_first_plan_args,
+)
 
 
 def raised(function):
@@ -90,6 +95,40 @@ def publish(error):
 
 def summary(findings):
     return [(sorted(finding.channels), finding.kind, finding.reason) for finding in findings]
+
+
+class WatchedEntries(unittest.TestCase):
+    def test_every_cli_command_is_registered(self):
+        command = cli._command
+        names = set()
+
+        def record(group, name, help_text):
+            if group.dest == "command":
+                names.add(name)
+            return command(group, name, help_text)
+
+        with patch.object(cli, "_command", record), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as exit_help:
+            cli._main(["--help"])
+        self.assertEqual(exit_help.exception.code, 0)
+        self.assertEqual(names, set(stop_tripwire.ENTRIES) | set(stop_tripwire.CLI_ONLY))
+
+    def test_every_public_runtime_method_is_registered(self):
+        methods = {name for name, value in inspect.getmembers_static(Runtime)
+                   if not name.startswith("_") and not isinstance(value, property) and callable(getattr(Runtime, name))}
+        registered = {name for entries in stop_tripwire.ENTRIES.values()
+                      for owner, name, _ in entries if owner is Runtime}
+        self.assertEqual(methods, registered | set(stop_tripwire.INTERNAL))
+
+    def test_registered_entries_and_cli_aliases_are_wrapped(self):
+        for command, entries in stop_tripwire.ENTRIES.items():
+            for owner, name, _ in entries:
+                with self.subTest(command=command, name=name):
+                    entry = getattr(owner, name)
+                    self.assertTrue(getattr(entry, stop_tripwire.MARK, False))
+                    alias = getattr(cli, name, None)
+                    if inspect.ismodule(owner) and inspect.unwrap(alias) is inspect.unwrap(entry):
+                        self.assertIs(alias, entry)
 
 
 class NestedRuns(unittest.TestCase):
@@ -1996,7 +2035,7 @@ class Flows(RepoCase):
     def test_one_cli_operation_is_one_finding_and_two_operations_are_two(self):
         engine = self.paused()
         with patch.object(Scheduler, "next_step", from_the_library):
-            for argv in (["resume", engine.run["id"], "--approve-plan"], ["resume", engine.run["id"]]):
+            for argv in (["resume", engine.run["id"], *approve_first_plan_args(self, engine.run["id"])], ["resume", engine.run["id"]]):
                 code, errors = run_cli(self, DemoBackend(), argv)
                 self.assertEqual(code, 1, errors)
         self.assertEqual(read_json(engine.directory / "state.json")["stop"]["reason"], "unexpected_exception")
@@ -2012,7 +2051,10 @@ class Flows(RepoCase):
         with patch.object(Scheduler, "next_step", from_the_library):
             for approve in (True, False):
                 with self.assertRaises(ValueError):
-                    self.engine().resume(engine.run["id"], approve_plan=approve)
+                    if approve:
+                        approve_first_plan(self.engine(), engine.run["id"])
+                    else:
+                        self.engine().resume(engine.run["id"])
         self.assertEqual(summary(stop_tripwire.consume(self)),
                          [(["entry", "ledger"], "unclassified", "unexpected_exception")] * 2)
 
@@ -2028,7 +2070,7 @@ class Flows(RepoCase):
         ident = engine.run["id"]
         with patch.object(Scheduler, "next_step", from_pathlib):
             with self.assertRaises(ValueError):
-                self.engine().resume(ident, approve_plan=True)
+                approve_first_plan(self.engine(), ident)
             for _ in range(2):
                 code, errors = run_cli(self, DemoBackend(), ["resume", ident])
                 self.assertEqual(code, 1, errors)
@@ -2082,7 +2124,7 @@ class Flows(RepoCase):
     def test_operate_reports_a_saved_unclassified_stop_without_an_exception(self):
         engine = self.paused()
         with patch.object(Scheduler, "next_step", from_the_library), self.assertRaises(ValueError):
-            self.engine().resume(engine.run["id"], approve_plan=True)
+            approve_first_plan(self.engine(), engine.run["id"])
         stop_tripwire.consume(self)
         saved = read_json(engine.directory / "state.json")
         self.assertEqual(saved["stop"]["kind"], "unclassified")

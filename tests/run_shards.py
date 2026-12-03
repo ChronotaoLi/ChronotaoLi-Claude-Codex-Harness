@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import git_isolation  # collection and every shard inherit the isolated environment
+import launch_signals  # collection and every shard must respond to SIGINT
 
 ROOT = Path(__file__).resolve().parent.parent
 START_DIR = "tests"
